@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -78,11 +79,13 @@ input=""
 output=""
 json=""
 mode=""
+keys=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --input) input="$2"; shift 2;;
     --output) output="$2"; shift 2;;
     --output-json) json="$2"; shift 2;;
+    --set-json) keys="$2"; shift 2;;
 	--secure-boot) mode=on; shift;;
 	--set-false) mode=off; shift 2;;
     *) shift;;
@@ -95,12 +98,16 @@ if [ -n "$json" ]; then
   boot=$(sed -n 's/^Boot0001=//p' "$input")
   order=$(sed -n 's/^BootOrder=//p' "$input")
   [ "$secure" = 1 ] && secure=01 || secure=00
-  [ "$setup" = 0 ] && setup=00 || setup=01
-  [ -n "$pk" ] && pk=aa
-  printf '{"variables":[{"name":"SecureBootEnable","guid":"f0a30bc7-af08-4556-99c4-001009c93a44","data":"%s"},{"name":"SetupMode","guid":"8be4df61-93ca-11d2-aa0d-00e098032b8c","data":"%s"},{"name":"PK","guid":"8be4df61-93ca-11d2-aa0d-00e098032b8c","data":"%s"},{"name":"Boot0001","data":"%s"},{"name":"BootOrder","data":"%s"}]}' "$secure" "$setup" "$pk" "$boot" "$order"
+  [ -z "$setup" ] || setup='{"name":"SetupMode","guid":"8be4df61-93ca-11d2-aa0d-00e098032b8c","data":"0'$setup'"},'
+  [ -z "$pk" ] || pk='{"name":"PK","guid":"8be4df61-93ca-11d2-aa0d-00e098032b8c","attr":39,"data":"aa","time":"ea07"},'
+  printf '{"version":2,"variables":[{"name":"SecureBootEnable","guid":"f0a30bc7-af08-4556-99c4-001009c93a44","data":"%s"},%s%s{"name":"Boot0001","data":"%s"},{"name":"BootOrder","data":"%s"}]}' "$secure" "$setup" "$pk" "$boot" "$order"
   exit 0
 fi
 cp "$input" "$output"
+if [ -n "$keys" ]; then
+  grep -q '"name":"PK","guid":"8be4df61-93ca-11d2-aa0d-00e098032b8c","attr":39,"data":"aa","time":"ea07"' "$keys" || exit 3
+  echo 'pk=enrolled' >> "$output"
+fi
 case "$mode" in
   on) sed -i 's/^secure=.*/secure=1/' "$output";;
   off) sed -i 's/^secure=.*/secure=0/' "$output";;
@@ -162,32 +169,233 @@ func TestSecureBootVariablesPreserveGuestStateAndRecover(t *testing.T) {
 	}
 }
 
-func TestSecureBootEnableRefusesUnenrolledVariables(t *testing.T) {
-	oldVariablesDir := firmwareVariablesDir
-	firmwareVariablesDir = t.TempDir()
-	defer func() { firmwareVariablesDir = oldVariablesDir }()
-	fakeCommand(t, "virt-fw-vars", `printf '{"variables":[{"name":"SecureBootEnable","guid":"f0a30bc7-af08-4556-99c4-001009c93a44","data":"00"},{"name":"SetupMode","guid":"8be4df61-93ca-11d2-aa0d-00e098032b8c","data":"01"}]}'`)
-	vm := managedTestVM()
-	vm.Boot.SecureBoot = protocol.SecureBootOn
-	domain, err := testDomainXML(vm, []protocol.NetworkRegistration{{Kind: "bridge", Source: "br0"}}, []string{"/disk-0.qcow2"}, "")
+// A VM created with Secure Boot off has no keys, so turning it on gives it those a new VM starts
+// with. Keys the store already has stay.
+func TestSecureBootEnableEnrollsMissingKeys(t *testing.T) {
+	for name, tc := range map[string]struct{ vars, want string }{
+		"no keys":  {"secure=0\nBoot0001=guest\n", "secure=1\nBoot0001=guest\npk=enrolled\n"},
+		"own keys": {"secure=0\npk=custom\nBoot0001=guest\n", "secure=1\npk=custom\nBoot0001=guest\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			env, _, _ := newCreateEnv(t, protocol.StorageKindLocal)
+			vm := createSpec(env.repoID, protocol.SecureBootOff, "")
+			if r, err := env.engine.Execute(ctx, protocol.Command{OperationID: "create", Kind: "vm-create", VM: &vm}, nil); err != nil || r.Status != "succeeded" {
+				t.Fatalf("create = %+v, %v", r, err)
+			}
+			fakeFirmwareVariables(t)
+			nvram := filepath.Join(storageVMFolder(env.repoRoot, vm), "nvram.fd")
+			for path, content := range map[string]string{nvram: tc.vars, filepath.Join(ovmfDir, "OVMF_VARS_4M.ms.fd"): "secure=1\npk=vendor\n"} {
+				if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			next := vm
+			next.Revision, next.Boot.SecureBoot = 1, protocol.SecureBootOn
+			if r, err := env.engine.Execute(ctx, protocol.Command{OperationID: "edit", Kind: "vm-update", VM: &next}, nil); err != nil || r.Status != "succeeded" {
+				t.Fatalf("edit = %+v, %v", r, err)
+			}
+			if got := readTestFile(t, nvram); got != tc.want {
+				t.Fatalf("variables = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// sharedLVMSecureBootVM is a stopped UEFI VM on shared LVM whose variables are vars. A volume has a
+// device node only while it is active here, and qemu-img fails to write one while fail names it:
+// "refused" before it writes anything, "torn" halfway.
+func sharedLVMSecureBootVM(t *testing.T, secureBoot, vars string) (env *detachedTestEnv, vm protocol.VMCreateSpec, volumes map[string]bool, stored, fail string) {
+	t.Helper()
+	env, _, _ = newCreateEnv(t, protocol.StorageKindLocal)
+	storage := sharedLVMTestRegistration()
+	storage.ClusterID, storage.HostID, storage.Name = "cluster-1", "host-1", "SAN"
+	applied := storage
+	applied.Path = "/dev/" + lvmTestVG
+	vm = createSpec(storage.ID, secureBoot, "")
+	vm.Disks[0].Thin = false
+	disks := []string{lvmVolumePath(lvmTestVG, lvmDiskName(vm.ID, 0))}
+	targets, media, drivers := managedTargets(vm)
+	js, err := env.engine.journals()
 	if err != nil {
 		t.Fatal(err)
 	}
-	nvram := firmwareVariablesPath(vm.ID)
-	if err = os.WriteFile(nvram, []byte("secure=0\nsetup=1\nBoot0001=guest\n"), 0600); err != nil {
+	var nets []protocol.NetworkRegistration
+	for _, nic := range vm.NICs {
+		n, err := managedNetwork(js, nic.NetworkID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nets = append(nets, n)
+	}
+	domain, err := managedDomainXML(vm, nets, disks, targets, media, "", drivers, "", lvmVolumePath(lvmTestVG, lvmNVRAMName(vm.ID)))
+	if err != nil {
 		t.Fatal(err)
 	}
-	e := NewManaged(t.TempDir())
-	if err = os.MkdirAll(e.stateDir, 0700); err != nil {
-		t.Fatal(err)
+	for _, j := range []managedJournal{
+		{Command: protocol.Command{OperationID: "san", Kind: "storage-register", Storage: &storage}, AppliedStorage: &applied, Stage: "registered"},
+		{Command: protocol.Command{OperationID: "create", Kind: "vm-create", VM: &vm}, Stage: "defined", Domain: domain, Disks: disks, DiskChains: [][]string{disks}, Targets: targets, MediaTarget: media, DriversTarget: drivers},
+	} {
+		j.Result = protocol.Result{OperationID: j.Command.OperationID, Status: "succeeded", ObservedAt: time.Now().UTC()}
+		if err := env.engine.save(j); err != nil {
+			t.Fatal(err)
+		}
 	}
-	j := managedJournal{Command: protocol.Command{OperationID: "secure-boot-on", Kind: "vm-update", VM: &vm}, Domain: domain, SecureBootPreviousDomain: domain, Stage: secureBootVariablesStage, SecureBootEnabled: true}
-	if err = e.prepareSecureBootVariables(context.Background(), &j); err == nil || !strings.Contains(err.Error(), "no enrolled Secure Boot keys") {
-		t.Fatalf("unenrolled firmware variables accepted: %v", err)
+	env.writeDomain(t, vm.ID, domain, "shut off")
+
+	data, nodes := t.TempDir(), t.TempDir()
+	stored, fail = filepath.Join(data, lvmNVRAMName(vm.ID)), filepath.Join(data, "fail")
+	for path, content := range map[string]string{
+		stored: "QCOW2\n" + vars, filepath.Join(data, lvmDiskName(vm.ID, 0)): "",
+		filepath.Join(ovmfDir, "OVMF_VARS_4M.ms.fd"): "secure=1\npk=vendor\n",
+	} {
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
-	got, _ := os.ReadFile(nvram)
-	if !strings.Contains(string(got), "Boot0001=guest") {
-		t.Fatalf("refusal changed guest state: %q", got)
+	volumes = map[string]bool{lvmDiskName(vm.ID, 0): false, lvmNVRAMName(vm.ID): false}
+	fakeLVM(t, volumes)
+	lvm := nativeRun
+	setForTest(t, &nativeRun, func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		out, err := lvm(ctx, name, args...)
+		for volume, active := range volumes {
+			_ = os.Remove(filepath.Join(nodes, volume))
+			if active {
+				if err := os.Symlink(filepath.Join(data, volume), filepath.Join(nodes, volume)); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		return out, err
+	})
+	setForTest(t, &openVolume, func(path string, flag int) (*os.File, error) {
+		return os.OpenFile(filepath.Join(nodes, filepath.Base(path)), flag, 0)
+	})
+	setForTest(t, &checkManagedVolume, func(path string) error {
+		_, err := os.Stat(filepath.Join(nodes, filepath.Base(path)))
+		return err
+	})
+	fakeCommand(t, "qemu-img", `
+if [ "$1" != convert ]; then
+  for last do :; done
+  [ -e '`+nodes+`'/"${last##*/}" ] || exit 1
+  case "$*" in
+  *--backing-chain*) printf '[{"filename":"%s","format":"qcow2","virtual-size":1073741824}]' "$last";;
+  *) printf '{"filename":"%s","format":"qcow2","virtual-size":1073741824}' "$last";;
+  esac
+  exit 0
+fi
+in="$6"; out="$7"
+case "$in" in /dev/*) in='`+nodes+`'/${in##*/};; esac
+case "$out" in
+/dev/*) out='`+nodes+`'/${out##*/}; [ -e "$out" ] || exit 1
+  case "$(cat '`+fail+`' 2>/dev/null)" in
+  refused) echo "write refused" >&2; exit 1;;
+  torn) printf 'QCO' > "$out"; echo "I/O error" >&2; exit 1;;
+  esac;;
+esac
+if [ "$3" = qcow2 ]; then
+  [ "$(head -n1 "$in")" = QCOW2 ] || exit 1
+  sed 1d "$in" > "$out"
+else
+  { echo QCOW2; cat "$in"; } > "$out"
+fi`)
+	fakeFirmwareVariables(t)
+	// The real chain check compares device numbers, which these stand-ins do not have.
+	env.engine.observeChains = func(ctx context.Context, js []managedJournal, j managedJournal) ([][]string, error) {
+		return j.DiskChains, activateVMVolumes(ctx, js, *j.Command.VM, "ey")
+	}
+	return env, vm, volumes, stored, fail
+}
+
+// Secure Boot changes both ways on shared LVM, together with another setting, on a VM whose
+// volumes are inactive until the edit needs them.
+func TestSecureBootChangesOnSharedLVM(t *testing.T) {
+	for _, tc := range []struct{ from, to, vars, want string }{
+		{protocol.SecureBootOn, protocol.SecureBootOff, "secure=1\npk=custom\nBoot0001=guest\n", "secure=0\npk=custom\nBoot0001=guest\n"},
+		{protocol.SecureBootOff, protocol.SecureBootOn, "secure=0\npk=custom\nBoot0001=guest\n", "secure=1\npk=custom\nBoot0001=guest\n"},
+		{protocol.SecureBootOff, protocol.SecureBootOn, "secure=0\nBoot0001=guest\n", "secure=1\nBoot0001=guest\npk=enrolled\n"},
+	} {
+		t.Run(tc.from+" to "+tc.to, func(t *testing.T) {
+			ctx := context.Background()
+			env, vm, volumes, stored, _ := sharedLVMSecureBootVM(t, tc.from, tc.vars)
+			next := vm
+			next.Revision, next.Boot.SecureBoot = 1, tc.to
+			next.Disks = slices.Clone(vm.Disks)
+			next.Disks[0].Bus = "sata"
+			if r, err := env.engine.Execute(ctx, protocol.Command{OperationID: "edit", Kind: "vm-update", VM: &next}, nil); err != nil || r.Status != "succeeded" {
+				t.Fatalf("edit = %+v, %v", r, err)
+			}
+			if got := readTestFile(t, stored); got != "QCOW2\n"+tc.want {
+				t.Fatalf("variables = %q, want %q", got, tc.want)
+			}
+			saved := parseDomain(t, []byte(readTestFile(t, filepath.Join(env.domainDir, vm.ID+".xml"))))
+			if on, _ := firmwareFeature(saved.OS, "secure-boot"); on != (tc.to == protocol.SecureBootOn) || saved.Devices.Disks[0].Target.Bus != "sata" || !nvramVolume(saved.OS.NVRAM.location()) {
+				t.Fatalf("saved firmware %+v, disk %+v", saved.OS, saved.Devices.Disks[0].Target)
+			}
+			if volumes[lvmNVRAMName(vm.ID)] || volumes[lvmDiskName(vm.ID, 0)] {
+				t.Fatalf("the stopped VM's volumes stayed active: %v", volumes)
+			}
+			if left, err := os.ReadDir(firmwareVariablesDir); err != nil || len(left) != 0 {
+				t.Fatalf("left on the host: %v, %v", left, err)
+			}
+		})
+	}
+}
+
+// A volume that was not written leaves the VM as it was. One left half written is written again
+// from the copy saved before it.
+func TestFailedSecureBootWriteOnSharedLVM(t *testing.T) {
+	const vars, want = "secure=1\npk=custom\nBoot0001=guest\n", "secure=0\npk=custom\nBoot0001=guest\n"
+	for _, fault := range []string{"refused", "torn"} {
+		t.Run(fault, func(t *testing.T) {
+			ctx := context.Background()
+			env, vm, volumes, stored, fail := sharedLVMSecureBootVM(t, protocol.SecureBootOn, vars)
+			if err := os.WriteFile(fail, []byte(fault), 0600); err != nil {
+				t.Fatal(err)
+			}
+			next := vm
+			next.Revision, next.Boot.SecureBoot = 1, protocol.SecureBootOff
+			r, err := env.engine.Execute(ctx, protocol.Command{OperationID: "edit", Kind: "vm-update", VM: &next}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if fault == "refused" {
+				if r.Status != "failed" || !strings.HasSuffix(r.Error, "The host said: write refused") || readTestFile(t, stored) != "QCOW2\n"+vars {
+					t.Fatalf("edit = %+v, variables %q", r, readTestFile(t, stored))
+				}
+				if _, err := env.engine.FailedVMUpdateEvidence(ctx, vm.ID, "edit", next); err != nil {
+					t.Fatalf("the failed change is never released: %v", err)
+				}
+			} else {
+				if r.Status != "needs_attention" {
+					t.Fatalf("edit = %+v", r)
+				}
+				if err := os.Remove(fail); err != nil {
+					t.Fatal(err)
+				}
+				j, err := env.engine.readJournal("edit.json")
+				if err != nil {
+					t.Fatal(err)
+				}
+				j.Result.ObservedAt = time.Now().Add(-2 * time.Minute)
+				if err := env.engine.save(j); err != nil {
+					t.Fatal(err)
+				}
+				if err := env.engine.ReconcileRemoteVMUpdate(ctx, func(context.Context, protocol.VMCreateSpec) error { return nil }); err != nil {
+					t.Fatal(err)
+				}
+				if j, err = env.engine.readJournal("edit.json"); err != nil || j.Result.Status != "succeeded" || readTestFile(t, stored) != "QCOW2\n"+want {
+					t.Fatalf("recovered edit = %+v, %v, variables %q", j.Result, err, readTestFile(t, stored))
+				}
+			}
+			if volumes[lvmNVRAMName(vm.ID)] {
+				t.Fatal("the stopped VM's variables stayed active")
+			}
+			if left, err := os.ReadDir(firmwareVariablesDir); err != nil || len(left) != 0 {
+				t.Fatalf("left on the host: %v, %v", left, err)
+			}
+		})
 	}
 }
 
@@ -254,6 +462,14 @@ func TestFirmwareVariableStateAcceptsEnrolledOfflineOVMFStore(t *testing.T) {
 	enabled, enrolled, err := firmwareVariablesState(context.Background(), "/unused")
 	if err != nil || enabled || !enrolled {
 		t.Fatalf("offline OVMF state enabled=%t enrolled=%t err=%v", enabled, enrolled, err)
+	}
+}
+
+// The firmware build without Secure Boot never writes its variables.
+func TestFirmwareVariableStateReadsAStoreWithoutSecureBoot(t *testing.T) {
+	fakeCommand(t, "virt-fw-vars", `printf '%s' '{"variables":[{"name":"Boot0001","guid":"8be4df61-93ca-11d2-aa0d-00e098032b8c","data":"guest"}]}'`)
+	if enabled, enrolled, err := firmwareVariablesState(context.Background(), "/unused"); err != nil || enabled || enrolled {
+		t.Fatalf("enabled=%t enrolled=%t err=%v", enabled, enrolled, err)
 	}
 }
 
@@ -453,8 +669,7 @@ func TestRemoteSecureBootRecoveryValidatesBeforeChangingVariables(t *testing.T) 
 		t.Fatal(err)
 	}
 	toolCalls := filepath.Join(t.TempDir(), "tool-calls")
-	fakeCommand(t, "virt-fw-vars", `echo called >> "$VMHOST_TOOL_CALLS"; exit 2`)
-	t.Setenv("VMHOST_TOOL_CALLS", toolCalls)
+	fakeFirmwareVariables(t)
 	j, err := e.readJournal("remote-update.json")
 	if err != nil {
 		t.Fatal(err)
@@ -464,6 +679,8 @@ func TestRemoteSecureBootRecoveryValidatesBeforeChangingVariables(t *testing.T) 
 	if err = e.prepareSecureBootVariables(context.Background(), &j); err != nil {
 		t.Fatal(err)
 	}
+	fakeCommand(t, "virt-fw-vars", `echo called >> "$VMHOST_TOOL_CALLS"; exit 2`)
+	t.Setenv("VMHOST_TOOL_CALLS", toolCalls)
 	if err = e.ReconcileRemoteVMUpdate(context.Background(), func(context.Context, protocol.VMCreateSpec) error {
 		return errors.New("cluster execution permit lost")
 	}); err != nil {
@@ -1405,7 +1622,7 @@ func TestStoppedRenameWithSecureBootToggleRenamesBeforeDefine(t *testing.T) {
 	}
 }
 
-// A Secure Boot refusal (no enrolled keys) in a combined rename edit must be
+// A Secure Boot refusal (an unreadable variable store) in a combined rename edit must be
 // decided before domrename, so the refused edit leaves libvirt's name untouched.
 func TestStoppedRenameWithRefusedSecureBootDoesNotRename(t *testing.T) {
 	ctx := context.Background()
@@ -1414,12 +1631,12 @@ func TestStoppedRenameWithRefusedSecureBootDoesNotRename(t *testing.T) {
 	if r, err := env.engine.Execute(ctx, protocol.Command{OperationID: "create", Kind: "vm-create", VM: &vm}, nil); err != nil || r.Status != "succeeded" {
 		t.Fatalf("create = %+v, %v", r, err)
 	}
-	fakeCommand(t, "virt-fw-vars", `printf '{"variables":[{"name":"SecureBootEnable","guid":"f0a30bc7-af08-4556-99c4-001009c93a44","data":"00"},{"name":"SetupMode","guid":"8be4df61-93ca-11d2-aa0d-00e098032b8c","data":"01"}]}'`)
+	fakeCommand(t, "virt-fw-vars", `echo "no variable store found" >&2; exit 1`)
 	next := vm
 	next.Revision, next.Name, next.Boot.SecureBoot = 1, "renamed-guest", protocol.SecureBootOn
 	r, err := env.engine.Execute(ctx, protocol.Command{OperationID: "edit", Kind: "vm-update", VM: &next}, nil)
-	if err != nil || r.Status != "failed" || !strings.Contains(r.Error, "no enrolled Secure Boot keys") {
-		t.Fatalf("enabling Secure Boot without keys = %+v, %v", r, err)
+	if err != nil || r.Status != "failed" || !strings.Contains(r.Error, "no variable store found") {
+		t.Fatalf("Secure Boot change of an unreadable store = %+v, %v", r, err)
 	}
 	if got := readTestFile(t, filepath.Join(env.domainDir, vm.ID+".xml")); !strings.Contains(got, "<name>"+vm.Name+"</name>") {
 		t.Fatalf("libvirt name changed: %q", got)

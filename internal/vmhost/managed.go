@@ -296,8 +296,9 @@ type managedJournal struct {
 	FirmwareMoveOldTPM   string `json:"firmware_move_old_tpm,omitempty"`
 	FirmwareMoveNewTPM   string `json:"firmware_move_new_tpm,omitempty"`
 	// SecureBootNVRAM is an in-place logical update of the UEFI store.  The staged hashes make
-	// an interrupted native edit observable: Core only retries while the original store remains,
-	// and only accepts the result after the exact desired value is present.
+	// an interrupted native edit observable: Core only retries while the original store remains, or
+	// from the complete new copy when a volume was left half written, and only accepts the result
+	// after the exact desired value is present.
 	SecureBootNVRAM     string `json:"secure_boot_nvram,omitempty"`
 	SecureBootTemporary string `json:"secure_boot_temporary,omitempty"`
 	SecureBootBefore    string `json:"secure_boot_before,omitempty"`
@@ -5430,7 +5431,7 @@ func updateProvenUnapplied(ctx context.Context, js []managedJournal, j managedJo
 		return false
 	}
 	if j.Stage == secureBootVariablesStage {
-		if digest, _, err := firmwareVariablesDigest(j.SecureBootNVRAM); err != nil || digest != j.SecureBootBefore {
+		if digest, _, _, _, err := secureBootStore(ctx, j.SecureBootNVRAM); err != nil || digest != j.SecureBootBefore {
 			return false
 		}
 	}
@@ -9120,11 +9121,16 @@ func secureBootChanged(before, after protocol.VMCreateSpec) bool {
 }
 
 type firmwareVariablesJSON struct {
-	Variables []struct {
-		Name string `json:"name"`
-		GUID string `json:"guid"`
-		Data string `json:"data"`
-	} `json:"variables"`
+	Version   int                `json:"version"`
+	Variables []firmwareVariable `json:"variables"`
+}
+
+type firmwareVariable struct {
+	Name string `json:"name"`
+	GUID string `json:"guid"`
+	Attr int    `json:"attr"`
+	Data string `json:"data"`
+	Time string `json:"time,omitempty"`
 }
 
 const (
@@ -9135,9 +9141,8 @@ const (
 )
 
 // firmwareVariablesState uses the supported Debian virt-fw-vars JSON output, rather than
-// parsing its human-readable print format. A Secure Boot enable requires an already enrolled
-// PK and, when the offline store exposes it, SetupMode false; inventing or replacing keys belongs
-// to a later explicit policy.
+// parsing its human-readable print format. enrolled needs a PK and, when the offline store
+// exposes it, SetupMode false.
 func firmwareVariablesState(ctx context.Context, path string) (enabled, enrolled bool, err error) {
 	vars, err := readFirmwareVariables(ctx, path)
 	if err != nil {
@@ -9159,8 +9164,9 @@ func firmwareVariablesState(ctx context.Context, path string) (enabled, enrolled
 		}
 		values[variable.Name] = variable.Data
 	}
+	// The firmware build without Secure Boot never writes SecureBootEnable.
 	secureBoot, ok := values["SecureBootEnable"]
-	if !ok || (secureBoot != "00" && secureBoot != "01") {
+	if ok && secureBoot != "00" && secureBoot != "01" {
 		return false, false, errors.New("VM firmware SecureBootEnable state is invalid")
 	}
 	if setupMode, ok := values["SetupMode"]; ok && setupMode != "00" && setupMode != "01" {
@@ -9174,7 +9180,11 @@ func firmwareVariablesState(ctx context.Context, path string) (enabled, enrolled
 }
 
 func readFirmwareVariables(ctx context.Context, path string) (firmwareVariablesJSON, error) {
-	b, err := run(ctx, "virt-fw-vars", "--input", path, "--output-json", "-")
+	var b []byte
+	err := withRawFirmwareVariables(ctx, path, func(raw string) (err error) {
+		b, err = run(ctx, "virt-fw-vars", "--input", raw, "--output-json", "-")
+		return err
+	})
 	if err != nil {
 		return firmwareVariablesJSON{}, errors.New("cannot inspect VM firmware variables: " + err.Error())
 	}
@@ -9193,9 +9203,19 @@ func readFirmwareVariables(ctx context.Context, path string) (firmwareVariablesJ
 	return vars, nil
 }
 
+// withRawFirmwareVariables gives use the variable store at path as a raw file: the store itself, or
+// a private copy of a volume's guest-visible content.
+func withRawFirmwareVariables(ctx context.Context, path string, use func(raw string) error) error {
+	if nvramVolume(path) {
+		return withRawNVRAMVolume(ctx, path, use)
+	}
+	return use(path)
+}
+
 // secureBootVariablesPreserved makes the native tool's intended logical in-place behavior an
 // observed requirement: every existing variable except the documented Secure Boot controls must
-// be byte-for-byte unchanged. This protects Boot####, BootOrder and operator-provided keys.
+// be byte-for-byte unchanged. This protects Boot####, BootOrder and operator-provided keys. Turning
+// Secure Boot on may add the keys a store lacks (secureBootKeys), never replace one.
 func secureBootVariablesPreserved(ctx context.Context, source, output string, enabled bool) error {
 	before, err := readFirmwareVariables(ctx, source)
 	if err != nil {
@@ -9205,7 +9225,7 @@ func secureBootVariablesPreserved(ctx context.Context, source, output string, en
 	if err != nil {
 		return err
 	}
-	key := func(name, guid string) string { return name + "\x00" + strings.ToLower(guid) }
+	key := firmwareVariableKey
 	values := func(vars firmwareVariablesJSON) map[string]string {
 		out := map[string]string{}
 		for _, variable := range vars.Variables {
@@ -9225,12 +9245,45 @@ func secureBootVariablesPreserved(ctx context.Context, source, output string, en
 	}
 	for k := range right {
 		if !allowed(k) {
-			if _, exists := left[k]; !exists {
+			if _, exists := left[k]; !exists && !(enabled && isSecureBootKey(k)) {
 				return errors.New("VM firmware tool added an unexpected guest variable")
 			}
 		}
 	}
 	return nil
+}
+
+func firmwareVariableKey(name, guid string) string { return name + "\x00" + strings.ToLower(guid) }
+
+func isSecureBootKey(key string) bool {
+	return slices.Contains([]string{
+		firmwareVariableKey("PK", efiGlobalVariableGUID), firmwareVariableKey("KEK", efiGlobalVariableGUID),
+		firmwareVariableKey("db", efiImageSecurityDatabaseGUID), firmwareVariableKey("dbx", efiImageSecurityDatabaseGUID),
+	}, key)
+}
+
+// secureBootKeys writes to path, for virt-fw-vars --set-json, the keys a new VM with Secure Boot
+// on starts with that the store at nvram lacks.
+func secureBootKeys(ctx context.Context, nvram, path string) error {
+	store, err := readFirmwareVariables(ctx, nvram)
+	if err != nil {
+		return err
+	}
+	keys, err := readFirmwareVariables(ctx, filepath.Join(ovmfDir, "OVMF_VARS_4M.ms.fd"))
+	if err != nil {
+		return err
+	}
+	keys.Variables = slices.DeleteFunc(keys.Variables, func(v firmwareVariable) bool {
+		key := firmwareVariableKey(v.Name, v.GUID)
+		return !isSecureBootKey(key) || slices.ContainsFunc(store.Variables, func(have firmwareVariable) bool {
+			return firmwareVariableKey(have.Name, have.GUID) == key
+		})
+	})
+	b, err := json.Marshal(keys)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, b, 0600)
 }
 
 // firmwareVariablesDigest hashes a variable store, or a Secure Boot edit's temporary copy of one,
@@ -9264,6 +9317,21 @@ func secureBootMetadata(info os.FileInfo) (mode, uid, gid uint32, err error) {
 		return 0, 0, 0, errors.New("cannot read VM firmware variable store ownership")
 	}
 	return uint32(info.Mode().Perm()), stat.Uid, stat.Gid, nil
+}
+
+// secureBootStore is the digest of the variable store at path and the owner and mode its new copy
+// takes. A volume's digest is of its guest-visible content, and its copy is Core's own file.
+func secureBootStore(ctx context.Context, path string) (digest string, mode, uid, gid uint32, err error) {
+	if nvramVolume(path) {
+		digest, _, err = nvramVolumeRawDigest(ctx, path)
+		return digest, 0600, uint32(os.Getuid()), uint32(os.Getgid()), err
+	}
+	digest, info, err := firmwareVariablesDigest(path)
+	if err != nil {
+		return "", 0, 0, 0, err
+	}
+	mode, uid, gid, err = secureBootMetadata(info)
+	return digest, mode, uid, gid, err
 }
 
 func preserveFirmwareXattrs(source, target string) error {
@@ -9300,8 +9368,18 @@ func preserveFirmwareXattrs(source, target string) error {
 	return nil
 }
 
+// secureBootCopyBase is what the new copy of the store at nvram is named after: the store itself, or
+// for a volume a file in this host's variable store directory.
+func secureBootCopyBase(nvram string) string {
+	if nvramVolume(nvram) {
+		return filepath.Join(firmwareVariablesDir, filepath.Base(nvram))
+	}
+	return nvram
+}
+
 func secureBootTemporary(path string, mode, uid, gid uint32) (string, error) {
-	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".secure-boot-")
+	base := secureBootCopyBase(path)
+	f, err := os.CreateTemp(filepath.Dir(base), "."+filepath.Base(base)+".secure-boot-")
 	if err != nil {
 		return "", err
 	}
@@ -9309,7 +9387,7 @@ func secureBootTemporary(path string, mode, uid, gid uint32) (string, error) {
 	if err = f.Chmod(os.FileMode(mode)); err == nil {
 		err = f.Chown(int(uid), int(gid))
 	}
-	if err == nil {
+	if err == nil && base == path {
 		err = preserveFirmwareXattrs(path, name)
 	}
 	if closeErr := f.Close(); err == nil {
@@ -9322,11 +9400,12 @@ func secureBootTemporary(path string, mode, uid, gid uint32) (string, error) {
 	return name, nil
 }
 
-// secureBootTemporaryOf reports the temporary copy secureBootTemporary makes beside the store
-// at nvram, whatever the store is called.
+// secureBootTemporaryOf reports the temporary copy secureBootTemporary makes of the store at
+// nvram, whatever the store is called.
 func secureBootTemporaryOf(nvram, path string) bool {
-	return filepath.Clean(path) == path && filepath.Dir(path) == filepath.Dir(nvram) &&
-		strings.HasPrefix(filepath.Base(path), "."+filepath.Base(nvram)+".secure-boot-")
+	base := secureBootCopyBase(nvram)
+	return filepath.Clean(path) == path && filepath.Dir(path) == filepath.Dir(base) &&
+		strings.HasPrefix(filepath.Base(path), "."+filepath.Base(base)+".secure-boot-")
 }
 
 func removeSecureBootTemporary(nvram, path string) error {
@@ -9394,7 +9473,7 @@ func (e *ManagedEngine) prepareSecureBootVariables(ctx context.Context, j *manag
 	if len(j.SecureBootPreviousDomain) == 0 {
 		return errors.New("Core did not record the VM's Secure Boot setting before the change; check the VM on its host")
 	}
-	path, digest, mode, uid, gid, err := secureBootSource(ctx, j.Domain, j.SecureBootEnabled)
+	path, digest, mode, uid, gid, err := secureBootSource(ctx, j.Domain)
 	if err != nil {
 		return err
 	}
@@ -9404,34 +9483,23 @@ func (e *ManagedEngine) prepareSecureBootVariables(ctx context.Context, j *manag
 }
 
 // secureBootSource reads, without changing anything, the variable store a Secure Boot edit
-// would modify and refuses the edit when the store cannot carry the requested state.
-func secureBootSource(ctx context.Context, domainXML []byte, enabled bool) (path, digest string, mode, uid, gid uint32, err error) {
+// would modify. A volume must be active on this host.
+func secureBootSource(ctx context.Context, domainXML []byte) (path, digest string, mode, uid, gid uint32, err error) {
 	var domain managedDomain
 	if xml.Unmarshal(domainXML, &domain) != nil || domain.OS.NVRAM.location() == "" {
 		return "", "", 0, 0, 0, errors.New("cannot read VM firmware variable store before changing Secure Boot")
 	}
 	path = domain.OS.NVRAM.location()
-	if nvramVolume(path) {
-		return "", "", 0, 0, 0, errors.New("Secure Boot cannot be changed for a VM whose firmware variables are on shared LVM; create the VM with the Secure Boot setting it needs")
-	}
 	if err = firmwareVariablesFile(path); err != nil {
 		return "", "", 0, 0, 0, err
 	}
-	digest, info, err := firmwareVariablesDigest(path)
-	if err != nil {
+	if digest, mode, uid, gid, err = secureBootStore(ctx, path); err != nil {
 		return "", "", 0, 0, 0, err
 	}
-	if enabled {
-		_, enrolled, err := firmwareVariablesState(ctx, path)
-		if err != nil {
-			return "", "", 0, 0, 0, err
-		}
-		if !enrolled {
-			return "", "", 0, 0, 0, errors.New("this VM's firmware variables have no enrolled Secure Boot keys; recreate the VM with Secure Boot on or wait for a Secure Boot enrollment policy")
-		}
+	if _, _, err = firmwareVariablesState(ctx, path); err != nil {
+		return "", "", 0, 0, 0, err
 	}
-	mode, uid, gid, err = secureBootMetadata(info)
-	return path, digest, mode, uid, gid, err
+	return path, digest, mode, uid, gid, nil
 }
 
 // finishSecureBootVariables is safe after a process death: source and temporary hashes decide
@@ -9443,12 +9511,18 @@ func (e *ManagedEngine) finishSecureBootVariables(ctx context.Context, j *manage
 	if err := firmwareVariablesFile(j.SecureBootNVRAM); err != nil {
 		return err
 	}
-	digest, info, err := firmwareVariablesDigest(j.SecureBootNVRAM)
+	digest, mode, uid, gid, err := secureBootStore(ctx, j.SecureBootNVRAM)
+	if nvramVolume(j.SecureBootNVRAM) && j.SecureBootAfter != "" && (err != nil || digest != j.SecureBootBefore && digest != j.SecureBootAfter) {
+		// Writing a volume is not atomic. Its complete new copy was saved first, so write it again.
+		if err = secureBootTemporaryValid(ctx, j.SecureBootTemporary, *j); err != nil {
+			return err
+		}
+		return e.replaceSecureBootStore(ctx, j)
+	}
 	if err != nil {
 		return err
 	}
-	mode, uid, gid, metaErr := secureBootMetadata(info)
-	if metaErr != nil || mode != j.SecureBootMode || uid != j.SecureBootUID || gid != j.SecureBootGID {
+	if mode != j.SecureBootMode || uid != j.SecureBootUID || gid != j.SecureBootGID {
 		return errors.New("VM firmware variable store ownership changed during Secure Boot update")
 	}
 	if digest == j.SecureBootAfter && j.SecureBootAfter != "" {
@@ -9493,13 +9567,7 @@ func (e *ManagedEngine) finishSecureBootVariables(ctx context.Context, j *manage
 		if err = e.save(*j); err != nil {
 			return err
 		}
-		args := []string{"--input", j.SecureBootNVRAM, "--output", j.SecureBootTemporary}
-		if j.SecureBootEnabled {
-			args = append(args, "--secure-boot")
-		} else {
-			args = append(args, "--set-false", "SecureBootEnable")
-		}
-		if _, err = run(ctx, "virt-fw-vars", args...); err != nil {
+		if err = writeSecureBootCopy(ctx, *j); err != nil {
 			return fmt.Errorf("cannot update VM Secure Boot variables: %w", err)
 		}
 	}
@@ -9519,11 +9587,55 @@ func (e *ManagedEngine) finishSecureBootVariables(ctx context.Context, j *manage
 	if err = e.save(*j); err != nil {
 		return err
 	}
-	if err = os.Rename(j.SecureBootTemporary, j.SecureBootNVRAM); err != nil {
-		return err
+	return e.replaceSecureBootStore(ctx, j)
+}
+
+// writeSecureBootCopy writes the store with the requested Secure Boot state to its temporary copy.
+func writeSecureBootCopy(ctx context.Context, j managedJournal) error {
+	args := []string{"--output", j.SecureBootTemporary}
+	if j.SecureBootEnabled {
+		_, enrolled, err := firmwareVariablesState(ctx, j.SecureBootNVRAM)
+		if err != nil {
+			return err
+		}
+		if !enrolled {
+			dir, err := os.MkdirTemp("", "nex-secure-boot-")
+			if err != nil {
+				return err
+			}
+			defer os.RemoveAll(dir)
+			keys := filepath.Join(dir, "keys.json")
+			if err = secureBootKeys(ctx, j.SecureBootNVRAM, keys); err != nil {
+				return err
+			}
+			args = append(args, "--set-json", keys)
+		}
+		args = append(args, "--secure-boot")
+	} else {
+		args = append(args, "--set-false", "SecureBootEnable")
 	}
-	if err = syncManagedDir(filepath.Dir(j.SecureBootNVRAM)); err != nil {
+	return withRawFirmwareVariables(ctx, j.SecureBootNVRAM, func(raw string) error {
+		_, err := run(ctx, "virt-fw-vars", append(args, "--input", raw)...)
 		return err
+	})
+}
+
+// replaceSecureBootStore puts the verified new copy in place of the store.
+func (e *ManagedEngine) replaceSecureBootStore(ctx context.Context, j *managedJournal) error {
+	if nvramVolume(j.SecureBootNVRAM) {
+		if err := writeNVRAMVolume(ctx, j.SecureBootTemporary, j.SecureBootNVRAM, j.SecureBootAfter); err != nil {
+			return err
+		}
+		if err := removeSecureBootTemporary(j.SecureBootNVRAM, j.SecureBootTemporary); err != nil {
+			return err
+		}
+	} else {
+		if err := os.Rename(j.SecureBootTemporary, j.SecureBootNVRAM); err != nil {
+			return err
+		}
+		if err := syncManagedDir(filepath.Dir(j.SecureBootNVRAM)); err != nil {
+			return err
+		}
 	}
 	j.Stage = secureBootDefiningStage
 	return e.save(*j)
@@ -9576,6 +9688,13 @@ func (e *ManagedEngine) finishUpdateFirmware(ctx context.Context, j *managedJour
 	}
 	if state, err := ManagedVMState(ctx, j.Command.VM.ID); err != nil || state != "shut off" {
 		return errors.New("the VM must be stopped to finish changing Secure Boot")
+	}
+	js, err := e.journals()
+	if err != nil {
+		return err
+	}
+	if err = activateVMVolumes(ctx, js, *j.Command.VM, "ey"); err != nil {
+		return err
 	}
 	if j.Stage == secureBootVariablesStage {
 		if err := e.finishSecureBootVariables(ctx, j); err != nil {
@@ -9807,6 +9926,7 @@ func (e *ManagedEngine) reconcile(ctx context.Context, j managedJournal) (r prot
 	}
 	// An interrupted edit is proven the same way, in whichever state it was applied.
 	if j.Command.Kind == "vm-update" && firmwareUpdatePending(j) {
+		defer releaseStoppedVMVolumes(ctx, js, j.Command.VM.ID)
 		if err := e.finishUpdateFirmware(ctx, &j); err != nil {
 			j.Result.Status, j.Result.Error = "needs_attention", "interrupted edit: "+err.Error()+"; inspect the VM on its host, then stop it and submit the edit again"
 			j.Result.ObservedAt = time.Now().UTC()
@@ -12012,7 +12132,7 @@ func (e *ManagedEngine) update(ctx context.Context, j *managedJournal, js []mana
 			j.SecureBootPreviousDomain = current
 			if j.SecureBootNVRAM == "" {
 				// Refuse while nothing has been allocated, renamed or recorded as started.
-				if _, _, _, _, _, err = secureBootSource(ctx, j.Domain, v.Boot.SecureBootEnabled()); err != nil {
+				if _, _, _, _, _, err = secureBootSource(ctx, j.Domain); err != nil {
 					return err
 				}
 			}

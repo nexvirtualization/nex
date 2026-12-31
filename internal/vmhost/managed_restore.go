@@ -349,7 +349,7 @@ func restoreFirmwareArtifact(src RestoreSource, kind string) (*protocol.BackupFi
 }
 
 // The Core image ships both raw templates with its OVMF firmware.
-var restoreOVMFDir = "/usr/share/OVMF"
+var ovmfDir = "/usr/share/OVMF"
 
 // writeRestoreNVRAM writes a UEFI VM's variable store: a file in the restore's folder or a
 // volume the restore creates, holding the staged store, then checks its digest.
@@ -373,7 +373,7 @@ func writeRestoreNVRAM(ctx context.Context, out RestoreOutputs, src RestoreSourc
 		if out.Spec.Boot.SecureBootEnabled() {
 			name = "OVMF_VARS_4M.ms.fd"
 		}
-		source = filepath.Join(restoreOVMFDir, name)
+		source = filepath.Join(ovmfDir, name)
 		sum, size, err := fileSHA256Context(ctx, source)
 		if err != nil || size == 0 {
 			return errors.New("the UEFI variable template is unavailable. Repair Nex Core or choose another host")

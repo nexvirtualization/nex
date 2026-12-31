@@ -5,6 +5,12 @@ Notable changes to Nex, newest first. Versions follow [Semantic Versioning](http
 
 ## [Unreleased]
 
+## [0.11.7-pre1] - 2027-01-01
+
+### Bug Fixes
+
+- **Secure Boot can be switched on or off on any storage.** This now works for VMs on shared iSCSI, and for VMs created with Secure Boot off. Shut the VM down first.
+
 ## [0.11.6-pre1] - 2027-01-01
 
 ### Bug Fixes

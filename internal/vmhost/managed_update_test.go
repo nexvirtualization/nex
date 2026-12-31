@@ -13,7 +13,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
-	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -1981,23 +1980,14 @@ func TestRefusedSecureBootChangeReleasesTheVM(t *testing.T) {
 	if r, err := env.engine.Execute(ctx, protocol.Command{OperationID: "create", Kind: "vm-create", VM: &vm}, nil); err != nil || r.Status != "succeeded" {
 		t.Fatalf("create = %+v, %v", r, err)
 	}
-	path := filepath.Join(env.domainDir, vm.ID+".xml")
-	domain := readTestFile(t, path)
-	file := regexp.MustCompile(`(?s)<nvram.*?</nvram>`)
-	if !file.MatchString(domain) {
-		t.Fatalf("no variable store in %s", domain)
-	}
-	volume := `<nvram type="block" format="qcow2"><source dev="` + lvmVolumePath(lvmTestVG, lvmNVRAMName(vm.ID)) + `"></source></nvram>`
-	if err := os.WriteFile(path, []byte(file.ReplaceAllString(domain, volume)), 0600); err != nil {
-		t.Fatal(err)
-	}
+	fakeCommand(t, "virt-fw-vars", "echo 'no variable store found' >&2; exit 1")
 	next := vm
 	next.Revision++
 	next.Disks = slices.Clone(vm.Disks)
 	next.Disks[0].Bus, next.Boot.SecureBoot = "sata", protocol.SecureBootOff
 	next.Disks = append(next.Disks, protocol.VMDisk{StorageID: env.repoID, Name: "data", SizeGiB: 1, Bus: "virtio", Thin: true, Cache: "none"})
 	r, err := env.engine.Execute(ctx, protocol.Command{OperationID: "edit", Kind: "vm-update", VM: &next}, nil)
-	if err != nil || r.Status != "failed" || !strings.Contains(r.Error, "Secure Boot cannot be changed") {
+	if err != nil || r.Status != "failed" || !strings.Contains(r.Error, "no variable store found") {
 		t.Fatalf("change = %+v, %v", r, err)
 	}
 	if _, err := env.engine.FailedVMUpdateEvidence(ctx, vm.ID, "edit", next); err != nil {
@@ -2016,7 +2006,7 @@ func TestFailedSecureBootWriteReleasesTheVM(t *testing.T) {
 	if r, err := env.engine.Execute(ctx, protocol.Command{OperationID: "create", Kind: "vm-create", VM: &vm}, nil); err != nil || r.Status != "succeeded" {
 		t.Fatalf("create = %+v, %v", r, err)
 	}
-	fakeCommand(t, "virt-fw-vars", "echo 'no space left' >&2; exit 1")
+	fakeCommand(t, "virt-fw-vars", `case "$*" in *--output-json*) echo '{"variables":[]}';; *) echo 'no space left' >&2; exit 1;; esac`)
 	next := vm
 	next.Revision++
 	next.Boot.SecureBoot = protocol.SecureBootOff

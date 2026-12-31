@@ -127,12 +127,12 @@ func TestRestoreFreshFirmwareAndRecordedMedia(t *testing.T) {
 			l := newRestoreLab(t)
 			newFakeTPMHost(t)
 			setForTest(t, &backupNVRAMOwner, func(context.Context) (int, int, error) { return os.Getuid(), os.Getgid(), nil })
-			setForTest(t, &restoreOVMFDir, t.TempDir())
+			setForTest(t, &ovmfDir, t.TempDir())
 			template := "OVMF_VARS_4M.fd"
 			if secure == "on" {
 				template = "OVMF_VARS_4M.ms.fd"
 			}
-			if err := os.WriteFile(filepath.Join(restoreOVMFDir, template), []byte("firmware template"), 0600); err != nil {
+			if err := os.WriteFile(filepath.Join(ovmfDir, template), []byte("firmware template"), 0600); err != nil {
 				t.Fatal(err)
 			}
 			v := l.vm

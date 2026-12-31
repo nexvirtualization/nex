@@ -103,8 +103,9 @@ func managedVMOwns(s protocol.StorageRegistration, root, vmID, path string) bool
 }
 
 // checkManagedVolume is the block counterpart of the regular, single-link file check: the
-// path must be the device node udev publishes for an active logical volume.
-func checkManagedVolume(path string) error {
+// path must be the device node udev publishes for an active logical volume. Tests stand files in for
+// device nodes.
+var checkManagedVolume = func(path string) error {
 	if _, _, ok := lvmVolumeOf(path); !ok {
 		return errors.New("VM volume path is not a Nex logical volume")
 	}
@@ -812,17 +813,45 @@ func restoreVolumeImage(ctx context.Context, source, format, destination string,
 
 // nvramVolumeRawDigest is the SHA-256 and size of an NVRAM volume's guest-visible content,
 // the form a backup artifact records.
-func nvramVolumeRawDigest(ctx context.Context, path string) (string, int64, error) {
+func nvramVolumeRawDigest(ctx context.Context, path string) (digest string, size int64, err error) {
+	err = withRawNVRAMVolume(ctx, path, func(raw string) (err error) {
+		digest, size, err = fileSHA256(raw)
+		return err
+	})
+	return digest, size, err
+}
+
+// withRawNVRAMVolume gives use a private raw copy of an NVRAM volume's guest-visible content.
+func withRawNVRAMVolume(ctx context.Context, path string, use func(raw string) error) error {
 	dir, err := os.MkdirTemp("", "nex-nvram-")
 	if err != nil {
-		return "", 0, err
+		return err
 	}
 	defer os.RemoveAll(dir)
 	raw := filepath.Join(dir, "nvram")
 	if _, err = run(ctx, "qemu-img", "convert", "-f", "qcow2", "-O", "raw", path, raw); err != nil {
-		return "", 0, errors.New("cannot read the VM's NVRAM volume")
+		return errors.New("cannot read the VM's NVRAM volume")
 	}
-	return fileSHA256(raw)
+	return use(raw)
+}
+
+// writeNVRAMVolume replaces the content of an NVRAM volume with the raw store at source and proves
+// the volume shows it.
+func writeNVRAMVolume(ctx context.Context, source, path, digest string) error {
+	if _, err := run(ctx, "qemu-img", "convert", "-f", "raw", "-O", "qcow2", source, path); err != nil {
+		return fmt.Errorf("cannot write the VM's NVRAM volume: %w", err)
+	}
+	f, err := openVolume(path, os.O_RDONLY)
+	if err != nil {
+		return err
+	}
+	if err = errors.Join(f.Sync(), f.Close()); err != nil {
+		return err
+	}
+	if got, _, err := nvramVolumeRawDigest(ctx, path); err != nil || got != digest {
+		return errors.New("the VM's NVRAM volume does not show the firmware variables written to it")
+	}
+	return nil
 }
 
 // qcow2ImageEnd is the length of the qcow2 image written at the start of a volume. A running

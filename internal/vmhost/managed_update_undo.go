@@ -204,19 +204,19 @@ func (e *ManagedEngine) restorePreviousDefinition(ctx context.Context, js []mana
 	if !running && state != "shut off" || running && !slices.Contains([]string{"allocating", "attaching", "ejecting-media"}, j.Stage) {
 		return errors.New("the VM is " + state)
 	}
+	if !running {
+		defer releaseStoppedVMVolumes(ctx, js, id)
+		if err := activateVMVolumes(ctx, js, *previous.Command.VM, "ey"); err != nil {
+			return err
+		}
+	}
 	if j.SecureBootNVRAM != "" {
-		if digest, _, err := firmwareVariablesDigest(j.SecureBootNVRAM); err != nil {
+		if digest, _, _, _, err := secureBootStore(ctx, j.SecureBootNVRAM); err != nil {
 			return err
 		} else if digest != j.SecureBootBefore {
 			return errors.New("the Secure Boot setting is already written")
 		}
 		if err := removeSecureBootTemporary(j.SecureBootNVRAM, j.SecureBootTemporary); err != nil {
-			return err
-		}
-	}
-	if !running {
-		defer releaseStoppedVMVolumes(ctx, js, id)
-		if err := activateVMVolumes(ctx, js, *previous.Command.VM, "ey"); err != nil {
 			return err
 		}
 	}

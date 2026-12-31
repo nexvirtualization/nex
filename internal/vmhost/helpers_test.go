@@ -71,10 +71,10 @@ func writeTestISO(t testing.TB, path string, size ...int) []byte {
 // testFirmwareTemplates stands in for the UEFI variable templates and the owner of a VM's copy.
 func testFirmwareTemplates(t testing.TB) {
 	t.Helper()
-	setForTest(t, &restoreOVMFDir, t.TempDir())
+	setForTest(t, &ovmfDir, t.TempDir())
 	setForTest(t, &backupNVRAMOwner, func(context.Context) (int, int, error) { return os.Getuid(), os.Getgid(), nil })
 	for name, content := range map[string]string{"OVMF_VARS_4M.fd": "plain template", "OVMF_VARS_4M.ms.fd": "secure template"} {
-		if err := os.WriteFile(filepath.Join(restoreOVMFDir, name), []byte(content), 0600); err != nil {
+		if err := os.WriteFile(filepath.Join(ovmfDir, name), []byte(content), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
