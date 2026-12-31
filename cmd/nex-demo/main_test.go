@@ -2,10 +2,12 @@
 package main
 
 import (
+	"flag"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -94,4 +96,20 @@ func TestUnixSocketReplacesOnlyStaleSocket(t *testing.T) {
 		t.Fatalf("restart after crash must replace a stale socket: %v", err)
 	}
 	listener.Close()
+}
+
+// The deploy wrapper is installed separately from the image, so an earlier one
+// can start this binary.
+func TestEarlierDeployWrapperArgumentsAreAccepted(t *testing.T) {
+	args, flags := os.Args, flag.CommandLine
+	defer func() { os.Args, flag.CommandLine = args, flags }()
+	flag.CommandLine = flag.NewFlagSet("nex-demo", flag.ContinueOnError)
+	// -insecure-cookie with -socket is refused right after parsing, so run
+	// returns that error only if it accepted every argument before it.
+	os.Args = []string{"nex-demo", "-socket", filepath.Join(t.TempDir(), "demo.sock"), "-ui-dir", "/app/web",
+		"-docs-dir", "/app/docs", "-source-archive", "/app/source.tar.gz",
+		"-public-origin", "https://demo.example.com", "-insecure-cookie"}
+	if err := run(); err == nil || !strings.Contains(err.Error(), "insecure cookies") {
+		t.Fatalf("earlier wrapper arguments were not accepted: %v", err)
+	}
 }

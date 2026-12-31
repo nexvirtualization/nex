@@ -31,6 +31,7 @@ func run() error {
 	socket := flag.String("socket", "", "UNIX socket path; refuses any existing filesystem entry")
 	ui := flag.String("ui-dir", "/app/web", "Built demo web assets directory")
 	docs := flag.String("docs-dir", "docs/api", "Authoritative API reference assets directory")
+	flag.String("source-archive", "", "ignored; a deploy wrapper from an earlier release still passes it")
 	origin := flag.String("public-origin", "https://demo.example.com", "Fixed browser origin; HTTPS required in production")
 	insecure := flag.Bool("insecure-cookie", false, "Development only: allow non-Secure cookies with a loopback HTTP origin")
 	healthcheck := flag.Bool("healthcheck", false, "Check the existing demo server's /healthz and exit")
