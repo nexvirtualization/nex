@@ -23,7 +23,7 @@ To deploy Nex Controller on the same server with the default settings, you need 
 and 36 GiB of free storage after installation. These figures include 2 GiB of memory and 4 GiB of storage
 reserved for the host.
 
-1. Download the installer from [nexvirtualization.com](https://nexvirtualization.com/downloads/) and
+1. Download the installer from [nexvirtualization.com](https://nexvirtualization.com) and
    install it on a server. It erases the disks you select.
 2. Open `https://YOUR-HOST:9443` and choose **Deploy Controller**.
 3. Sign in to Nex Controller and create your first virtual machine.
