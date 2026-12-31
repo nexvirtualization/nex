@@ -1,7 +1,9 @@
 # Nex
 
-Nex is an open source virtualization platform for home labs and small businesses, built on Debian,
-KVM/QEMU and libvirt.
+Nex is an open source virtualization platform built on Debian, KVM/QEMU and libvirt.
+
+It's a fresh take on virtualization: a modern interface on top of standard, well-supported protocols
+and libraries.
 
 - **Nex Core** installs on your servers. It runs your virtual machines, storage, networks, backups and
   Docker apps.
