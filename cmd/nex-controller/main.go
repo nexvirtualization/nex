@@ -64,7 +64,7 @@ func main() {
 	flag.StringVar(&passwordFile, "admin-password-file", "", "first administrator password file (nonempty; maximum 1024 UTF-8 bytes; no NUL or line breaks)")
 	flag.StringVar(&cfg.UIPath, "ui-dir", "web/dist", "built web UI directory")
 	flag.StringVar(&cfg.DocsPath, "docs-dir", "docs/api", "generated API reference directory")
-	flag.StringVar(&cfg.SourcePath, "source-archive", "dist/nex-source.tar.gz", "matching source archive served at /source")
+	flag.String("source-archive", "", "ignored; a service file from an earlier release still passes it")
 	flag.DurationVar(&cfg.StaleAfter, "stale-after", 30*time.Second, "management connection freshness window")
 	flag.DurationVar(&cfg.AlertDebounce, "alert-debounce", 5*time.Second, "duration a health transition must persist before audit alert")
 	flag.StringVar(&installConfig, "install-config", "", "install.conf of a Controller installed from the bundle; selects bundle mode")
@@ -76,9 +76,6 @@ func main() {
 	}
 	if cert == "" || key == "" {
 		log.Fatal("-tls-cert and -tls-key required")
-	}
-	if _, err := os.Stat(cfg.SourcePath); err != nil {
-		log.Fatal("matching -source-archive required: ", err)
 	}
 	if b, err := os.ReadFile(cert); err != nil {
 		log.Fatal("cannot read -tls-cert: ", err)

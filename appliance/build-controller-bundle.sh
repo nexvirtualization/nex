@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Entry point (run with --entrypoint) of the nex-appliance-builder container for the Controller bundle: the install form
 # for any systemd Linux. Builds a fully static Controller against musl, the web UI, and
-# packs them with the matching source, the pinned update trust and the installer files into
+# packs them with the pinned update trust and the installer files into
 # /output/nex-controller-<version>-linux-amd64.tar.gz. Inputs: /input/nex-source.tar.gz, /input/trust.json, NEX_VERSION.
 set -euo pipefail
 umask 022
@@ -40,10 +40,12 @@ install -d "$t/bin" "$t/share" "$t/lib/systemd"
 install -m 755 /build/nex-controller "$t/bin/nex-controller"
 cp -r /build/web/dist "$t/share/dist"
 cp -r /build/docs/api "$t/share/api"
-install -m 644 /input/nex-source.tar.gz "$t/share/nex-source.tar.gz"
 install -m 644 /input/trust.json "$t/share/trust.json"
 install -m 644 /build/LICENSE /build/NOTICE /build/ARTWORK-LICENSE.md "$t/share/"
 install -m 644 /usr/local/go/LICENSE "$t/share/go-LICENSE"
+install -d "$t/share/go-modules"
+# Go module notices: the binary links these modules, so their license texts travel with it.
+(cd /build/vendor && find . -type f \( -iname 'LICENSE*' -o -iname 'COPYING*' -o -iname 'NOTICE*' \) -exec cp --parents -t "$t/share/go-modules" {} +)
 python3 /build/scripts/build-controller-bundle.py --stage-musl-notice "$t/share"
 install -m 644 /build/packaging/controller-bundle/nex-controller.service /build/packaging/controller-bundle/nex-controller-update.path \
     /build/packaging/controller-bundle/nex-controller-update.service "$t/lib/systemd/"
@@ -52,6 +54,6 @@ install -m 755 /build/appliance/controller-update.py "$t/lib/nex-controller-cons
 printf '%s\n' "$version" > "$t/VERSION"
 chmod 644 "$t/VERSION"
 find "$t" -type d -exec chmod 755 {} +
-find "$t/share/dist" "$t/share/api" -type f -exec chmod 644 {} +
+find "$t/share/dist" "$t/share/api" "$t/share/go-modules" -type f -exec chmod 644 {} +
 tar -C /stage --sort=name --owner=0 --group=0 --numeric-owner --mtime="@${SOURCE_DATE_EPOCH:-0}" -cf - "$name" \
     | gzip -n -9 > "/output/$name-linux-amd64.tar.gz"

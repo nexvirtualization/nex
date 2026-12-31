@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Build the Nex Controller bundle: dist/controller-bundle/nex-controller-<version>-linux-amd64.tar.gz.
 
-The bundle is the install form for any systemd Linux (static amd64 Controller, web UI, matching source, pinned update
-trust, installer files). It is built in the same pinned appliance builder image as the Controller guest image; nothing
+The bundle is the install form for any systemd Linux (static amd64 Controller, web UI, pinned update trust,
+installer files). It is built in the same pinned appliance builder image as the Controller guest image; nothing
 is installed on or provisioned to a live host. --trust is the signed trust.json the Controller verifies updates with
 (CI writes it from NEX_UPDATE_TRUST_B64).
 """

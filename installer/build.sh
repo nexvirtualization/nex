@@ -244,8 +244,8 @@ if [[ ${1:-} != --inside ]]; then
     docker_bin=${NEX_DOCKER:-docker}
     : "${NEX_IMAGE_DIR:?NEX_IMAGE_DIR is required: the image release directory built by image/build.sh}"
     : "${NEX_HOSTIMAGE_BIN:?NEX_HOSTIMAGE_BIN is required: the static nex-hostimage that installs the image}"
-    [[ -s dist/appliance/controller-system.img && -s dist/nex-source.tar.gz ]] || {
-        echo 'Build the Controller image and corresponding source with appliance/build.py before building Core and the ISOs.' >&2
+    [[ -s dist/appliance/controller-system.img ]] || {
+        echo 'Build the Controller image with appliance/build.py before building Core and the ISOs.' >&2
         exit 1
     }
     "$docker_bin" build -t nex-iso-builder -f installer/Dockerfile installer
@@ -363,29 +363,15 @@ Bundled media: Fedora virtio-win 0.1.302 with matching Fedora corresponding-sour
 Build UTC: $(date -u +%FT%TZ)
 Nex version: ${NEX_ISO_VERSION:-unknown}
 Nex source: AGPL-3.0-only; upstream packages retain their own licenses.
-Core and Controller on this media were rebuilt from the same corresponding-source
-snapshot for this ISO build (see nex-source.product.sha256).
-Public redistribution requires the matching source bundle and compliance manifest.
+Core and Controller on this media were rebuilt from the same source snapshot for this ISO build.
+Nex source code: https://github.com/nexvirtualization/nex
+Public redistribution requires the matching third-party source bundle and compliance manifest.
 Build recipe: installer/build.sh; the system image on this media is built by image/build.sh.
 BUILD
 ./installer/build-gui.sh
 mkdir -p "$stage/nex/docs"
 [[ -f ARTWORK-LICENSE.md ]] || { echo 'ARTWORK-LICENSE.md is required for branded media.' >&2; exit 1; }
 cp LICENSE NOTICE ARTWORK-LICENSE.md docs/LICENSING.md "$stage/nex/docs/"
-# Full corresponding source from this build (host always regenerates dist/nex-source.tar.gz),
-# plus the installer recipe used to produce this ISO.
-[[ -f /work/dist/nex-source.tar.gz ]] || { echo 'dist/nex-source.tar.gz required; host build must run scripts/build-source.py' >&2; exit 1; }
-source_stage=$(mktemp -d)
-tar -xzf /work/dist/nex-source.tar.gz -C "$source_stage"
-[[ -d $source_stage/nex-source ]] || { echo 'dist/nex-source.tar.gz missing nex-source/ prefix' >&2; exit 1; }
-rm -rf "$source_stage/nex-source/installer"
-cp -a installer "$source_stage/nex-source/"
-cp -f LICENSE NOTICE ARTWORK-LICENSE.md docs/LICENSING.md "$source_stage/nex-source/"
-tar --sort=name --owner=0 --group=0 --numeric-owner -C "$source_stage" -czf "$stage/nex/nex-source.tar.gz" nex-source
-rm -rf "$source_stage"
-(cd "$stage/nex" && sha256sum nex-source.tar.gz > nex-source.tar.gz.sha256)
-# Record that media source matches the regenerated archive inputs.
-cp /work/dist/nex-source.tar.gz.sha256 "$stage/nex/nex-source.product.sha256"
 # A public ISO must have one retained bundle covering the base installer, rebuilt and
 # bundled components, notices, and exact hashes.
 cat > "$cache/source-sources.list" <<SOURCES
@@ -413,7 +399,7 @@ printf "deb-src https://snapshot.debian.org/archive/debian/%s/ trixie main contr
 python3 /work/scripts/build-source-bundle.py \
     --version "$file_version" --iso "$downloads/$iso" --tree "$stage" "${layer_args[@]}" "${image_args[@]}" \
     --apt-sources "$cache/source-sources.list" \
-    --source-input "$cache/virtio-win-retained-source" --source-input "$stage/nex/third-party" --source-input "$stage/nex/nex-source.tar.gz" \
+    --source-input "$cache/virtio-win-retained-source" --source-input "$stage/nex/third-party" \
     --source-input "$downloads/perl-exact-source" --source-cache "$downloads/sources" \
     --output "/work/dist/nex-core-${file_version}-source.tar.gz"
 cp installer/assets/boot-splash.png "$stage/isolinux/splash.png"

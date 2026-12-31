@@ -3277,8 +3277,11 @@ async function runHostsPage(cdp, baseURL) {
   assert.notEqual(aborted.body.request_id, paused.body.request_id);
 
   // Real pointer and key presses: focus goes back to what opened a dialog, and Escape closes one thing at a time.
+  // A busy runner can still be sliding a drawer in after any fixed wait, and a press at a moving button misses it.
+  const settled = () => cdp.eval("Promise.allSettled(document.getAnimations().filter(a => a.effect.getComputedTiming().endTime !== Infinity).map(a => a.finished)).then(() => true)");
   const press = async (expression) => {
     await cdp.eval(`${expression}.scrollIntoView({ block: "center" })`);
+    await settled();
     const { x, y } = await cdp.eval(`(() => { const r = ${expression}.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
     await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
     await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
@@ -3293,7 +3296,6 @@ async function runHostsPage(cdp, baseURL) {
   await open("many");
   await press(button("Updates"));
   await cdp.waitFor(`${updates}?.innerText.includes("Reboot into update…")`, "updates drawer opens");
-  await cdp.eval("new Promise(resolve => setTimeout(resolve, 400))"); // the drawer slides in
   assert.equal(await cdp.eval(`Boolean(${updates}.querySelector('button[aria-label="Close"]'))`), true, "its close button has a name");
   await press(button("Reboot into update…", updates));
   await cdp.waitFor(dialog("Reboot node3 into staged update?"), "the reboot asks first");

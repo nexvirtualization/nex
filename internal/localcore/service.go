@@ -23,9 +23,9 @@ import (
 )
 
 type Config struct {
-	DataDir, AgentStateDir, UIPath, DocsPath, SourcePath string
-	Authenticate                                         func(context.Context, string) error
-	Engine                                               vmhost.Config
+	DataDir, AgentStateDir, UIPath, DocsPath string
+	Authenticate                             func(context.Context, string) error
+	Engine                                   vmhost.Config
 	// ImageUpdate replaces the update engine the service builds for itself (tests).
 	ImageUpdate *nexupdate.Engine
 	// ListenAddr is the HTTPS listen address, from which the host page address is derived.
@@ -286,7 +286,6 @@ func (s *Service) Handler() http.Handler {
 	s.mountRegisteredRoutes(m)
 	m.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { reply(w, 200, map[string]string{"status": "ok"}) })
 	m.Handle("GET /api/docs/", http.StripPrefix("/api/docs/", http.FileServer(http.Dir(s.cfg.DocsPath))))
-	m.HandleFunc("GET /source", func(w http.ResponseWriter, r *http.Request) { http.ServeFile(w, r, s.cfg.SourcePath) })
 	m.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/" {
 			http.ServeFile(w, r, filepath.Join(s.cfg.UIPath, "local.html"))

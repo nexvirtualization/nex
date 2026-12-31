@@ -189,7 +189,6 @@ def main():
             '--tls-cert', str(STATE / 'tls.crt'), '--tls-key', str(STATE / 'tls.key'),
             '--ui-dir', '/usr/share/nex/core-local/web',
             '--docs-dir', '/usr/share/nex/core-local/api',
-            '--source-archive', '/usr/share/nex/core-local/nex-source.tar.gz',
             '--storage-dir', config['storage'], '--bridge', config['bridge'],
             '--libvirt-uri', 'qemu:///system']
     if profile:

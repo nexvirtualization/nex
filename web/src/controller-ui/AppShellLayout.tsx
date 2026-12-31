@@ -1002,7 +1002,7 @@ export function AppShellLayout({
             <a href="/api/docs/">
               API reference
             </a>
-            <a href="/source">
+            <a href="https://github.com/nexvirtualization/nex" target="_blank" rel="noopener noreferrer">
               Source code
             </a>
           </Group>

@@ -1768,41 +1768,6 @@
         }
       }
     },
-    "/source": {
-      "get": {
-        "operationId": "localSource",
-        "summary": "Download matching Nex source",
-        "description": "Public static content. Requires HTTPS. No control operation or session is created.",
-        "security": [],
-        "x-introduced-version": "0.1.0",
-        "x-audience": "host-local client",
-        "responses": {
-          "200": {
-            "description": "Static content",
-            "content": {
-              "application/octet-stream": {
-                "schema": {
-                  "type": "string"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "HTTPS required or invalid JSON/input.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "File not available."
-          }
-        }
-      }
-    },
     "/": {
       "get": {
         "operationId": "localGUI",

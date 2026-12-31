@@ -136,10 +136,25 @@ class ApplianceTests(unittest.TestCase):
                 path = Path(source) / 'stub' if source in directories else Path(source)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text('stub')
+            module = root / 'build/vendor/example.com/module'
+            (root / 'build/vendor').unlink()
+            module.mkdir(parents=True)
+            for name in ('LICENSE', 'NOTICE.txt', 'module.go'):
+                (module / name).write_text('stub')
             (root / 'output').mkdir()
             result = subprocess.run(['bash', '-euo', 'pipefail', '-c', layout], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue((root / 'output/payload/etc/systemd/system/nex-controller.service').is_file())
+            self.assertEqual(sorted(p.name for p in (root / 'output/payload/usr/local/share/nex/go-modules').rglob('*') if p.is_file()),
+                             ['LICENSE', 'NOTICE.txt'])
+
+    def test_nothing_installed_carries_or_serves_the_source_archive(self):
+        for name in ('appliance/build-controller-payload.sh', 'appliance/build-controller-bundle.sh', 'packaging/core-local/build-inside.sh'):
+            uses = [line for line in (ROOT / name).read_text().splitlines()
+                    if '/input/nex-source.tar.gz' in line and not line.startswith('#')]
+            self.assertEqual(uses, ['tar -xzf /input/nex-source.tar.gz --strip-components=1'], name)
+        for name in ('appliance/run-controller.sh', 'packaging/controller-bundle/nex-controller.service', 'packaging/core-local/core-local-setup'):
+            self.assertNotIn('source-archive', (ROOT / name).read_text(), name)
 
     def test_firstboot_has_no_debian_cloud_final_ordering_cycle(self):
         # Debian13 cloud-final and cloud-init.target both run after multi-user.target.
@@ -294,7 +309,7 @@ class ApplianceTests(unittest.TestCase):
             contents = {name: b'private-content' for name in recovery.REQUIRED}
             if variation == 'missing-ca':
                 del contents['var/lib/nex-controller/host-ca.pem']
-            metadata = {'source_sha256': 'version', 'files': {name: hashlib.sha256(data).hexdigest() for name, data in contents.items()}}
+            metadata = {'controller_sha256': 'version', 'files': {name: hashlib.sha256(data).hexdigest() for name, data in contents.items()}}
             if variation == 'tampered':
                 contents['var/lib/nex-controller/controller.db'] = b'corrupted'
             contents['recovery.json'] = json.dumps(metadata).encode()
@@ -308,6 +323,8 @@ class ApplianceTests(unittest.TestCase):
             with tarfile.open(fileobj=stream) as archive:
                 if variation == 'complete':
                     recovery.verify_archive(archive, 'version')
+                    with self.assertRaisesRegex(ValueError, 'mismatched Controller build'):
+                        recovery.verify_archive(archive, 'another build')
                 else:
                     with self.assertRaises(ValueError):
                         recovery.verify_archive(archive, 'version')

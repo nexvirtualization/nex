@@ -16,7 +16,7 @@ from pathlib import Path, PurePosixPath
 
 PATHS = ('var/lib/nex-controller', 'etc/nex-controller')
 REQUIRED = {'var/lib/nex-controller/' + name for name in ('controller.db', 'host-ca.pem', 'host-ca-key.pem', 'appliance-initialized')} | {'etc/nex-controller/tls.crt', 'etc/nex-controller/tls.key'}
-SOURCE = Path('/usr/local/share/nex/nex-source.tar.gz')
+CONTROLLER = Path('/usr/local/lib/nex/nex-controller')
 
 
 def checked_members(archive):
@@ -40,8 +40,8 @@ def verify_archive(archive, version):
     members = checked_members(archive)
     metadata = json.load(archive.extractfile('recovery.json'))
     files = {m.name for m in members if m.isfile() and m.name != 'recovery.json'}
-    if metadata['source_sha256'] != version or not REQUIRED <= files or set(metadata['files']) != files:
-        raise ValueError('incomplete recovery archive or mismatched Nex source version')
+    if metadata.get('controller_sha256') != version or not REQUIRED <= files or set(metadata['files']) != files:
+        raise ValueError('incomplete recovery archive or mismatched Controller build')
     for name in files:
         with archive.extractfile(name) as stream:
             if hashlib.file_digest(stream, 'sha256').hexdigest() != metadata['files'][name]:
@@ -94,7 +94,7 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         parser.error('another Controller owns this state; stop it before recovery')
-    version = hashlib.sha256(SOURCE.read_bytes()).hexdigest()
+    version = hashlib.sha256(CONTROLLER.read_bytes()).hexdigest()
     if args.action == 'export':
         if not Path('/var/lib/nex-controller/appliance-initialized').exists():
             parser.error('only an initialized Controller can be exported')
@@ -110,7 +110,7 @@ def main():
                             files[str(path.relative_to('/'))] = hashlib.file_digest(stream, 'sha256').hexdigest()
             if not REQUIRED <= files.keys():
                 raise ValueError('Controller recovery state is incomplete')
-            metadata = json.dumps({'source_sha256': version, 'files': files}).encode()
+            metadata = json.dumps({'controller_sha256': version, 'files': files}).encode()
             info = tarfile.TarInfo('recovery.json')
             info.size, info.mode = len(metadata), 0o600
             archive.addfile(info, io.BytesIO(metadata))

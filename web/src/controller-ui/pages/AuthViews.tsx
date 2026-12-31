@@ -273,7 +273,13 @@ export function LoginView({
         </Card>
 
         <Group component="footer" gap="sm" justify="center">
-          <Anchor href="/source" size="xs" c="dimmed">
+          <Anchor
+            href="https://github.com/nexvirtualization/nex"
+            target="_blank"
+            rel="noopener noreferrer"
+            size="xs"
+            c="dimmed"
+          >
             Source code
           </Anchor>
           <Text size="xs" c="dimmed">

@@ -198,13 +198,9 @@ assert 'grep -Fx gunzip' in build
 assert 'virtio-win corresponding source RPM missing' in build
 assert 'nex/media/virtio-win' not in build, 'the driver ISO travels once, as a payload'
 assert 'deb-src $source_snapshot trixie main' in build and 'Dir::Etc::sourceparts=-' in gui
-assert 'dist/nex-source.tar.gz required' in build
 assert 'ARTWORK-LICENSE.md is required for branded media.' in build
 assert 'cp LICENSE NOTICE ARTWORK-LICENSE.md docs/LICENSING.md "$stage/nex/docs/"' in build
-assert 'cp -f LICENSE NOTICE ARTWORK-LICENSE.md docs/LICENSING.md "$source_stage/nex-source/"' in build
-assert 'cp -a installer "$source_stage/nex-source/"' in build
-assert re.search(r'tar .* -czf "\$stage/nex/nex-source\.tar\.gz" \\\s*LICENSE NOTICE docs/LICENSING\.md installer', build) is None, \
-    'Do not ship installer-only source as the sole ISO archive'
+assert not re.search(r'nex-(gui-)?source', build + gui), 'Nex source is public only in its repository: not on the ISO, not in the release source bundle'
 # The net installer carries the same boot files and downloads only the image set and payloads.
 fetch = Path('installer/netinst-fetch.sh').read_text()
 assert 'image/*|payload/*/*' in fetch and 'repo/' not in fetch and 'media/' not in fetch

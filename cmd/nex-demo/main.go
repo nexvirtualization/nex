@@ -31,7 +31,6 @@ func run() error {
 	socket := flag.String("socket", "", "UNIX socket path; refuses any existing filesystem entry")
 	ui := flag.String("ui-dir", "/app/web", "Built demo web assets directory")
 	docs := flag.String("docs-dir", "docs/api", "Authoritative API reference assets directory")
-	source := flag.String("source-archive", "/app/source.tar.gz", "Exact corresponding source archive")
 	origin := flag.String("public-origin", "https://demo.example.com", "Fixed browser origin; HTTPS required in production")
 	insecure := flag.Bool("insecure-cookie", false, "Development only: allow non-Secure cookies with a loopback HTTP origin")
 	healthcheck := flag.Bool("healthcheck", false, "Check the existing demo server's /healthz and exit")
@@ -42,7 +41,7 @@ func run() error {
 	if *socket != "" && *insecure {
 		return errors.New("UNIX production mode does not allow insecure cookies")
 	}
-	server, err := demo.New(demo.Config{UIDir: *ui, DocsDir: *docs, SourceArchive: *source, PublicOrigin: *origin, InsecureCookie: *insecure})
+	server, err := demo.New(demo.Config{UIDir: *ui, DocsDir: *docs, PublicOrigin: *origin, InsecureCookie: *insecure})
 	if err != nil {
 		return err
 	}

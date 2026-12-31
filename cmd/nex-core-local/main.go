@@ -71,7 +71,6 @@ func main() {
 	flag.StringVar(&rootSocket, "root-socket", "/run/nex/core-local.sock", "root-only Unix socket for the host console nex cluster commands; empty disables it")
 	flag.StringVar(&cfg.DocsPath, "docs-dir", "docs/api", "generated API reference directory")
 	flag.StringVar(&cfg.UIPath, "ui-dir", "web/local-dist", "host local web assets")
-	flag.StringVar(&cfg.SourcePath, "source-archive", "dist/nex-source.tar.gz", "matching AGPL source archive")
 	flag.StringVar(&cfg.Engine.StorageDir, "storage-dir", "", "existing selected local VM storage")
 	flag.StringVar(&cfg.Engine.Bridge, "bridge", "", "existing selected guest bridge")
 	flag.StringVar(&cfg.Engine.ImagePath, "image", "", "preprovisioned signed appliance image")
@@ -104,9 +103,6 @@ func main() {
 	}
 	if cert == "" || key == "" {
 		log.Fatal("TLS certificate and key required")
-	}
-	if _, err := os.Stat(cfg.SourcePath); err != nil {
-		log.Fatal("matching source archive required")
 	}
 	cfg.Engine.StateDir = cfg.DataDir + "/vmhost"
 	// The embedded agent reports the appliance engine's deployments from this journal.

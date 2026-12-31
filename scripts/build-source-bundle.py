@@ -453,6 +453,7 @@ def main(argv=None):
             'The Debian source directory retains exact Source, Built-Using and Static-Built-Using inputs\n'
             'for every media binary/udeb and installed Core, Controller and optional-layer package;\n'
             'component notices and the recorded firmware/artwork review accompany the release.\n'
+            'It holds third-party source only. Nex source code: https://github.com/nexvirtualization/nex\n'
             'When a compressed nex/payload/<sha256>/virtio-win.iso.gz is on the media, provided sources retain\n'
             'the matching Fedora virtio-win source RPM and nested corresponding source.\n')
         virtio_payload = extracted / 'nex' / 'payload'

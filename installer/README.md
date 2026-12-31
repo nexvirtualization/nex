@@ -57,7 +57,7 @@ with `nex-hostimage verify`, and stops if the Controller image does not match th
 Everything goes to `dist/`:
 
 - `nex-core-<version>-amd64.iso` and its SHA-256 file
-- `nex-core-<version>-source.tar.gz`, the source bundle
+- `nex-core-<version>-source.tar.gz`, the third-party source bundle
 - `nex-core-<version>-compliance-manifest.json` and its SHA-256 file
 - `BUILD.txt`, the build record
 

@@ -17,7 +17,7 @@ UMask=0077
 EnvironmentFile=/etc/nex-controller/install.conf
 # The root-only gate restores any interrupted update before this service can touch its data.
 ExecStartPre=+/opt/nex-controller/update-helper/nex-controller update-recover-before-start
-ExecStart=/bin/sh -c 'if [ -f /etc/nex-controller/admin-password ]; then set -- -admin-password-file /etc/nex-controller/admin-password; fi; exec /opt/nex-controller/current/bin/nex-controller -install-config /etc/nex-controller/install.conf -data-dir /var/lib/nex-controller -listen "$$listen" -tls-cert /etc/nex-controller/tls.crt -tls-key /etc/nex-controller/tls.key -ui-dir /opt/nex-controller/current/share/dist -docs-dir /opt/nex-controller/current/share/api -source-archive /opt/nex-controller/current/share/nex-source.tar.gz "$$@"' nex-controller
+ExecStart=/bin/sh -c 'if [ -f /etc/nex-controller/admin-password ]; then set -- -admin-password-file /etc/nex-controller/admin-password; fi; exec /opt/nex-controller/current/bin/nex-controller -install-config /etc/nex-controller/install.conf -data-dir /var/lib/nex-controller -listen "$$listen" -tls-cert /etc/nex-controller/tls.crt -tls-key /etc/nex-controller/tls.key -ui-dir /opt/nex-controller/current/share/dist -docs-dir /opt/nex-controller/current/share/api "$$@"' nex-controller
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=yes

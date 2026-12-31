@@ -212,13 +212,8 @@ install -m 644 installer/assets/nex-core-lockup.png "$overlay/usr/share/nex-inst
 install -m 644 "$source/src/modules/frontend/gtk/gtk.so" "$overlay/usr/lib/cdebconf/frontend/gtk.so"
 install -m 644 "$source/src/modules/frontend/newt/newt.so" "$overlay/usr/lib/cdebconf/frontend/newt.so"
 (cd "$overlay" && find . -print0 | cpio --null -o -H newc --quiet | gzip -n) >> "$stage/install.amd/gtk/initrd.gz"
-# Retain exact upstream and modified build source, not just a Nex-only patch.
 mkdir -p "$stage/nex/docs"
 cp "$source/debian/copyright" "$stage/nex/docs/cdebconf-copyright"
-tar --sort=name --owner=0 --group=0 --numeric-owner \
-    --exclude='*.opic' --exclude='*.so' -czf "$stage/nex/nex-gui-source.tar.gz" \
-    -C "$cache" cdebconf cdebconf_0.280.dsc cdebconf_0.280.tar.xz
-(cd "$stage/nex" && sha256sum nex-gui-source.tar.gz > nex-gui-source.tar.gz.sha256)
 printf '%s\n' 'Nex custom GTK and text installer shells; cdebconf 0.280 ABI; original Nex additions AGPL-3.0-only.' \
     'Upstream cdebconf BSD-2-Clause; dependency notices and source obligations remain applicable.' \
     > "$stage/nex/docs/gui-build.txt"

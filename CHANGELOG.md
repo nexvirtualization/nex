@@ -5,9 +5,13 @@ Notable changes to Nex, newest first. Versions follow [Semantic Versioning](http
 
 ## [Unreleased]
 
+## [0.11.5-pre1] - 2026-12-31
+
 ### Miscellaneous
 
 - **Get Nex Controller from the website.** The download section now has a Nex Controller card with the current version and a command you can copy to install it on a Linux VM you already have.
+- **Pre-release warning on the website.** The download section now says that Nex is a pre-release and should not be used in production.
+- **No packaged source code.** Nex Core, Nex Controller, the public demo, the installer ISOs and the source download of each release no longer carry a copy of Nex’s source. The source download now holds third-party source only. **Source code** now opens the public repository on GitHub.
 
 ## [0.11.4-pre1] - 2026-12-31
 

@@ -217,7 +217,7 @@ func (cw *compressResponseWriter) close() {
 func compressMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Upgrade") != "" ||
-			r.URL.Path == "/source" || r.URL.Path == "/api/v1/events" ||
+			r.URL.Path == "/api/v1/events" ||
 			strings.HasPrefix(r.URL.Path, "/api/v1/agent/media/") {
 			next.ServeHTTP(w, r)
 			return

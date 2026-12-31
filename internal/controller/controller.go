@@ -31,7 +31,7 @@ import (
 )
 
 type Config struct {
-	DataDir, Username, Password, UIPath, DocsPath, SourcePath string
+	DataDir, Username, Password, UIPath, DocsPath string
 	// ServerCertPEM is the HTTPS certificate this Controller serves; add-host pushes it
 	// to the host as the trust for its Controller connection (not the host-identity CA).
 	ServerCertPEM string
@@ -516,14 +516,6 @@ func (c *Controller) Handler() http.Handler {
 	m.HandleFunc("GET /api/v1/agent/storage/credentials/{handle}", c.agent(c.agentStorageCredential))
 	m.HandleFunc("POST /api/v1/agent/storage/credentials/{handle}/ack", c.agent(c.acknowledgeStorageCredential))
 	m.HandleFunc("POST /api/v1/agent/rotate", c.agent(c.rotate))
-	m.HandleFunc("GET /source", func(w http.ResponseWriter, r *http.Request) {
-		if c.cfg.SourcePath == "" {
-			fail(w, 503, "matching source archive is not configured")
-			return
-		}
-		w.Header().Set("Content-Disposition", `attachment; filename="nex-source.tar.gz"`)
-		http.ServeFile(w, r, c.cfg.SourcePath)
-	})
 	m.Handle("GET /api/docs/", http.StripPrefix("/api/docs/", newStaticFileServer(c.cfg.DocsPath)))
 	m.HandleFunc("GET /api/openapi.json", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-cache")

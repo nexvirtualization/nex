@@ -3598,46 +3598,6 @@
         }
       }
     },
-    "/source": {
-      "get": {
-        "operationId": "downloadSource",
-        "summary": "Download Nex source",
-        "description": "Returns the configured Nex source archive. This is Nex source only, not the full corresponding source for the ISO.",
-        "security": [],
-        "tags": [
-          "Reference and source delivery"
-        ],
-        "x-introduced-version": "0.1.0",
-        "x-audience": "client",
-        "responses": {
-          "200": {
-            "description": "File contents",
-            "content": {
-              "application/gzip": {
-                "schema": {
-                  "type": "string",
-                  "format": "binary"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Configured file is missing."
-          },
-          "503": {
-            "description": "Matching source archive is not configured.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "x-permissions": []
-      }
-    },
     "/api/openapi.json": {
       "get": {
         "operationId": "downloadOpenAPI",

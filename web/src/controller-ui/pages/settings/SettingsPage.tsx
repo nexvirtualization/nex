@@ -3192,8 +3192,13 @@ export function SettingsPage({
                   <Anchor href="/api/docs/" target="_blank" rel="noopener noreferrer" size="xs">
                     API documentation (/api/docs/)
                   </Anchor>
-                  <Anchor href="/source" target="_blank" rel="noopener noreferrer" size="xs">
-                    Source code (/source)
+                  <Anchor
+                    href="https://github.com/nexvirtualization/nex"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    size="xs"
+                  >
+                    Source code
                   </Anchor>
                   <Anchor
                     href="/third-party-notices.txt"

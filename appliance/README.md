@@ -29,7 +29,7 @@ The build regenerates `dist/nex-source.tar.gz`, compiles the Controller and UI i
 | `controller-system.img` | The system disk |
 | `vm-image.json` | SHA-256, root hash, size and the matching `update-publish.py --payload` argument |
 | `components.tsv`, `controller-sources/` | Installed packages, their versions and source accounting |
-| `nex-source.tar.gz`, `LICENSE`, `NOTICE`, `ARTWORK-LICENSE.md` | Source and license files |
+| `LICENSE`, `NOTICE`, `ARTWORK-LICENSE.md` | License files |
 
 To publish the image as an update, pass it to
 `scripts/update-publish.py publish --payload vm-image:controller=FILE`. Its SHA-256 in the signed release manifest is

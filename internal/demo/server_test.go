@@ -38,11 +38,7 @@ func testServer(t *testing.T) *Server {
 			t.Fatal(err)
 		}
 	}
-	source := filepath.Join(t.TempDir(), "source.tar.gz")
-	if err := os.WriteFile(source, []byte("exact matching test archive"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	s, err := New(Config{UIDir: dir, DocsDir: docs, SourceArchive: source, PublicOrigin: "https://demo.example.com"})
+	s, err := New(Config{UIDir: dir, DocsDir: docs, PublicOrigin: "https://demo.example.com"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -358,8 +354,8 @@ func TestStaticTraversalAndSourceDelivery(t *testing.T) {
 		}
 	}
 	w := request(s, "GET", "/source", "", nil, nil)
-	if w.Code != 200 || w.Body.String() != "exact matching test archive" || w.Header().Get("Content-Type") != "application/gzip" {
-		t.Fatalf("source not exact: %d %s", w.Code, w.Body.String())
+	if w.Code != 404 {
+		t.Fatalf("the demo must not offer a source download: %d", w.Code)
 	}
 	w = request(s, "GET", "/", "", nil, nil)
 	if w.Code != 200 || !strings.Contains(w.Body.String(), "<title>Demo</title>") || w.Header().Get("X-Frame-Options") != "DENY" || !strings.Contains(w.Header().Get("Content-Security-Policy"), "script-src 'self'") {
@@ -437,7 +433,7 @@ func TestRefuseUIEscapingSymlinks(t *testing.T) {
 	if err := os.Symlink(target, filepath.Join(dir, "app.js")); err != nil {
 		t.Fatal(err)
 	}
-	_, err := New(Config{UIDir: dir, SourceArchive: target, PublicOrigin: "https://demo.example.com"})
+	_, err := New(Config{UIDir: dir, PublicOrigin: "https://demo.example.com"})
 	if err == nil {
 		t.Fatal("accepted UI symlink escaping asset root")
 	}
@@ -494,30 +490,6 @@ func TestHashedChunksAreImmutableAndShellIsNot(t *testing.T) {
 	}
 	if w := request(s, "GET", "/", "", nil, nil); w.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("shell must not be cached: %v", w.Header())
-	}
-}
-
-func TestSourceDownloadOutlivesListenerWriteTimeout(t *testing.T) {
-	s := testServer(t)
-	archive := make([]byte, 64<<20)
-	if err := os.WriteFile(s.config.SourceArchive, archive, 0600); err != nil {
-		t.Fatal(err)
-	}
-	server := httptest.NewUnstartedServer(s)
-	server.Config.WriteTimeout = 100 * time.Millisecond
-	server.StartTLS()
-	defer server.Close()
-	request, _ := http.NewRequest("GET", server.URL+"/source", nil)
-	request.Host = "demo.example.com"
-	response, err := server.Client().Do(request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer response.Body.Close()
-	time.Sleep(500 * time.Millisecond) // slow client: outlast the listener timeout
-	n, err := io.Copy(io.Discard, response.Body)
-	if err != nil || n != int64(len(archive)) {
-		t.Fatalf("slow source download truncated: %d of %d, %v", n, len(archive), err)
 	}
 }
 

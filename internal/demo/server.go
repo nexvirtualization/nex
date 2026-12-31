@@ -31,7 +31,6 @@ const sessionLifetime = time.Hour
 type Config struct {
 	UIDir          string
 	DocsDir        string
-	SourceArchive  string
 	PublicOrigin   string
 	InsecureCookie bool // Development only; production uses HTTPS through its proxy.
 }
@@ -84,13 +83,6 @@ func New(config Config) (*Server, error) {
 	if err == nil && !s.assets["/index.html"] {
 		err = errors.New("UI index.html missing")
 	}
-	if err == nil {
-		var info os.FileInfo
-		info, err = os.Stat(config.SourceArchive)
-		if err == nil && (!info.Mode().IsRegular() || info.Size() == 0) {
-			err = errors.New("corresponding source archive must be a nonempty regular file")
-		}
-	}
 	if err != nil {
 		root.Close()
 		return nil, err
@@ -132,9 +124,6 @@ func (s *Server) Close() error {
 	s.closeOnce.Do(func() { close(s.stop) })
 	return errors.Join(s.root.Close(), s.docs.Close())
 }
-
-// sourceWriteWindow bounds one /source download (about 1 Mbit/s for the archive).
-const sourceWriteWindow = 20 * time.Minute
 
 func reply(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
@@ -194,25 +183,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == "/healthz" {
 		reply(w, 200, row{"status": "ok", "simulated": true})
-		return
-	}
-	if r.URL.Path == "/source" {
-		file, err := os.Open(s.config.SourceArchive)
-		if err != nil {
-			fail(w, 503, "source archive unavailable")
-			return
-		}
-		defer file.Close()
-		info, err := file.Stat()
-		if err != nil {
-			fail(w, 503, "source archive unavailable")
-			return
-		}
-		w.Header().Set("Content-Type", "application/gzip")
-		w.Header().Set("Content-Disposition", `attachment; filename="nex-demo-source.tar.gz"`)
-		// The listener-wide write timeout would cut the ~130 MB archive for slow clients.
-		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(sourceWriteWindow))
-		http.ServeContent(w, r, "nex-demo-source.tar.gz", info.ModTime(), file)
 		return
 	}
 	document := ""

@@ -266,12 +266,10 @@ class CoreLocalPackageTests(unittest.TestCase):
         build = (ROOT / 'packaging/core-local/build-inside.sh').read_text()
         commands = '\n'.join(line for line in build.splitlines() if line.startswith((
             'go build ', 'install -m755 /build/nex-core-',
-            'install -m644 /input/nex-source.tar.gz ',
             'cp LICENSE NOTICE ARTWORK-LICENSE.md docs/LICENSING.md ',
             'install -m644 /usr/local/go/LICENSE ', 'go version ', 'chmod -R a+rX ',
         )))
         commands = commands.replace('/build/', '"$workspace/build/"')
-        commands = commands.replace('/input/', '"$workspace/input/"')
         commands = commands.replace('/usr/local/go/LICENSE', '"$workspace/go-LICENSE"')
         script = '''set -euo pipefail
 workspace="$1"
@@ -309,9 +307,6 @@ go() {
 ''' + commands + '\nstat -c "%a" "$pkg/usr/lib/nex/"*\n'
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / 'input').mkdir()
-            source = root / 'input/nex-source.tar.gz'
-            source.write_bytes(b'matching source fixture')
             (root / 'go-LICENSE').write_text('Go toolchain license fixture\n')
             result = subprocess.run(['bash', '-c', script, 'stage-core', root.as_posix()],
                                     cwd=ROOT, capture_output=True, text=True)
@@ -334,7 +329,6 @@ go() {
             self.assertEqual((documents / 'go-version.txt').read_text().splitlines(), [
                 'nex-core-local: mock-go-version', 'nex-core-agent: mock-go-version',
             ])
-            self.assertEqual((package / 'usr/share/nex/core-local/nex-source.tar.gz').read_bytes(), source.read_bytes())
             self.assertEqual((documents / 'go-LICENSE').read_bytes(), (root / 'go-LICENSE').read_bytes())
             for notice in ('LICENSE', 'NOTICE', 'ARTWORK-LICENSE.md', 'docs/LICENSING.md'):
                 self.assertEqual((documents / Path(notice).name).read_bytes(), (ROOT / notice).read_bytes())

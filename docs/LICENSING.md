@@ -13,7 +13,8 @@ nothing here relicenses third-party material. New source files use
 `SPDX-License-Identifier: AGPL-3.0-only` where the format supports comments.
 
 A modified Nex network service has to offer its users the corresponding source, as the AGPL requires. Nex
-Controller and the Nex Core host page serve their matching source archive at `/source`.
+Controller and the Nex Core host page link to the public source repository,
+<https://github.com/nexvirtualization/nex>. Anyone running a modified Nex has to point that link at their own source.
 
 ## Nex names and artwork
 
@@ -53,7 +54,7 @@ Anyone who hands a Nex binary, image or ISO to another party has to provide:
 - A manifest of every embedded package and component with its version, architecture, origin, checksum and
   corresponding source version. It covers the base Debian ISO and the installer environment as well as the
   packages Nex adds.
-- The corresponding source for those exact versions: the Debian `.dsc`, upstream tarballs and Debian patches, Nex's
+- The corresponding source of the third-party components at those exact versions: the Debian `.dsc`, upstream tarballs and Debian patches, Nex's
   modifications, and the scripts and configuration needed to build and install the software. A Nex-only source
   archive does not cover Debian binaries.
 - The notices and license texts of every component. Nex's `LICENSE` does not replace them.
@@ -64,18 +65,23 @@ Anyone who hands a Nex binary, image or ISO to another party has to provide:
 Packages that an installation downloads from elsewhere are recorded separately from packages redistributed on the
 medium. If Nex later mirrors or embeds them, they join the source and notice process.
 
+### Nex source
+
+Nex's own source is public in one place, <https://github.com/nexvirtualization/nex>. No release file, image, package or
+service carries a copy. Releases are published on the Nex website, not there.
+
 ### What the build produces
 
-- `installer/build.sh` writes `nex-core-<version>-source.tar.gz` and a compliance manifest that names the finished
-  ISO and the source bundle by file name and SHA-256.
+- `installer/build.sh` writes `nex-core-<version>-source.tar.gz`, the third-party source, and a compliance manifest
+  that names the finished ISO and the source bundle by file name and SHA-256.
 - `scripts/build-source-bundle.py` accounts for the `.deb` and `.udeb` files on the medium, the installed Core and
   Controller images, and the `nex-cluster` layer when it is built. It records each package's Debian `Source`,
   `Built-Using` and `Static-Built-Using` identity and stops when image accounting is missing, a checksum differs or
   an exact source version is unavailable.
 - `scripts/update-publish.py` refuses to sign a release without a source bundle and a compliance manifest. It does
   not judge whether the licenses permit the distribution.
-- The ISO carries `LICENSE`, `NOTICE`, `ARTWORK-LICENSE.md` and this document in `/nex/docs/`, and the matching Nex
-  source in `/nex/nex-source.tar.gz`. The `nex-core-local` package installs the same four files in
+- The ISO carries `LICENSE`, `NOTICE`, `ARTWORK-LICENSE.md` and this document in `/nex/docs/`. No Nex
+  source is on the ISO. The `nex-core-local` package installs the same four files in
   `/usr/share/doc/nex-core-local/`.
 - Debian packages in the images keep their own `/usr/share/doc/<package>/copyright` files.
 
@@ -272,8 +278,8 @@ their own terms, and the original Debian notices stay on the medium.
 
 Nex's setup screens are original AGPL-3.0-only code built into cdebconf 0.280 (BSD-2-Clause,
 [source](https://deb.debian.org/debian/pool/main/c/cdebconf/cdebconf_0.280.tar.xz)). The cdebconf notice has to be
-kept. The ISO carries it as `/nex/docs/cdebconf-copyright`, and carries the exact upstream package, the modified source
-tree and its build configuration as `/nex/nex-gui-source.tar.gz` with a checksum.
+kept. The ISO carries it as `/nex/docs/cdebconf-copyright`. The release source bundle carries the exact upstream
+package. Nex's screens are in `installer/gui/` of the public repository.
 
 The setup programs dynamically link libraries under their own terms:
 
@@ -326,8 +332,8 @@ version. That list is an input to the source process, not a complete source arch
 `nex-controller-<version>-linux-amd64.tar.gz` installs the Controller on another Linux machine. The binary is linked
 statically against musl libc and includes the Go standard library, the modules above and SQLite.
 
-The bundle carries `LICENSE`, `NOTICE` and `ARTWORK-LICENSE.md`, and in `share/`: `go-LICENSE`, the matching Nex source
-(`nex-source.tar.gz`), Debian's `musl-dev` copyright file (`musl-copyright`) and the exact musl package and source
+The bundle carries `LICENSE`, `NOTICE` and `ARTWORK-LICENSE.md`, and in `share/`: `go-LICENSE`, the Go modules'
+license and notice files (`go-modules/`), Debian's `musl-dev` copyright file (`musl-copyright`) and the exact musl package and source
 version (`musl-package.txt`). The build fails when the musl notice or identity is missing. The installer compiles
 nothing and installs `whiptail` from the distribution only after the operator agrees.
 
@@ -356,8 +362,7 @@ Secondary Licenses". If a noVNC file is ever changed, its source has to stay ava
 The dependencies of the MIT packages use only `MIT`, `ISC`, `BSD-3-Clause`, `0BSD`, `MIT OR CC0-1.0` and `MIT AND ISC`.
 
 The license texts of the packages above are in `web/public/third-party-notices.txt`, which is served with the UI.
-esbuild writes license comments to `.LEGAL.txt` files beside the bundles, and the Nex source archive includes the npm
-package tarballs. The host page does not include xterm.js, Mantine or Recharts.
+esbuild writes license comments to `.LEGAL.txt` files beside the bundles. The host page does not include xterm.js, Mantine or Recharts.
 
 ### Fonts
 
@@ -444,9 +449,8 @@ These points are not settled. Nothing in this document clears them for redistrib
 - Controller image: the complete corresponding source, notices and delivery path for its Debian packages have to be
   checked before the image is shared.
 - Controller bundle: the matching Debian musl source is not in the bundle, only the package identity and notice.
-- Controller bundle and image: the SQLite, `go-sqlite3` and other Go module license texts, and the npm licenses, are in
-  the source archive and `third-party-notices.txt` but are not copied out as separate files. The module list of a built
-  bundle binary has not been inspected.
+- Controller bundle and image: the Go module license files are in `go-modules/` and the npm licenses in
+  `third-party-notices.txt`. The module list of a built bundle binary has not been inspected.
 - `nex` console modules: only license files at module roots are copied. Licenses of incorporated code in subdirectories
   and file headers, such as the data tables in `tview`, `tcell` and `x/text`, have not been checked. The copied notices
   have not been verified in a finished image.

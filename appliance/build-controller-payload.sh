@@ -23,8 +23,10 @@ install -m 755 /build/appliance/recovery.py "$t/usr/local/lib/nex/controller-rec
 install -m 755 /build/appliance/controller-update.py "$t/usr/local/bin/nex-controller"
 install -m 644 /build/appliance/nex-controller.service /build/appliance/nex-appliance-init.service "$t/etc/systemd/system/"
 install -m 644 /usr/local/go/LICENSE "$t/usr/local/share/nex/go-LICENSE"
+install -d "$t/usr/local/share/nex/go-modules"
+# Go module notices: the binary links these modules, so their license texts travel with it.
+(cd /build/vendor && find . -type f \( -iname 'LICENSE*' -o -iname 'COPYING*' -o -iname 'NOTICE*' \) -exec cp --parents -t "$t/usr/local/share/nex/go-modules" {} +)
 install -m 644 /build/ARTWORK-LICENSE.md "$t/usr/local/share/nex/ARTWORK-LICENSE.md"
-install -m 644 /input/nex-source.tar.gz "$t/usr/local/share/nex/nex-source.tar.gz"
 cp -r /build/web/dist "$t/usr/local/share/nex/dist"
 cp -r /build/docs/api "$t/usr/local/share/nex/api"
-cp /input/nex-source.tar.gz /build/LICENSE /build/NOTICE /build/ARTWORK-LICENSE.md /output/
+cp /build/LICENSE /build/NOTICE /build/ARTWORK-LICENSE.md /output/

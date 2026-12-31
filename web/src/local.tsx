@@ -25,7 +25,7 @@ const themeIcons = { system: "monitor", light: "sun", dark: "moon" } as const;
 
 
 function Brand() { return <span className="brand" role="img" aria-label="Nex Core" />; }
-function Links() { return <footer className="footer"><span>Nex Core · Independent host access</span><nav aria-label="Resources"><a href="/api/docs/">API reference</a><a href="/source">Source code</a></nav></footer>; }
+function Links() { return <footer className="footer"><span>Nex Core · Independent host access</span><nav aria-label="Resources"><a href="/api/docs/">API reference</a><a href="https://github.com/nexvirtualization/nex" target="_blank" rel="noopener noreferrer">Source code</a></nav></footer>; }
 
 // Plain words for a failed sign-in; the server's own message goes in a details line.
 type SignInProblem = { text: string; detail: string; network: boolean };
