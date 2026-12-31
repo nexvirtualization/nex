@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -364,7 +365,7 @@ esac`)
 	}
 	e := managedTestEngine(t.TempDir())
 	os.MkdirAll(e.stateDir, 0700)
-	if err = e.applyLive(context.Background(), cur.ID, expected, "", ""); err != nil {
+	if err = e.applyLive(context.Background(), cur.ID, expected, "", "", nil); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(calls)
@@ -406,7 +407,7 @@ esac`)
 	os.WriteFile(livePath, live, 0600)
 	t.Setenv("MANAGED_LIVE_XML", livePath)
 	os.Remove(calls)
-	if err = e.applyLive(context.Background(), cur.ID, expected, "", ""); err != nil {
+	if err = e.applyLive(context.Background(), cur.ID, expected, "", "", nil); err != nil {
 		t.Fatal(err)
 	}
 	b, _ = os.ReadFile(calls)
@@ -895,14 +896,14 @@ case "$*" in
 esac`)
 	e := managedTestEngine(filepath.Join(dir, "state"))
 	os.MkdirAll(e.stateDir, 0700)
-	if err := e.applyLive(context.Background(), v.ID, expected, "", ""); err == nil || !strings.Contains(err.Error(), "cannot confirm") {
+	if err := e.applyLive(context.Background(), v.ID, expected, "", "", nil); err == nil || !strings.Contains(err.Error(), "cannot confirm") {
 		t.Fatalf("partial IOThread add must remain uncertain: %v", err)
 	}
 	calls, _ := os.ReadFile(filepath.Join(dir, "calls"))
 	if strings.Contains(string(calls), "attach-device") {
 		t.Fatalf("disk attached before IOThread existed on both sides: %s", calls)
 	}
-	if err := e.applyLive(context.Background(), v.ID, expected, "", ""); err != nil {
+	if err := e.applyLive(context.Background(), v.ID, expected, "", "", nil); err != nil {
 		t.Fatal(err)
 	}
 	calls, _ = os.ReadFile(filepath.Join(dir, "calls"))
@@ -1409,7 +1410,7 @@ func TestLiveNICDetachOmitsPersistentPCIAddress(t *testing.T) {
 *detach-device*) cat "$5" > "$DETACHED_XML"; if grep -q '<address' "$5"; then exit 1; fi;;
 esac`)
 	expected := []byte(`<domain><devices><disk device="cdrom"><target dev="sda" bus="sata"/></disk></devices></domain>`)
-	if err := e.applyLive(context.Background(), managedTestVM().ID, expected, "", ""); err != nil {
+	if err := e.applyLive(context.Background(), managedTestVM().ID, expected, "", "", nil); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(fragment)
@@ -1927,10 +1928,10 @@ func TestRefusedDefinitionSettlesAtOnce(t *testing.T) {
 		return "2026-10-16 02:59:39.706+0000: 383760: error : " + source + ":170 : " + text + "\n"
 	}
 	for _, tc := range []struct{ name, stderr, state, status, reason string }{
-		{"refused", line("virNetClientProgramDispatchError", refusal) + "error: " + refusal, "shut off", "failed", errEditNotSaved},
+		{"refused", line("virNetClientProgramDispatchError", refusal) + "error: " + refusal, "shut off", "failed", "The change was not saved. The VM keeps its previous settings. The host said: " + refusal},
 		{"connection lost", line("virNetSocketReadWire", "End of file while reading data") + "error: Disconnected from qemu:///system due to end of file",
 			"shut off", "needs_attention", "Core cannot confirm the VM's new settings were saved; check the VM on its host before retrying"},
-		{"refused, but the VM is not as it was", line("virNetClientProgramDispatchError", refusal) + "error: " + refusal, "crashed", "needs_attention", errDefineRefused.Error()},
+		{"refused, but the VM is not as it was", line("virNetClientProgramDispatchError", refusal) + "error: " + refusal, "crashed", "needs_attention", errDefineRefused.Error() + ": virsh failed: exit status 1: error: " + refusal},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -1967,5 +1968,66 @@ func TestRefusedDefinitionSettlesAtOnce(t *testing.T) {
 				t.Fatalf("evidence that releases the change: %v", err)
 			}
 		})
+	}
+}
+
+// A Secure Boot change the host cannot make is refused before the edit starts, so the reason is
+// kept and the cluster master can release the change. Left at a later stage, every edit after it
+// was refused.
+func TestRefusedSecureBootChangeReleasesTheVM(t *testing.T) {
+	ctx := context.Background()
+	env, _, _ := newCreateEnv(t, protocol.StorageKindLocal)
+	vm := createSpec(env.repoID, "on", "")
+	if r, err := env.engine.Execute(ctx, protocol.Command{OperationID: "create", Kind: "vm-create", VM: &vm}, nil); err != nil || r.Status != "succeeded" {
+		t.Fatalf("create = %+v, %v", r, err)
+	}
+	path := filepath.Join(env.domainDir, vm.ID+".xml")
+	domain := readTestFile(t, path)
+	file := regexp.MustCompile(`(?s)<nvram.*?</nvram>`)
+	if !file.MatchString(domain) {
+		t.Fatalf("no variable store in %s", domain)
+	}
+	volume := `<nvram type="block" format="qcow2"><source dev="` + lvmVolumePath(lvmTestVG, lvmNVRAMName(vm.ID)) + `"></source></nvram>`
+	if err := os.WriteFile(path, []byte(file.ReplaceAllString(domain, volume)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	next := vm
+	next.Revision++
+	next.Disks = slices.Clone(vm.Disks)
+	next.Disks[0].Bus, next.Boot.SecureBoot = "sata", protocol.SecureBootOff
+	next.Disks = append(next.Disks, protocol.VMDisk{StorageID: env.repoID, Name: "data", SizeGiB: 1, Bus: "virtio", Thin: true, Cache: "none"})
+	r, err := env.engine.Execute(ctx, protocol.Command{OperationID: "edit", Kind: "vm-update", VM: &next}, nil)
+	if err != nil || r.Status != "failed" || !strings.Contains(r.Error, "Secure Boot cannot be changed") {
+		t.Fatalf("change = %+v, %v", r, err)
+	}
+	if _, err := env.engine.FailedVMUpdateEvidence(ctx, vm.ID, "edit", next); err != nil {
+		t.Fatalf("the refused change is never released: %v", err)
+	}
+	if fileExists(filepath.Join(storageVMFolder(env.repoRoot, vm), "disk-1.qcow2")) {
+		t.Fatal("the refused change left a new disk")
+	}
+}
+
+// A failed write of the Secure Boot variables leaves the VM as it was, and the edit settles.
+func TestFailedSecureBootWriteReleasesTheVM(t *testing.T) {
+	ctx := context.Background()
+	env, _, _ := newCreateEnv(t, protocol.StorageKindLocal)
+	vm := createSpec(env.repoID, "on", "")
+	if r, err := env.engine.Execute(ctx, protocol.Command{OperationID: "create", Kind: "vm-create", VM: &vm}, nil); err != nil || r.Status != "succeeded" {
+		t.Fatalf("create = %+v, %v", r, err)
+	}
+	fakeCommand(t, "virt-fw-vars", "echo 'no space left' >&2; exit 1")
+	next := vm
+	next.Revision++
+	next.Boot.SecureBoot = protocol.SecureBootOff
+	r, err := env.engine.Execute(ctx, protocol.Command{OperationID: "edit", Kind: "vm-update", VM: &next}, nil)
+	if err != nil || r.Status != "failed" || !strings.HasSuffix(r.Error, "The host said: no space left") {
+		t.Fatalf("change = %+v, %v", r, err)
+	}
+	if _, err := env.engine.FailedVMUpdateEvidence(ctx, vm.ID, "edit", next); err != nil {
+		t.Fatalf("the failed change is never released: %v", err)
+	}
+	if left, _ := filepath.Glob(filepath.Join(storageVMFolder(env.repoRoot, vm), ".*secure-boot-*")); len(left) != 0 {
+		t.Fatalf("temporary variables left: %v", left)
 	}
 }

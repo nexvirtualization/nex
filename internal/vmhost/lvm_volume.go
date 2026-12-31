@@ -350,19 +350,6 @@ func vmVolumeGroups(js []managedJournal, v protocol.VMCreateSpec) []string {
 // templates are at most 4 MiB.
 const nvramVolumeBytes = 4 << 20
 
-// allocateVolumeDisk creates one new disk's volume and writes its qcow2 image. The volume
-// already reserves every cluster, so the image needs no preallocation.
-func allocateVolumeDisk(ctx context.Context, path string, d protocol.VMDisk) error {
-	vg, name, _ := lvmVolumeOf(path)
-	if err := lvmCreateImage(ctx, vg, name, uint64(d.SizeGiB)<<30); err != nil {
-		return err
-	}
-	if _, err := run(ctx, "qemu-img", "create", "-f", "qcow2", path, fmt.Sprintf("%dG", d.SizeGiB)); err != nil {
-		return errors.New("disk allocation outcome uncertain; inspect the VM's volumes")
-	}
-	return checkImage(ctx, path)
-}
-
 // activateVMVolumes activates every volume of v on this host with lvchange mode "ey"
 // (exclusive) or "sy" (shared, only while a live migration runs). Exclusive activation fails
 // while another host holds a volume, which is the proof no second host runs the VM. It never
@@ -774,6 +761,12 @@ func (e *ManagedEngine) finishNVRAMInitialization(ctx context.Context, j *manage
 	j.Stage = nvramInitializationStage
 	if err := e.save(*j); err != nil {
 		return err
+	}
+	// Check the volume again after an interruption, before writing the template.
+	if a, ok := (Acquisition{Owned: &j.EditArtifacts}).Recorded(path); ok {
+		if holds, err := a.Holds(ctx); err != nil || !holds {
+			return errors.New("the VM's new firmware volume changed before initialization")
+		}
 	}
 	if err := initNVRAMVolume(ctx, j.Command.VM.ID, path); err != nil {
 		return err

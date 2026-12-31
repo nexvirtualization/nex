@@ -582,6 +582,7 @@ func TestUEFIToBIOSEditKeepsTheTPMState(t *testing.T) {
 		t.Fatal(err)
 	}
 	fakeCommand(t, "virsh", `case "$3" in
+domstate) echo "$VMHOST_POWER";;
 dumpxml) [ -f "$VMHOST_STATE" ] && cat "$VMHOST_STATE" || exit 1;;
 list) ;;
 undefine) case " $* " in *" --keep-tpm "*) ;; *) rm -rf "$VMHOST_SWTPM"/* ;; esac; case " $* " in *" --nvram "*) rm -f "$VMHOST_NVRAM" ;; esac; rm -f "$VMHOST_STATE";;
@@ -591,6 +592,14 @@ define) cp "$4" "$VMHOST_STATE";;
 	t.Setenv("VMHOST_SWTPM", tpmStateDir(old.ID))
 	e := migrationEngine(t)
 	j := managedJournal{Command: protocol.Command{OperationID: "firmware-to-bios", Kind: "vm-update", VM: &next}, Domain: bios, Stage: "cleaning-nvram"}
+	t.Setenv("VMHOST_POWER", "running")
+	if err = e.finishFirmwareRemoval(context.Background(), &j); err == nil {
+		t.Fatal("removed firmware from a running VM")
+	}
+	if data, err := os.ReadFile(firmwareVariablesPath(old.ID)); err != nil || string(data) != "variables" {
+		t.Fatal("the running VM lost its firmware variables")
+	}
+	t.Setenv("VMHOST_POWER", "shut off")
 	if err = e.finishFirmwareRemoval(context.Background(), &j); err != nil {
 		t.Fatal(err)
 	}

@@ -177,7 +177,7 @@ func requestClusterMACClaims(ctx context.Context, s *Store, member protocol.Clus
 	var reply clusterPlacementReply
 	decodeErr := json.NewDecoder(io.LimitReader(response.Body, clusterPlacementLimit)).Decode(&reply)
 	if decodeErr == nil && response.StatusCode != http.StatusOK && reply.Error != "" {
-		refusal := errors.New(placementError(errors.New(reply.Error)))
+		refusal := errors.New(peerRefusal(reply.Error))
 		if response.StatusCode == http.StatusConflict {
 			return classifyNativeMACRefusal(refusal)
 		}

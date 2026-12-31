@@ -437,7 +437,7 @@ func execCommand(ctx context.Context, dir string, env []string, stdin []byte, wa
 		if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
 			wrappedErr = errors.Join(ctxErr, err)
 		}
-		return nil, &commandError{message: message, stderr: stderr.String(), err: wrappedErr}
+		return nil, &commandError{message: message, reason: reason, stderr: stderr.String(), err: wrappedErr}
 	}
 	return out.Bytes(), nil
 }
@@ -445,8 +445,8 @@ func execCommand(ctx context.Context, dir string, env []string, stdin []byte, wa
 // commandError is a failed command. Its message is the exit status and the reason; stderr keeps
 // everything the command wrote there, for a caller that must read more than the reason.
 type commandError struct {
-	message, stderr string
-	err             error
+	message, reason, stderr string
+	err                     error
 }
 
 func (e *commandError) Error() string { return e.message }

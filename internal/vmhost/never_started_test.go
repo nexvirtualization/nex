@@ -142,6 +142,12 @@ func TestBIOSToUEFIWritesVariables(t *testing.T) {
 	next := vm
 	next.Revision++
 	next.Boot.Firmware, next.Boot.SecureBoot = "uefi", "on"
+	if r, err := env.engine.Execute(ctx, protocol.Command{OperationID: "collision", Kind: "vm-update", VM: &next}, nil); err != nil || r.Status != "failed" || readTestFile(t, nvram) != "plain template" {
+		t.Fatalf("existing variables were not protected = %+v, %v", r, err)
+	}
+	if err := os.Remove(nvram); err != nil {
+		t.Fatal(err)
+	}
 	if r, err := env.engine.Execute(ctx, protocol.Command{OperationID: "edit", Kind: "vm-update", VM: &next}, nil); err != nil || r.Status != "succeeded" {
 		t.Fatalf("edit = %+v, %v", r, err)
 	}
@@ -899,7 +905,8 @@ func TestKeptDisksAreLookedUpOnce(t *testing.T) {
 }
 
 // A stop goes ahead of an interrupted edit, so the edit must still settle to its true result from
-// the stopped VM: done when its settings are the VM's, otherwise not applied.
+// the stopped VM: done when its settings are the VM's, otherwise not applied. One that never changed
+// a running VM settles without a stop.
 func TestInterruptedEditSettlesAfterItsVMWasStopped(t *testing.T) {
 	ctx := context.Background()
 	memory := func(vm *protocol.VMCreateSpec) { vm.Memory.SizeMiB *= 2 }
@@ -917,7 +924,7 @@ func TestInterruptedEditSettlesAfterItsVMWasStopped(t *testing.T) {
 		{"memory", "attaching", "shut off", memory, false, false, "failed"},
 		{"memory", "defining", "shut off", memory, false, false, "failed"},
 		{"memory", "allocating", "shut off", memory, false, false, "failed"},
-		{"memory", "attaching", "running", memory, false, false, "needs_attention"},
+		{"memory", "attaching", "running", memory, false, false, "failed"},
 		// Disks grow before the definition changes: a disk that grew is a change to the VM.
 		{"memory and disk", "allocating", "shut off", grow, false, true, "needs_attention"},
 		{"memory and disk", "attaching", "shut off", grow, false, true, "needs_attention"},
@@ -1323,7 +1330,13 @@ exec '`+virsh+`' "$@"`)
 				}
 			}
 			if added != "" {
-				if size, err := diskVirtualBytes(ctx, vm.ID, added, "", false); err != nil || size != gib {
+				// This older journal has no file identity. Keep the unverified partial
+				// image and finish the addition at a free path.
+				finished, err := env.engine.readJournal("edit.json")
+				if err != nil || len(finished.Disks) != 3 || readTestFile(t, added) != "half a disk" {
+					t.Fatalf("unverified disk was replaced, or retry journal missing: %v", err)
+				}
+				if size, err := diskVirtualBytes(ctx, vm.ID, finished.Disks[2], "", false); err != nil || size != gib {
 					t.Fatalf("the added disk is %d bytes, %v", size, err)
 				}
 			}

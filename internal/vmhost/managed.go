@@ -330,10 +330,15 @@ type managedJournal struct {
 	// RetainedFrom is, for a restore replace, where each Retained original was before the
 	// replace set it aside.
 	RetainedFrom []string `json:"retained_from,omitempty"`
-	// UnappliedObserved marks a failed vm-update recorded after allocation or define only
-	// because the stopped VM's persistent definition was observed to still be exactly its
-	// predecessor (see ReconcileRemoteVMUpdate).
+	// A failed edit may release the master's reservation only after Core verifies the undo.
 	UnappliedObserved bool `json:"unapplied_observed,omitempty"`
+	// Rollback needs the original device addresses, the guest's actual trays and NICs,
+	// and the identities of files or volumes this edit exclusively created.
+	PreviousDomain []byte           `json:"previous_domain,omitempty"`
+	PreviousLive   *liveEditDevices `json:"previous_live,omitempty"`
+	EditArtifacts  []OwnedArtifact  `json:"edit_artifacts,omitempty"`
+	// After sending a hot-plug the guest may have written to the disk, even if it has since stopped.
+	LiveDiskRequested bool `json:"live_disk_requested,omitempty"`
 	// EjectCleanup is written only by the local cluster-leave state machine before it
 	// removes a member projection.  It is not a wire field: it binds the exact
 	// successful cleanup to the signed membership generation that caused it.
@@ -373,6 +378,9 @@ type ejectCleanupReapply struct {
 const managedJournalMaxBytes = 1 << 20
 
 func (e *ManagedEngine) save(j managedJournal) error {
+	if j.Result.Status == "succeeded" || j.Result.Status == "failed" {
+		j.PreviousDomain, j.PreviousLive, j.EditArtifacts, j.LiveDiskRequested = nil, nil, nil, false
+	}
 	if j.projectionView {
 		path := filepath.Join(e.stateDir, j.Command.OperationID+".json")
 		current, err := e.readJournal(filepath.Base(path))
@@ -1159,19 +1167,19 @@ func (e *ManagedEngine) RecordRefusal(ctx context.Context, c protocol.Command, r
 // current; pending and needs-attention results are not safe failure evidence.
 func (e *ManagedEngine) FailedVMUpdateEvidence(ctx context.Context, vmID, operationID string, attempted protocol.VMCreateSpec) (VMUpdateEvidence, error) {
 	if vmID == "" || operationID == "" || attempted.ID != vmID || attempted.Revision < 1 || protocol.ValidateVMSpec(attempted) != nil {
-		return VMUpdateEvidence{}, errors.New("invalid VM update failure evidence request")
+		return VMUpdateEvidence{}, errors.New("the change to check is not valid")
 	}
 	if err := ctx.Err(); err != nil {
 		return VMUpdateEvidence{}, err
 	}
 	js, err := e.journalsShared()
 	if err != nil {
-		return VMUpdateEvidence{}, errors.New("managed VM journal is unavailable")
+		return VMUpdateEvidence{}, errors.New("this host cannot read its task records")
 	}
 	if err := ctx.Err(); err != nil {
 		return VMUpdateEvidence{}, err
 	}
-	failed := false
+	failed, secureBootRefused := false, false
 	var previous *protocol.VMCreateSpec
 	for _, j := range js {
 		if err := ctx.Err(); err != nil {
@@ -1183,27 +1191,25 @@ func (e *ManagedEngine) FailedVMUpdateEvidence(ctx context.Context, vmID, operat
 		}
 		v := *definition
 		if j.Command.Kind == "vm-update" && j.Command.OperationID == operationID {
-			// Execute records a failed update only while it remains in validating;
-			// once allocation, define, or live attachment may have crossed a
-			// native boundary it records needs_attention instead. Require that
-			// durable stage rather than trusting a failed label alone. The one
-			// post-native exception is an update later observed still unapplied.
-			if j.Result.Status != "failed" || (j.Stage != "validating" && !j.UnappliedObserved) || !reflect.DeepEqual(v, attempted) {
-				return VMUpdateEvidence{}, errors.New("managed VM update failure evidence does not match the attempted definition")
+			// Older hosts could refuse Secure Boot after growing disks or renaming the
+			// VM. A missing store only rules out a write to the variables themselves.
+			secureBootRefused = !j.UnappliedObserved && j.Stage == secureBootVariablesStage && j.SecureBootNVRAM == ""
+			if j.Result.Status != "failed" || (j.Stage != "validating" && !j.UnappliedObserved && !secureBootRefused) || !reflect.DeepEqual(v, attempted) {
+				return VMUpdateEvidence{}, errors.New("this host's record of the change does not show that nothing changed")
 			}
 			failed = true
 			continue
 		}
 		if (j.Result.Status == "pending" || j.Result.Status == "needs_attention") && v.Revision >= attempted.Revision-1 {
-			return VMUpdateEvidence{}, errors.New("managed VM update failure evidence is superseded or unresolved")
+			return VMUpdateEvidence{}, errors.New("another change to this VM is unfinished")
 		}
 		if j.Result.Status == "succeeded" {
 			if v.Revision >= attempted.Revision {
-				return VMUpdateEvidence{}, errors.New("managed VM update failure evidence is superseded")
+				return VMUpdateEvidence{}, errors.New("a later change to this VM was saved")
 			}
 			if v.Revision == attempted.Revision-1 {
 				if previous != nil {
-					return VMUpdateEvidence{}, errors.New("managed VM update predecessor is ambiguous")
+					return VMUpdateEvidence{}, errors.New("this host has more than one record of the VM's previous settings")
 				}
 				candidate := v
 				previous = &candidate
@@ -1211,14 +1217,17 @@ func (e *ManagedEngine) FailedVMUpdateEvidence(ctx context.Context, vmID, operat
 		}
 	}
 	if !failed {
-		return VMUpdateEvidence{}, errors.New("no matching failed VM update evidence")
+		return VMUpdateEvidence{}, errors.New("this host has no record that the change failed")
 	}
 	if previous == nil {
-		return VMUpdateEvidence{}, errors.New("managed VM update predecessor is ambiguous or unavailable")
+		return VMUpdateEvidence{}, errors.New("this host has no single record of the VM's previous settings")
+	}
+	if secureBootRefused && (attempted.Name != previous.Name || requestsDiskGrowth(*previous, attempted)) {
+		return VMUpdateEvidence{}, errors.New("the VM may have been renamed or a disk may have grown before the change failed")
 	}
 	authoritative, ok := currentDefinitionsShared(js)[vmID]
 	if !ok || !reflect.DeepEqual(authoritative, *previous) {
-		return VMUpdateEvidence{}, errors.New("managed VM update failure evidence is not the current definition")
+		return VMUpdateEvidence{}, errors.New("the VM's current settings on this host are not the previous ones")
 	}
 	if err := ctx.Err(); err != nil {
 		return VMUpdateEvidence{}, err
@@ -2334,7 +2343,7 @@ func (e *ManagedEngine) execute(ctx context.Context, c protocol.Command, fetch f
 		if isResourceRemovalCommand(c) && j.Stage != "removing" {
 			j.Stage = "removal-refused"
 		}
-		if errors.Is(err, ErrStorageRollbackUncertain) || errors.Is(err, errPowerRequestUncertain) || j.Stage == "private-applying" || j.Stage == "allocating" || j.Stage == "defining" || j.Stage == "detaching" || j.Stage == firmwareMovingStage || j.Stage == firmwareCleaningStage || j.Stage == nvramInitializationStage || j.Stage == "starting" || j.Stage == "attaching" || j.Stage == usbUpdateStage || j.Stage == "ejecting-media" || j.Stage == "undefining" || j.Stage == "wiping" || j.Stage == "removing" {
+		if errors.Is(err, ErrStorageRollbackUncertain) || errors.Is(err, errPowerRequestUncertain) || j.Stage == "private-applying" || j.Stage == "allocating" || j.Stage == "defining" || j.Stage == "detaching" || j.Stage == firmwareMovingStage || j.Stage == firmwareCleaningStage || j.Stage == nvramInitializationStage || j.Stage == secureBootVariablesStage || j.Stage == secureBootDefiningStage || j.Stage == "cleaning-nvram" || (c.Kind == "vm-update" && j.Stage == "defined") || j.Stage == "starting" || j.Stage == "attaching" || j.Stage == usbUpdateStage || j.Stage == "ejecting-media" || j.Stage == "undefining" || j.Stage == "wiping" || j.Stage == "removing" {
 			j.Result.Status = "needs_attention"
 		}
 		j.Result.Error = err.Error()
@@ -2358,9 +2367,13 @@ func (e *ManagedEngine) execute(ctx context.Context, c protocol.Command, fetch f
 		}
 		settleUnappliedMigration(ctx, js, &j)
 		settleUnappliedCreate(context.WithoutCancel(ctx), js, &j)
-		if errors.Is(err, errDefineRefused) {
+		if errors.Is(err, errDefineRefused) || j.Stage == secureBootVariablesStage {
 			settleUnappliedUpdate(ctx, js, &j)
+			if j.UnappliedObserved && errors.As(err, new(*commandError)) {
+				j.Result.Error = editNotSaved(err)
+			}
 		}
+		e.undoFailedUpdate(ctx, js, &j, err)
 		unfinished := unfinishedAtStop(ctx, j)
 		if unfinished {
 			j.Result.Status, j.Result.Error = "pending", ""
@@ -5289,12 +5302,8 @@ func nextRemoteVMCreateReconcile(js []managedJournal, now time.Time) *managedJou
 }
 
 // ReconcileRemoteVMUpdate settles one unresolved remote-storage vm-update after the caller has
-// revalidated its cluster execution identity. It normally observes only; firmware cleanup and
-// USB transactions resume their guarded native work only after that validation. The update succeeds
-// when the persistent definition and state match it; it fails only when a stopped VM's persistent
-// definition is still exactly its predecessor after allocation or define (proven unapplied);
-// anything else stays needs_attention. Like ReconcileRemoteVMCreateStopped, remote storage is
-// excluded from promote because the report path cannot make these checks.
+// revalidated its cluster execution identity. Only then can Core complete guarded native steps,
+// confirm the requested definition or undo a partial edit. The report path lacks this validation.
 func (e *ManagedEngine) ReconcileRemoteVMUpdate(ctx context.Context, validate func(context.Context, protocol.VMCreateSpec) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -5319,6 +5328,9 @@ func (e *ManagedEngine) ReconcileRemoteVMUpdate(ctx context.Context, validate fu
 	defer releaseStoppedVMVolumes(ctx, js, j.Command.VM.ID)
 	err = validate(ctx, *j.Command.VM)
 	validated := err == nil
+	if validated && j.Stage == editCleanupStage {
+		return e.finishEditCleanup(ctx, js, &j)
+	}
 	usbUpdate := j.Stage == usbUpdateStage
 	if err == nil {
 		err = ctx.Err()
@@ -5326,16 +5338,7 @@ func (e *ManagedEngine) ReconcileRemoteVMUpdate(ctx context.Context, validate fu
 	rehomePending := len(j.RehomedDisks) > 0 && (j.Stage == "allocating" || j.Stage == "defining" || j.Stage == "detaching")
 	movePending := firmwareMovePending(j)
 	if err == nil && !rehomePending && !movePending {
-		err = e.finishNVRAMInitialization(ctx, &j)
-	}
-	if err == nil && firmwareRemovalPending(j) {
-		err = e.finishFirmwareRemoval(ctx, &j)
-	}
-	if err == nil && j.Stage == secureBootVariablesStage {
-		err = e.finishSecureBootVariables(ctx, &j)
-	}
-	if err == nil && j.Stage == secureBootDefiningStage {
-		err = e.finishSecureBootDefinition(ctx, &j)
+		err = e.finishUpdateFirmware(ctx, &j)
 	}
 	if err == nil && rehomePending {
 		err = e.finishRehomedDisksUpdate(ctx, &j, js)
@@ -5364,6 +5367,7 @@ func (e *ManagedEngine) ReconcileRemoteVMUpdate(ctx context.Context, validate fu
 		if validated {
 			settleUnappliedMigration(ctx, js, &j)
 			settleUnappliedUpdate(ctx, js, &j)
+			e.undoInterruptedUpdate(ctx, js, &j, err)
 		}
 	}
 	j.Result.ObservedAt = time.Now().UTC()
@@ -5374,7 +5378,7 @@ func nextRemoteVMUpdateReconcile(js []managedJournal, now time.Time) *managedJou
 	var due *managedJournal
 	for i := range js {
 		j := &js[i]
-		if j.Command.Kind != "vm-update" || j.Command.VM == nil || recoveryVMReservationRefusal(js, j.Command.VM.ID, "") != nil || (!updateObservable(j.Stage) && j.Stage != "allocating" && j.Stage != firmwareMovingStage && j.Stage != "cleaning-nvram" && j.Stage != secureBootVariablesStage && j.Stage != secureBootDefiningStage) || (j.Result.Status != "pending" && j.Result.Status != "needs_attention") || !promotionUsesRemoteStorage(js, *j) || observedLately(j.Result.ObservedAt, now) {
+		if j.Command.Kind != "vm-update" || j.Command.VM == nil || recoveryVMReservationRefusal(js, j.Command.VM.ID, "") != nil || (!updateObservable(j.Stage) && j.Stage != editCleanupStage && j.Stage != "allocating" && j.Stage != firmwareMovingStage && !firmwareUpdatePending(*j)) || (j.Result.Status != "pending" && j.Result.Status != "needs_attention") || !promotionUsesRemoteStorage(js, *j) || observedLately(j.Result.ObservedAt, now) {
 			continue
 		}
 		// A later success of the same or a newer revision (for example an operator retry) owns
@@ -5403,8 +5407,14 @@ const errEditNotSaved = "The change was not saved. The VM keeps its previous set
 // after a define, only an error libvirt answered allows that: after any other, libvirt may still
 // save the definition.
 func settleUnappliedUpdate(ctx context.Context, js []managedJournal, j *managedJournal) {
-	if j.Command.Kind != "vm-update" || isDiskMigration(*j) || ctx.Err() != nil || !updateProvenUnapplied(ctx, js, *j) {
+	if j.Command.Kind != "vm-update" || j.LiveDiskRequested || len(j.EditArtifacts) != 0 || isDiskMigration(*j) || ctx.Err() != nil || !updateProvenUnapplied(ctx, js, *j) {
 		return
+	}
+	if j.Stage == secureBootVariablesStage {
+		if err := removeSecureBootTemporary(j.SecureBootNVRAM, j.SecureBootTemporary); err != nil {
+			return
+		}
+		log.Printf("change of VM %s: Secure Boot was not changed: %s", j.Command.VM.ID, j.Result.Error)
 	}
 	j.Result.Status, j.UnappliedObserved = "failed", true
 	j.Result.Error = errEditNotSaved
@@ -5416,8 +5426,13 @@ func settleUnappliedUpdate(ctx context.Context, js []managedJournal, j *managedJ
 // edit that only grows disks has its predecessor's definition, so the disks' sizes alone decide, on
 // a running guest too: libvirt reads them only after a resize it was still doing.
 func updateProvenUnapplied(ctx context.Context, js []managedJournal, j managedJournal) bool {
-	if (j.Stage != "allocating" && j.Stage != "defining" && j.Stage != "attaching" && j.Stage != "tpm-rolled-back") || len(j.Domain) == 0 {
+	if (j.Stage != "allocating" && j.Stage != "defining" && j.Stage != "attaching" && j.Stage != "tpm-rolled-back" && j.Stage != secureBootVariablesStage) || len(j.Domain) == 0 {
 		return false
+	}
+	if j.Stage == secureBootVariablesStage {
+		if digest, _, err := firmwareVariablesDigest(j.SecureBootNVRAM); err != nil || digest != j.SecureBootBefore {
+			return false
+		}
 	}
 	for _, move := range j.RehomedDisks {
 		srcExists, err := managedDiskPathExists(ctx, move.Source)
@@ -5681,8 +5696,12 @@ func (e *ManagedEngine) UpdateSucceeded(operationID string) bool {
 
 func growsDisk(js []managedJournal, next protocol.VMCreateSpec) bool {
 	current, err := managedCurrent(js, next.ID)
-	return err == nil && slices.ContainsFunc(next.Disks, func(d protocol.VMDisk) bool {
-		return slices.ContainsFunc(current.Command.VM.Disks, func(o protocol.VMDisk) bool { return o.Name == d.Name && d.SizeGiB > o.SizeGiB })
+	return err == nil && requestsDiskGrowth(*current.Command.VM, next)
+}
+
+func requestsDiskGrowth(current, next protocol.VMCreateSpec) bool {
+	return slices.ContainsFunc(next.Disks, func(d protocol.VMDisk) bool {
+		return slices.ContainsFunc(current.Disks, func(o protocol.VMDisk) bool { return o.Name == d.Name && d.SizeGiB > o.SizeGiB })
 	})
 }
 
@@ -5791,7 +5810,7 @@ func (e *ManagedEngine) promoteShared(ctx context.Context, js []*managedJournal,
 		if remote {
 			continue
 		}
-		observable := undefinedCreate || (j.Command.Kind == "iso-import" && j.Command.Media.URL != "" && j.MediaPath != "") || (j.Command.Kind == "vm-create" && createObservable(j.Stage)) || (j.Command.Kind == "vm-update" && (updateObservable(j.Stage) || j.Stage == "allocating"))
+		observable := undefinedCreate || (j.Command.Kind == "iso-import" && j.Command.Media.URL != "" && j.MediaPath != "") || (j.Command.Kind == "vm-create" && createObservable(j.Stage)) || (j.Command.Kind == "vm-update" && (updateObservable(j.Stage) || j.Stage == editCleanupStage || j.Stage == "allocating" || firmwareUpdatePending(*j)))
 		if observable && (j.Result.Status == "needs_attention" || j.Result.Status == "pending") && !running[j.Command.OperationID] && !observedLately(j.Result.ObservedAt, time.Now()) {
 			due = append(due, i)
 		}
@@ -5817,6 +5836,19 @@ func (e *ManagedEngine) promoteShared(ctx context.Context, js []*managedJournal,
 			continue
 		}
 		if j.Command.VM != nil && recoveryVMReservationRefusal(lockedJournals, j.Command.VM.ID, "") != nil {
+			continue
+		}
+		if j.Command.Kind == "vm-update" && firmwareUpdatePending(j) {
+			current, err := managedCurrent(lockedJournals, j.Command.VM.ID)
+			if err != nil || current.Command.VM.Revision != j.Command.VM.Revision-1 {
+				continue
+			}
+		}
+		if j.Stage == editCleanupStage {
+			if e.finishEditCleanup(ctx, lockedJournals, &j) == nil {
+				saved := j
+				out[i] = &saved
+			}
 			continue
 		}
 		if j.Command.Kind == "vm-create" && j.Stage == "validating" {
@@ -5856,7 +5888,7 @@ func (e *ManagedEngine) promoteShared(ctx context.Context, js []*managedJournal,
 					j.Stage = "defined"
 				}
 			}
-		} else if err = e.finishNVRAMInitialization(ctx, &j); err == nil {
+		} else if err = e.finishUpdateFirmware(ctx, &j); err == nil {
 			err = observe(ctx, j, updateState(j))
 			if err == nil {
 				j.Stage = "defined"
@@ -5872,6 +5904,7 @@ func (e *ManagedEngine) promoteShared(ctx context.Context, js []*managedJournal,
 			j.Result.Status, j.Result.Error = "needs_attention", err.Error()
 			settleUnappliedMigration(ctx, lockedJournals, &j)
 			settleUnappliedUpdate(ctx, lockedJournals, &j)
+			e.undoInterruptedUpdate(ctx, lockedJournals, &j, err)
 			settleUndefinedCreate(ctx, lockedJournals, &j)
 		}
 		j.Result.ObservedAt = time.Now().UTC()
@@ -8214,7 +8247,7 @@ func (e *ManagedEngine) create(ctx context.Context, j *managedJournal, js []mana
 		return err
 	}
 	for i, d := range v.Disks {
-		if err = allocateDisk(ctx, disks[i], d); err != nil {
+		if err = allocateDisk(ctx, disks[i], d, nil); err != nil {
 			return err
 		}
 	}
@@ -9467,7 +9500,7 @@ func (e *ManagedEngine) finishSecureBootVariables(ctx context.Context, j *manage
 			args = append(args, "--set-false", "SecureBootEnable")
 		}
 		if _, err = run(ctx, "virt-fw-vars", args...); err != nil {
-			return errors.New("cannot update VM Secure Boot variables: " + err.Error())
+			return fmt.Errorf("cannot update VM Secure Boot variables: %w", err)
 		}
 	}
 	if err = secureBootTemporaryValid(ctx, j.SecureBootTemporary, *j); err != nil {
@@ -9529,6 +9562,29 @@ func (e *ManagedEngine) finishSecureBootDefinition(ctx context.Context, j *manag
 	return nil
 }
 
+func firmwareUpdatePending(j managedJournal) bool {
+	return firmwareRemovalPending(j) || j.Stage == secureBootVariablesStage || j.Stage == secureBootDefiningStage
+}
+
+// Local and remote recovery must finish the same firmware steps before observing the edit.
+func (e *ManagedEngine) finishUpdateFirmware(ctx context.Context, j *managedJournal) error {
+	if err := e.finishNVRAMInitialization(ctx, j); err != nil || !firmwareUpdatePending(*j) {
+		return err
+	}
+	if firmwareRemovalPending(*j) {
+		return e.finishFirmwareRemoval(ctx, j)
+	}
+	if state, err := ManagedVMState(ctx, j.Command.VM.ID); err != nil || state != "shut off" {
+		return errors.New("the VM must be stopped to finish changing Secure Boot")
+	}
+	if j.Stage == secureBootVariablesStage {
+		if err := e.finishSecureBootVariables(ctx, j); err != nil {
+			return err
+		}
+	}
+	return e.finishSecureBootDefinition(ctx, j)
+}
+
 // firmwareRemovalPending reports a UEFI-to-BIOS edit whose BIOS define is not yet observed:
 // either the undefine boundary (cleaning-nvram) or the define after it (defining, which only
 // firmware removal enters with NVRAMPath recorded). Both resume through finishFirmwareRemoval,
@@ -9575,6 +9631,9 @@ func (e *ManagedEngine) finishFirmwareRemoval(ctx context.Context, j *managedJou
 			}
 		} else if j.NVRAMPath != d.OS.NVRAM.location() {
 			return errors.New("VM firmware variable store changed during cleanup; inspect the VM on its host")
+		}
+		if state, err := ManagedVMState(ctx, j.Command.VM.ID); err != nil || state != "shut off" {
+			return errors.New("the VM must be stopped before removing its firmware variables")
 		}
 		// The TPM stays with the VM across the firmware change; only the variable store goes.
 		if _, err = managedVirsh(ctx, "undefine", j.Command.VM.ID, nvramUndefineFlag(j.NVRAMPath), "--keep-tpm"); err != nil {
@@ -9660,6 +9719,10 @@ func (e *ManagedEngine) reconcile(ctx context.Context, j managedJournal) (r prot
 		j.Result.ObservedAt = time.Now().UTC()
 		return j.Result, e.save(j)
 	}
+	if j.Stage == editCleanupStage {
+		err = e.finishEditCleanup(ctx, js, &j)
+		return j.Result, err
+	}
 	recorded := j.Result.Error
 	j.Result.Status, j.Result.Error = "pending", ""
 	defer func() { r = unsettledNeedsAttention(r) }()
@@ -9743,25 +9806,11 @@ func (e *ManagedEngine) reconcile(ctx context.Context, j managedJournal) (r prot
 		}
 	}
 	// An interrupted edit is proven the same way, in whichever state it was applied.
-	if j.Command.Kind == "vm-update" && firmwareRemovalPending(j) {
-		if err := e.finishFirmwareRemoval(ctx, &j); err == nil {
-			if err = e.observer()(ctx, j, "shut off"); err == nil {
-				j.Result.Status, j.Result.Error, j.Stage = "succeeded", "", "defined"
-			} else {
-				j.Result.Error = "interrupted edit: " + err.Error() + "; inspect the VM on its host, then stop it and submit the edit again"
-			}
-		} else {
-			j.Result.Error = "interrupted edit: " + err.Error() + "; inspect the VM on its host, then stop it and submit the edit again"
-		}
-	}
-	if j.Command.Kind == "vm-update" && j.Stage == secureBootVariablesStage {
-		if err := e.finishSecureBootVariables(ctx, &j); err != nil {
-			j.Result.Error = "interrupted edit: " + err.Error() + "; inspect the VM on its host, then stop it and submit the edit again"
-		}
-	}
-	if j.Command.Kind == "vm-update" && j.Stage == secureBootDefiningStage {
-		if err := e.finishSecureBootDefinition(ctx, &j); err != nil {
-			j.Result.Error = "interrupted edit: " + err.Error() + "; inspect the VM on its host, then stop it and submit the edit again"
+	if j.Command.Kind == "vm-update" && firmwareUpdatePending(j) {
+		if err := e.finishUpdateFirmware(ctx, &j); err != nil {
+			j.Result.Status, j.Result.Error = "needs_attention", "interrupted edit: "+err.Error()+"; inspect the VM on its host, then stop it and submit the edit again"
+			j.Result.ObservedAt = time.Now().UTC()
+			return j.Result, e.saveReconciled(ctx, j)
 		}
 	}
 	if j.Command.Kind == "vm-update" && j.Stage == usbUpdateStage {
@@ -11571,11 +11620,12 @@ func (e *ManagedEngine) updateMediaEject(ctx context.Context, j *managedJournal,
 	}
 	live := false
 	if running {
-		source, _, readErr := cdromSource(ctx, id, drive, true)
+		current, readErr := dumpManagedDomain(ctx, id, true)
 		if readErr != nil {
 			return readErr
 		}
-		live = source != ""
+		j.PreviousLive = liveDevices(current)
+		live = j.PreviousLive.Media[drive] != ""
 	}
 	j.Stage = "ejecting-media"
 	if err = e.save(*j); err != nil {
@@ -11589,8 +11639,8 @@ func (e *ManagedEngine) updateMediaEject(ctx context.Context, j *managedJournal,
 		if config {
 			args = append(args, "--config")
 		}
-		if _, err = managedVirsh(ctx, args...); err != nil {
-			return errors.New("libvirt refused the media eject; inspect the VM on its host")
+		if err = changeVirsh(ctx, args...); err != nil {
+			return fmt.Errorf("libvirt refused the media eject (%w); inspect the VM on its host", err)
 		}
 	}
 	if err = observeMediaEjectUpdate(ctx, *j, drive); err != nil {
@@ -11721,6 +11771,9 @@ func (e *ManagedEngine) update(ctx context.Context, j *managedJournal, js []mana
 		if err != nil {
 			return err
 		}
+		if j.PreviousLive == nil {
+			j.PreviousLive = liveDevices(live)
+		}
 		held := map[string]bool{}
 		for _, n := range live.Devices.Interfaces {
 			held[n.MAC.Address] = true
@@ -11754,10 +11807,10 @@ func (e *ManagedEngine) update(ctx context.Context, j *managedJournal, js []mana
 	if err != nil {
 		return err
 	}
-	// An interrupted edit applied again (finishUpdate) keeps the paths it chose for its new disks:
-	// a disk the VM already has stays, and any other is made again.
+	// A retry keeps disks already attached. Reuse an unattached path only with
+	// proof that this operation created it. Older, unproven files stay untouched.
+	acquire := Acquisition{Owned: &j.EditArtifacts, Save: func() error { return e.save(*j) }}
 	again := len(j.Disks) == len(v.Disks) && len(j.Targets) == len(v.Disks)
-	var remake []string
 	if again && len(layout.New) > 0 {
 		attached := map[string]bool{}
 		for _, live := range []bool{false, running} {
@@ -11769,21 +11822,29 @@ func (e *ManagedEngine) update(ctx context.Context, j *managedJournal, js []mana
 				attached[diskFile(disk)] = true
 			}
 		}
-		layout.New = slices.DeleteFunc(layout.New, func(i int) bool {
-			if !attached[j.Disks[i]] && slices.ContainsFunc(js, func(o managedJournal) bool {
-				return slices.Contains(o.Disks, j.Disks[i]) || slices.Contains(o.Retained, j.Disks[i])
-			}) {
-				return false // another operation names it too: this one takes the free path
+		remaining := layout.New[:0]
+		for _, i := range layout.New {
+			path := j.Disks[i]
+			owned, recorded := acquire.Recorded(path)
+			if recorded {
+				if holds, err := owned.Holds(ctx); err != nil || !holds {
+					return errors.New("the disk this edit created has changed or is unavailable; check its storage")
+				}
 			}
-			layout.Disks[i], layout.DiskChains[i] = j.Disks[i], []string{j.Disks[i]}
-			if running {
-				layout.Targets[i] = j.Targets[i] // it may be attached under that name
+			if j.LiveDiskRequested && !recorded && !attached[path] {
+				return errors.New("cannot confirm the disk previously offered to the running VM")
 			}
-			if !attached[j.Disks[i]] {
-				remake = append(remake, j.Disks[i])
+			if attached[path] || recorded {
+				layout.Disks[i], layout.DiskChains[i] = path, []string{path}
+				if running {
+					layout.Targets[i] = j.Targets[i]
+				}
 			}
-			return attached[j.Disks[i]]
-		})
+			if !attached[path] && (!recorded || j.Stage == "allocating" && !j.LiveDiskRequested) {
+				remaining = append(remaining, i)
+			}
+		}
+		layout.New = remaining
 	}
 	var detachStorageID string
 	var rehomeMove *managedDiskMove
@@ -11949,6 +12010,12 @@ func (e *ManagedEngine) update(ctx context.Context, j *managedJournal, js []mana
 		}
 		if secureBootChanged(*cur.Command.VM, v) {
 			j.SecureBootPreviousDomain = current
+			if j.SecureBootNVRAM == "" {
+				// Refuse while nothing has been allocated, renamed or recorded as started.
+				if _, _, _, _, _, err = secureBootSource(ctx, j.Domain, v.Boot.SecureBootEnabled()); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	if migratesFirmware {
@@ -12117,13 +12184,8 @@ func (e *ManagedEngine) update(ctx context.Context, j *managedJournal, js []mana
 			return err
 		}
 	}
-	for _, path := range remake {
-		if err = removeUnusedDisk(ctx, path); err != nil {
-			return err
-		}
-	}
 	for _, i := range layout.New {
-		if err = allocateDisk(ctx, j.Disks[i], v.Disks[i]); err != nil {
+		if err = allocateDisk(ctx, j.Disks[i], v.Disks[i], &acquire); err != nil {
 			return err
 		}
 	}
@@ -12132,28 +12194,26 @@ func (e *ManagedEngine) update(ctx context.Context, j *managedJournal, js []mana
 	}
 	if addsNVRAMVolume {
 		vg, name, _ := lvmVolumeOf(nvram)
-		if made, err := lvmVolumeExists(ctx, nvram); err != nil {
+		if _, err = acquire.Take(ctx, nvram, func() error {
+			return lvmCreateImage(ctx, vg, name, nvramVolumeBytes)
+		}); err != nil {
 			return err
-		} else if !made || !again {
-			if err = lvmCreateImage(ctx, vg, name, nvramVolumeBytes); err != nil {
-				return err
-			}
 		}
 	} else if vmDirNVRAMFile(nvram) && cur.Command.VM.Boot.Firmware != "uefi" {
-		// A BIOS VM has no variable store: one here is an earlier unfinished change's.
 		domain, readErr := dumpManagedDomain(ctx, v.ID, false)
 		if readErr != nil || domain.OS.Firmware == "efi" {
 			return errors.New("an earlier change to this VM's firmware is unfinished; check the VM on its host")
 		}
-		if err = removeFirmwareVariables(ctx, nvram); err != nil {
-			return err
-		}
-		if err = writeNVRAMTemplate(ctx, v, nvram); err != nil {
+		if _, err = acquire.Take(ctx, nvram, func() error {
+			return writeNVRAMTemplate(ctx, v, nvram)
+		}); err != nil {
 			return err
 		}
 	}
 	if targetTPM != "" && j.FirmwareMoveNewTPM == "" && (!cur.Command.VM.Boot.TPMEnabled() || migrateTPM) {
-		if err = createTPMContainer(ctx, targetTPM, again); err != nil {
+		if _, err = acquire.Take(ctx, targetTPM, func() error {
+			return createTPMContainer(ctx, targetTPM, false)
+		}); err != nil {
 			return err
 		}
 	}
@@ -12181,7 +12241,7 @@ func (e *ManagedEngine) update(ctx context.Context, j *managedJournal, js []mana
 		if err = e.save(*j); err != nil {
 			return err
 		}
-		if err = e.applyLive(ctx, v.ID, j.Domain, mediaPath, driversPath); err != nil {
+		if err = e.applyLive(ctx, v.ID, j.Domain, mediaPath, driversPath, j); err != nil {
 			return err
 		}
 	} else if err = e.applyStopped(ctx, j, *cur.Command.VM); err != nil {
@@ -12200,17 +12260,6 @@ func (e *ManagedEngine) update(ctx context.Context, j *managedJournal, js []mana
 		return err
 	}
 	j.Stage = "defined"
-	return nil
-}
-
-// removeUnusedDisk removes the disk at path, which the caller's own operation made and no VM uses.
-func removeUnusedDisk(ctx context.Context, path string) error {
-	if _, _, ok := lvmVolumeOf(path); ok {
-		return lvmRemoveVolume(ctx, path)
-	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
 	return nil
 }
 
@@ -12260,7 +12309,7 @@ func growDisks(ctx context.Context, vmID string, prev, next protocol.VMCreateSpe
 			}
 		}
 		if running {
-			_, err = managedVirsh(ctx, "blockresize", vmID, targets[i], fmt.Sprintf("%db", want))
+			err = changeVirsh(ctx, "blockresize", vmID, targets[i], fmt.Sprintf("%db", want))
 		} else {
 			args := []string{"resize"}
 			if !d.Thin && !onLVM {
@@ -12308,22 +12357,20 @@ func diskVirtualBytes(ctx context.Context, vmID, path, target string, running bo
 func (e *ManagedEngine) applyStopped(ctx context.Context, j *managedJournal, prev protocol.VMCreateSpec) error {
 	v := *j.Command.VM
 	var err error
+	if len(j.PreviousDomain) == 0 {
+		if j.PreviousDomain, err = managedVirsh(ctx, "dumpxml", v.ID, "--inactive"); err != nil {
+			return errors.New("cannot read the VM's settings before changing them")
+		}
+	}
 	removeFirmware := firmwareRemoved(prev, v)
 	changingSecureBoot := secureBootChanged(prev, v)
 	if changingSecureBoot {
-		if v.Name != prev.Name && j.SecureBootNVRAM == "" {
-			// Decide every read-only refusal before the rename, so a refused edit leaves
-			// libvirt untouched rather than renamed under a failed Nex record.
-			if _, _, _, _, _, err = secureBootSource(ctx, j.Domain, v.Boot.SecureBootEnabled()); err != nil {
-				return err
-			}
-		}
 		if v.Name != prev.Name {
 			// libvirt refuses to define an existing UUID under another name, so rename
 			// before touching the variable store, then re-observe the renamed predecessor
 			// (a name-derived NVRAM path may move with it).
-			if _, err = managedVirsh(ctx, "domrename", v.ID, "--", v.Name); err != nil {
-				return fmt.Errorf("libvirt refused the rename (%v); inspect the VM on its host", err)
+			if err = changeVirsh(ctx, "domrename", v.ID, "--", v.Name); err != nil {
+				return fmt.Errorf("libvirt refused the rename (%w); inspect the VM on its host", err)
 			}
 			current, readErr := managedVirsh(ctx, "dumpxml", v.ID, "--inactive")
 			if readErr != nil {
@@ -12364,8 +12411,8 @@ func (e *ManagedEngine) applyStopped(ctx context.Context, j *managedJournal, pre
 		}
 	}
 	if v.Name != prev.Name && !removeFirmware && !changingSecureBoot {
-		if _, err = managedVirsh(ctx, "domrename", v.ID, "--", v.Name); err != nil {
-			return fmt.Errorf("libvirt refused the rename (%v); inspect the VM on its host", err)
+		if err = changeVirsh(ctx, "domrename", v.ID, "--", v.Name); err != nil {
+			return fmt.Errorf("libvirt refused the rename (%w); inspect the VM on its host", err)
 		}
 	}
 	if !removeFirmware && !changingSecureBoot {
@@ -12381,9 +12428,9 @@ func (e *ManagedEngine) applyStopped(ctx context.Context, j *managedJournal, pre
 		if _, err = managedVirshEnv(ctx, libvirtErrorLog, "define", domainPath); err != nil {
 			log.Printf("change of VM %s: libvirt did not save the new definition: %v", v.ID, err)
 			if libvirtAnswered(err) {
-				return errDefineRefused
+				return fmt.Errorf("%w: %w", errDefineRefused, err)
 			}
-			return errors.New("Core cannot confirm the VM's new settings were saved; check the VM on its host before retrying")
+			return unansweredError{errors.New("Core cannot confirm the VM's new settings were saved; check the VM on its host before retrying")}
 		}
 	}
 	return nil
@@ -12391,9 +12438,27 @@ func (e *ManagedEngine) applyStopped(ctx context.Context, j *managedJournal, pre
 
 // allocateDisk creates one new qcow2 and proves it before use: a file in the VM's directory,
 // or on shared LVM a new volume holding the image.
-func allocateDisk(ctx context.Context, path string, d protocol.VMDisk) error {
-	if _, _, ok := lvmVolumeOf(path); ok {
-		return allocateVolumeDisk(ctx, path, d)
+func allocateDisk(ctx context.Context, path string, d protocol.VMDisk, acquire *Acquisition) error {
+	vg, name, volume := lvmVolumeOf(path)
+	if acquire != nil {
+		if _, err := acquire.Take(ctx, path, func() error {
+			if volume {
+				return lvmCreateImage(ctx, vg, name, uint64(d.SizeGiB)<<30)
+			}
+			return CreateEmptyFile(path)
+		}); err != nil {
+			return err
+		}
+	} else if volume {
+		if err := lvmCreateImage(ctx, vg, name, uint64(d.SizeGiB)<<30); err != nil {
+			return err
+		}
+	}
+	if volume {
+		if _, err := run(ctx, "qemu-img", "create", "-f", "qcow2", path, fmt.Sprintf("%dG", d.SizeGiB)); err != nil {
+			return errors.New("disk allocation outcome uncertain; inspect the VM's volumes")
+		}
+		return checkImage(ctx, path)
 	}
 	if _, err := run(ctx, "qemu-img", qemuCreateArgs(path, d)...); err != nil {
 		log.Printf("create disk %s: %v", path, err)
@@ -12438,7 +12503,7 @@ func setAutostart(ctx context.Context, vmID string) error {
 // device operations only: attach the disks and interfaces it lacks, detach the ones it should
 // not have, and change each CD drive's media. Comparing against what libvirt actually holds,
 // rather than the journal, makes a re-submitted edit after an interruption converge.
-func (e *ManagedEngine) applyLive(ctx context.Context, id string, expected []byte, mediaPath, driversPath string) error {
+func (e *ManagedEngine) applyLive(ctx context.Context, id string, expected []byte, mediaPath, driversPath string, edit *managedJournal) error {
 	b, err := managedVirsh(ctx, "dumpxml", id, "--inactive")
 	if err != nil {
 		return errors.New("cannot read the VM's persistent definition")
@@ -12461,8 +12526,8 @@ func (e *ManagedEngine) applyLive(ctx context.Context, id string, expected []byt
 			return err
 		}
 		defer os.Remove(path)
-		if _, err = managedVirsh(ctx, action, id, path, "--persistent"); err != nil {
-			return fmt.Errorf("libvirt refused to %s a device on the running VM (%v); the guest may need to release it, or stop the VM and edit again", strings.TrimSuffix(action, "-device"), err)
+		if err = changeVirsh(ctx, action, id, path, "--persistent"); err != nil {
+			return fmt.Errorf("libvirt refused to %s a device on the running VM (%w); the guest may need to release it, or stop the VM and edit again", strings.TrimSuffix(action, "-device"), err)
 		}
 		return nil
 	}
@@ -12483,14 +12548,14 @@ func (e *ManagedEngine) applyLive(ctx context.Context, id string, expected []byt
 			if !hasIOThread(got, thread) {
 				args = append(args, "--config")
 			}
-			_, addErr := managedVirsh(ctx, args...)
+			addErr := changeVirsh(ctx, args...)
 			got, err = dumpManagedDomain(ctx, id, false)
 			if err != nil {
 				return errors.New("Core cannot confirm the running VM's disk I/O thread was added; cannot read its saved settings")
 			}
 			live, err = dumpManagedDomain(ctx, id, true)
 			if err != nil || !hasIOThread(got, thread) || !hasIOThread(live, thread) {
-				return fmt.Errorf("Core cannot confirm the running VM's disk I/O thread was added (%v); check the VM before retrying", addErr)
+				return errors.Join(errors.New("Core cannot confirm the running VM's disk I/O thread was added; check the VM before retrying"), addErr, err)
 			}
 		}
 	}
@@ -12517,6 +12582,12 @@ func (e *ManagedEngine) applyLive(ctx context.Context, id string, expected []byt
 		}
 		wantDisks[d.Target.Dev] = true
 		if _, ok := have[d.Target.Dev]; !ok {
+			if edit != nil && !edit.LiveDiskRequested {
+				edit.LiveDiskRequested = true
+				if err = e.save(*edit); err != nil {
+					return err
+				}
+			}
 			if err = op("attach-device", d); err != nil {
 				return err
 			}
@@ -12564,8 +12635,8 @@ func (e *ManagedEngine) applyLive(ctx context.Context, id string, expected []byt
 				return err
 			}
 			defer os.Remove(path)
-			if _, err = managedVirsh(ctx, "attach-device", id, path, "--config"); err != nil {
-				return fmt.Errorf("libvirt refused to add the driver disc drive (%v); stop the VM and save its settings", err)
+			if err = changeVirsh(ctx, "attach-device", id, path, "--config"); err != nil {
+				return fmt.Errorf("libvirt refused to add the driver disc drive (%w); stop the VM and save its settings", err)
 			}
 			if got, err = dumpManagedDomain(ctx, id, false); err != nil {
 				return err
@@ -12606,8 +12677,8 @@ func (e *ManagedEngine) applyLive(ctx context.Context, id string, expected []byt
 		} else {
 			args = append(args, drive.path, "--update")
 		}
-		if _, err = managedVirsh(ctx, args...); err != nil {
-			return fmt.Errorf("libvirt refused the media change on the running VM (%v); inspect the VM on its host", err)
+		if err = changeVirsh(ctx, args...); err != nil {
+			return fmt.Errorf("libvirt refused the media change on the running VM (%w); inspect the VM on its host", err)
 		}
 	}
 	return nil

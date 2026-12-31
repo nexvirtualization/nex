@@ -19,10 +19,13 @@ import (
 )
 
 func TestPlacementErrorIsBoundedAndSingleLine(t *testing.T) {
-	if got := placementError(errors.New("disk has no space\nsecret")); got != "selected host placement check failed" {
-		t.Fatalf("unsafe placement error %q", got)
+	if got := placementError(errors.New("virsh failed:\nerror: disk has no space\r\n")); got != "virsh failed: error: disk has no space" {
+		t.Fatalf("placement error %q lost its reason", got)
 	}
-	if got := placementError(errors.New(strings.Repeat("x", 300))); len(got) != 240 {
+	if got := peerRefusal("disk has no space\nsecret"); got != "selected host placement check failed" {
+		t.Fatalf("unsafe peer refusal %q", got)
+	}
+	if got := placementError(errors.New(strings.Repeat("x", 300))); len(got) != placementErrorLimit {
 		t.Fatalf("placement error length %d", len(got))
 	}
 }

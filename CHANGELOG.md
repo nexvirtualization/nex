@@ -5,6 +5,15 @@ Notable changes to Nex, newest first. Versions follow [Semantic Versioning](http
 
 ## [Unreleased]
 
+## [0.11.6-pre1] - 2027-01-01
+
+### Bug Fixes
+
+- **VM changes show why they failed.** The task shows the host's reason and identifies any earlier task holding the VM. You can edit the VM again as soon as Core confirms the rollback.
+- **Safer disk and device changes.** A failed edit leaves a disk offered to a running guest attached. Core checks the guest's network adapters and CD drives before reporting a rollback and removes only unused files and volumes it created.
+- **Secure Boot recovery.** Core now refuses unsupported Secure Boot changes on shared iSCSI before editing the VM. It releases earlier refusals when it can confirm the VM stayed unchanged and resumes interrupted firmware changes on local storage.
+- **Safer retries.** Retrying an edit preserves existing TPM and firmware data when Core cannot confirm who created it.
+
 ## [0.11.5-pre1] - 2026-12-31
 
 ### Miscellaneous

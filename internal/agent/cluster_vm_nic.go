@@ -142,7 +142,7 @@ func confirmNICAdmissionRefusal(ctx context.Context, s *Store, command protocol.
 			return refusal
 		}
 	}
-	return errors.New("cluster master did not confirm VM admission refusal: " + placementError(errors.New(string(body))))
+	return errors.New("cluster master did not confirm VM admission refusal: " + peerRefusal(string(body)))
 }
 
 func confirmNICInputRefusal(ctx context.Context, s *Store, owner, operationID, kind string, request protocol.VMCreateSpec, reason string) (clusterNICRefusal, error) {

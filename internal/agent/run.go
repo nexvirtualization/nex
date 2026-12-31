@@ -1314,6 +1314,7 @@ func confirmClusterVMUpdateOutcomesTracked(ctx context.Context, s *Store, outcom
 		engine := vmhost.NewManaged(filepath.Join(s.dir, vmhost.JournalDir))
 		var previousSpec *protocol.VMCreateSpec
 		var failedEvidence *vmhost.VMUpdateEvidence
+		var evidenceErr error
 		if outcome.Status == "succeeded" {
 			evidence, err := engine.SuccessfulVMUpdateEvidence(ctx, spec.ID)
 			if err == nil && reflect.DeepEqual(evidence.Current, *spec) {
@@ -1321,8 +1322,9 @@ func confirmClusterVMUpdateOutcomesTracked(ctx context.Context, s *Store, outcom
 				previousSpec = &prev
 			}
 		} else {
-			evidence, err := engine.FailedVMUpdateEvidence(ctx, spec.ID, outcome.OperationID, *spec)
-			if err == nil {
+			var evidence vmhost.VMUpdateEvidence
+			evidence, evidenceErr = engine.FailedVMUpdateEvidence(ctx, spec.ID, outcome.OperationID, *spec)
+			if evidenceErr == nil {
 				failedEvidence = &evidence
 				prev := evidence.Previous
 				previousSpec = &prev
@@ -1363,9 +1365,11 @@ func confirmClusterVMUpdateOutcomesTracked(ctx context.Context, s *Store, outcom
 			continue
 		}
 		if outcome.Status == "failed" {
-			if failedEvidence == nil || clusterVMUpdateRequestPeer(ctx, s, spec.ID, "update-abort", outcome.OperationID, nil, nil, failedEvidence) != nil {
-				outcome.Status = "needs_attention"
-				outcome.Error = "The VM change failed on this host. Waiting for the cluster master to confirm it."
+			if evidenceErr == nil {
+				evidenceErr = clusterVMUpdateRequestPeer(ctx, s, spec.ID, "update-abort", outcome.OperationID, nil, nil, failedEvidence)
+			}
+			if evidenceErr != nil {
+				outcome.Status, outcome.Error = "needs_attention", heldVMChangeError(outcome.Error, evidenceErr)
 				continue
 			}
 			entry.Status, entry.Error, entry.ObservedAt = "failed", outcome.Error, time.Now().UTC()
@@ -1386,7 +1390,7 @@ func confirmClusterVMUpdateOutcomesTracked(ctx context.Context, s *Store, outcom
 		outcome := &outcomes[i]
 		entry, spec := s.State.Journal[outcome.OperationID], specs[outcome.OperationID]
 		if err := clusterVMRequestPeer(ctx, s, spec.ID, "define", nil, false, spec, nil); err != nil {
-			unconfirmed(outcome, entry, "The VM change finished on this host. Waiting for the cluster master to confirm it.")
+			unconfirmed(outcome, entry, unconfirmedVMChangeError(err))
 			continue
 		}
 		if clusterVMNeedsRecovery(spec, storage) {

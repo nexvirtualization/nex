@@ -882,6 +882,20 @@ esac`)
 				j := managedJournal{Command: command, Result: protocol.Result{OperationID: command.OperationID, Status: "pending"},
 					Stage: "defining", Domain: domain, Disks: disks, Targets: targets, MediaTarget: media, DriversTarget: drivers,
 					NVRAMInitializationPath: path}
+				if kind == "vm-update" && interruption == "after-define" {
+					name := lvmNVRAMName(vm.ID)
+					fakeLVM(t, map[string]bool{name: true})
+					a, err := ArtifactIdentity(context.Background(), path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					j.EditArtifacts = []OwnedArtifact{a}
+					fakeLVMUUIDs[name] = "replacement"
+					if err := e.finishNVRAMInitialization(context.Background(), &j); err == nil || fileExists(os.Getenv("NVRAM_LOG")) {
+						t.Fatal("wrote the firmware template to a replacement volume")
+					}
+					fakeLVMUUIDs[name] = a.VolumeUUID
+				}
 				if err := e.save(j); err != nil {
 					t.Fatal(err)
 				}

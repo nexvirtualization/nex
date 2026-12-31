@@ -2091,9 +2091,35 @@ func clusterVMUpdateEvidenceMatches(record clusterVMRecord, pending clusterVMPen
 	return evidence.Status == "succeeded" && evidence.OperationID == pending.OperationID && reflect.DeepEqual(evidence.Previous, record.Spec) && reflect.DeepEqual(evidence.Current, pending.Next) && evidence.Current.ID == record.VMID && evidence.Current.ClusterID == record.ClusterID && evidence.Current.HostID == record.HostID && evidence.Current.Revision == record.Spec.Revision+1 && protocol.ValidateVMSpec(evidence.Current) == nil
 }
 
+// clusterVMUpdateBlocker names what in the master's record of a VM holds a change of it back.
+func clusterVMUpdateBlocker(record clusterVMRecord, owner string) error {
+	switch {
+	case record.ClusterID == "":
+		return errors.New("the cluster master has no record of this VM")
+	case record.HostID != owner:
+		return errors.New("this VM is now on another host (" + record.HostID + "); refresh the page, then make the change again")
+	case record.PendingRecovery != nil:
+		return errors.New("a snapshot task of this VM is not finished (task " + record.PendingRecovery.OperationID + "); wait for it or retry it, then make the change again")
+	case record.PendingStartOperationID != "":
+		return errors.New("this VM is starting (task " + record.PendingStartOperationID + "); wait for it to start, then make the change again")
+	case record.State != "defined" && record.State != "stopped" && record.State != "running":
+		return errors.New("this VM is " + record.State + "; wait until it is running or stopped, then make the change again")
+	}
+	return nil
+}
+
 func reserveClusterVMUpdate(record *clusterVMRecord, owner, operationID string, next protocol.VMCreateSpec, detachedClaim ...*ClusterDetachedDiskClaim) error {
-	if record.ClusterID == "" || record.HostID != owner || (record.State != "defined" && record.State != "stopped" && record.State != "running") || record.PendingRecovery != nil || record.PendingStartOperationID != "" || !validClusterVMUpdateOperation(operationID) || next.ID != record.VMID || next.ClusterID != record.ClusterID || next.HostID != owner || next.Revision != record.Spec.Revision+1 || protocol.ValidateVMSpec(next) != nil {
-		return errors.New("this VM cannot be changed now; another action on it may still be running, or it has moved host")
+	if err := clusterVMUpdateBlocker(*record, owner); err != nil {
+		return err
+	}
+	if !validClusterVMUpdateOperation(operationID) || next.ID != record.VMID || next.ClusterID != record.ClusterID || next.HostID != owner {
+		return errors.New("this change does not name this VM, its cluster and its host")
+	}
+	if next.Revision != record.Spec.Revision+1 {
+		return errors.New("this VM was changed after you opened it; refresh the page, then make the change again")
+	}
+	if err := protocol.ValidateVMSpec(next); err != nil {
+		return err
 	}
 	if err := clusterVMMigrationBusy(*record); err != nil {
 		return err
@@ -2107,7 +2133,7 @@ func reserveClusterVMUpdate(record *clusterVMRecord, owner, operationID string, 
 		if record.PendingUpdate.OperationID == operationID && reflect.DeepEqual(record.PendingUpdate.Next, next) && reflect.DeepEqual(record.PendingUpdate.DetachedClaim, claim) {
 			return nil
 		}
-		return errors.New("an earlier change to this VM has not finished yet")
+		return errors.New("an earlier change to this VM has not finished yet (task " + record.PendingUpdate.OperationID + "); open that task to see why")
 	}
 	record.PendingUpdate = &clusterVMPendingUpdate{OperationID: operationID, Next: next, DetachedClaim: claim}
 	record.LastAbortedUpdate = nil
@@ -2120,7 +2146,7 @@ func reserveClusterVMUpdate(record *clusterVMRecord, owner, operationID string, 
 // local VM definition.
 func reserveOrSeedClusterVMUpdate(state *clusterVMState, membership protocol.ClusterMembership, record *clusterVMRecord, exists bool, owner, operationID string, previous, next *protocol.VMCreateSpec, detachedClaim ...*ClusterDetachedDiskClaim) error {
 	if previous == nil || next == nil || previous.ID != next.ID || previous.ClusterID != next.ClusterID || previous.HostID != owner || next.HostID != owner || next.Revision != previous.Revision+1 || protocol.ValidateVMSpec(*previous) != nil {
-		return errors.New("VM update previous definition is invalid")
+		return errors.New("this VM was changed after you opened it; refresh the page, then make the change again")
 	}
 	if exists {
 		if !clusterVMRecordMatchesSpec(*record, *previous) {
@@ -2208,6 +2234,23 @@ func recoverClusterVMUpdate(record *clusterVMRecord, owner string, evidence vmho
 	}
 	record.Spec, record.Autostart = evidence.Current, evidence.Current.Autostart
 	return nil
+}
+
+// heldVMChangeError is the task error of a change that failed on its host while the master still
+// holds the VM for it: the failure's own reason first, then why the VM is still held.
+func heldVMChangeError(reason string, held error) string {
+	if reason == "" {
+		reason = "The change failed on the VM's host."
+	}
+	if !strings.HasSuffix(reason, ".") {
+		reason += "."
+	}
+	return resultError(reason + " Nex unlocks the VM as soon as it has confirmed that nothing changed: " + held.Error() + ".")
+}
+
+// unconfirmedVMChangeError is the task error of a change made on its host that the master has not recorded.
+func unconfirmedVMChangeError(err error) string {
+	return resultError("The change was made on the VM's host, but the cluster master has not recorded it yet: " + err.Error())
 }
 
 // errStartDuringChange refuses a start while the master still waits for the outcome of an edit.
@@ -3699,12 +3742,22 @@ func ClusterVMHandler(s *Store) http.Handler {
 				http.Error(w, claimErr.Error(), http.StatusConflict)
 				return
 			}
-			if req.VM == nil || !placementMutation || resourceErr != nil || vmhost.ValidateManagedCommand(protocol.Command{OperationID: req.OperationID, Kind: "vm-update", VM: req.VM, DiskDetach: req.DiskDetach, DiskAttach: req.DiskAttach}) != nil || reserveOrSeedClusterVMUpdate(&state, currentMembership, &record, ok, member.HostID, req.OperationID, req.Previous, req.VM, claim) != nil {
+			reserveErr := resourceErr
+			if req.VM == nil || !placementMutation {
+				reserveErr = errors.New("the request does not carry the VM's new settings")
+			}
+			if reserveErr == nil {
+				reserveErr = vmhost.ValidateManagedCommand(protocol.Command{OperationID: req.OperationID, Kind: "vm-update", VM: req.VM, DiskDetach: req.DiskDetach, DiskAttach: req.DiskAttach})
+			}
+			if reserveErr == nil {
+				reserveErr = reserveOrSeedClusterVMUpdate(&state, currentMembership, &record, ok, member.HostID, req.OperationID, req.Previous, req.VM, claim)
+			}
+			if reserveErr != nil {
 				if req.NormalizeNICs {
-					refuseNICAdmission("this VM cannot be changed now; another action on it may still be running, or it has moved host")
+					refuseNICAdmission(placementError(reserveErr))
 					return
 				}
-				http.Error(w, "this VM cannot be changed now; another action on it may still be running, or it has moved host", http.StatusConflict)
+				http.Error(w, placementError(reserveErr), http.StatusConflict)
 				return
 			}
 			state.VMs[id] = record
@@ -4629,8 +4682,11 @@ func admitClusterVMExecution(ctx context.Context, s *Store, cmd protocol.Command
 			settle, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			evidence, evidenceErr := vmhost.NewManaged(filepath.Join(s.dir, vmhost.JournalDir)).FailedVMUpdateEvidence(settle, v.ID, cmd.OperationID, *cmd.VM)
-			if evidenceErr != nil || clusterVMUpdateRequestPeer(settle, s, v.ID, "update-abort", cmd.OperationID, nil, nil, &evidence) != nil {
-				return errors.New("the VM change failed; waiting for the cluster master to confirm it")
+			if evidenceErr == nil {
+				evidenceErr = clusterVMUpdateRequestPeer(settle, s, v.ID, "update-abort", cmd.OperationID, nil, nil, &evidence)
+			}
+			if evidenceErr != nil {
+				return errors.New(heldVMChangeError(result.Error, evidenceErr))
 			}
 			return nil
 		}
@@ -4663,8 +4719,11 @@ func admitClusterVMExecution(ctx context.Context, s *Store, cmd protocol.Command
 			settle, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			evidence, evidenceErr := vmhost.NewManaged(filepath.Join(s.dir, vmhost.JournalDir)).SuccessfulVMUpdateEvidence(settle, v.ID)
-			if evidenceErr != nil || clusterVMUpdateRequestPeer(settle, s, v.ID, "update-commit", cmd.OperationID, nil, nil, &evidence) != nil {
-				return errors.New("the VM change finished on this host; waiting for the cluster master to confirm it")
+			if evidenceErr == nil {
+				evidenceErr = clusterVMUpdateRequestPeer(settle, s, v.ID, "update-commit", cmd.OperationID, nil, nil, &evidence)
+			}
+			if evidenceErr != nil {
+				return errors.New(unconfirmedVMChangeError(evidenceErr))
 			}
 			if isClusterCPUVendorPinID(cmd.OperationID) {
 				return confirmClusterCPUVendorPin(settle, s, v)
@@ -4793,7 +4852,7 @@ func clusterVMDefineNormalizedRequestPeer(ctx context.Context, s *Store, vm prot
 				return refusal
 			}
 		}
-		message := "cluster master refused VM placement: " + placementError(errors.New(string(body)))
+		message := "cluster master refused VM placement: " + peerRefusal(string(body))
 		if response.StatusCode == http.StatusConflict {
 			return clusterVMPlacementRefusal(message)
 		}
@@ -4874,7 +4933,7 @@ func clusterVMRequestPeerCounted(ctx context.Context, s *Store, id, action, oper
 		// The master's own sentence, not a bare refusal: an operator whose start was
 		// refused has to be told which check refused it and on which host.
 		detail, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		if reason := placementError(errors.New(string(detail))); reason != "" {
+		if reason := peerRefusal(string(detail)); reason != "" {
 			return errors.New("cluster master refused VM execution: " + reason)
 		}
 		return errors.New("cluster master refused VM execution")
@@ -4992,7 +5051,7 @@ func clusterVMUpdateRequestPeerWithDisk(ctx context.Context, s *Store, id, actio
 				return refusal
 			}
 		}
-		return errors.New("cluster master refused VM update transition: " + placementError(errors.New(string(body))))
+		return errors.New(peerRefusal(string(body)))
 	}
 	var result clusterVMRequest
 	if json.NewDecoder(resp.Body).Decode(&result) != nil {
@@ -5118,18 +5177,16 @@ func clusterVMLocalUpdatePlacementWithDisk(s *Store, id, action, operationID str
 		if claimErr != nil {
 			return claimErr
 		}
-		valid := next != nil && vmhost.ValidateManagedCommand(protocol.Command{OperationID: operationID, Kind: "vm-update", VM: next, DiskDetach: diskDetach, DiskAttach: diskAttach}) == nil
-		if valid && ok {
-			valid = previous != nil && clusterVMRecordMatchesSpec(record, *previous) && reserveClusterVMUpdate(&record, s.State.HostID, operationID, *next, claim) == nil
-		} else if valid {
-			var membershipErr error
-			if placement == nil {
-				membership, membershipErr = Membership(s)
-			}
-			valid = membershipErr == nil && reserveOrSeedClusterVMUpdate(&state, membership, &record, ok, s.State.HostID, operationID, previous, next, claim) == nil
+		if err := vmhost.ValidateManagedCommand(protocol.Command{OperationID: operationID, Kind: "vm-update", VM: next, DiskDetach: diskDetach, DiskAttach: diskAttach}); err != nil {
+			return err
 		}
-		if !valid {
-			return errors.New("this VM cannot be changed now; another action on it may still be running, or it has moved host")
+		if !ok && placement == nil {
+			if membership, err = Membership(s); err != nil {
+				return err
+			}
+		}
+		if err := reserveOrSeedClusterVMUpdate(&state, membership, &record, ok, s.State.HostID, operationID, previous, next, claim); err != nil {
+			return err
 		}
 	case "update-commit":
 		if evidence == nil || commitClusterVMUpdate(&record, s.State.HostID, *evidence) != nil {

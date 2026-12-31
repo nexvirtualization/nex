@@ -181,15 +181,25 @@ func ClusterPlacementHandler(s *Store) http.Handler {
 	})
 }
 
+// placementErrorLimit is the longest refusal reason a cluster master accepts back from a member.
+const placementErrorLimit = 240
+
+// placementError is err as one bounded line, as a peer reply carries it.
 func placementError(err error) string {
-	message := strings.TrimSpace(err.Error())
-	if len(message) > 240 {
-		message = message[:240]
-	}
-	if strings.ContainsAny(message, "\r\n\x00") {
-		return "selected host placement check failed"
+	message := strings.Join(strings.Fields(strings.ReplaceAll(err.Error(), "\x00", " ")), " ")
+	if len(message) > placementErrorLimit {
+		message = strings.ToValidUTF8(message[:placementErrorLimit], "")
 	}
 	return message
+}
+
+// peerRefusal is the reason in another host's reply. A reason is one line: other text is not shown.
+func peerRefusal(reply string) string {
+	reply = strings.TrimSpace(reply)
+	if strings.ContainsAny(reply, "\r\n\x00") {
+		return "selected host placement check failed"
+	}
+	return placementError(errors.New(reply))
 }
 
 func clusterVMPlacement(ctx context.Context, s *Store, membership protocol.ClusterMembership, member protocol.ClusterMember, cmd protocol.Command) (clusterPlacementReply, error) {
@@ -229,7 +239,7 @@ func clusterVMPlacement(ctx context.Context, s *Store, membership protocol.Clust
 	if response.StatusCode != http.StatusOK {
 		var refused clusterPlacementReply
 		if json.NewDecoder(io.LimitReader(response.Body, clusterPlacementLimit+1)).Decode(&refused) == nil && refused.Error != "" {
-			return clusterPlacementReply{}, errors.New("selected VM host: " + placementError(errors.New(refused.Error)))
+			return clusterPlacementReply{}, errors.New("selected VM host: " + peerRefusal(refused.Error))
 		}
 		return clusterPlacementReply{}, errors.New("selected VM host refused placement observation")
 	}

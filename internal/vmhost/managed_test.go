@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -1534,6 +1535,34 @@ func TestFailedVMUpdateEvidenceRequiresExactFailedCurrentHistory(t *testing.T) {
 			t.Fatalf("observed unapplied failure evidence %#v, %v", got, err)
 		}
 	})
+	// 0.11.5-pre1 and earlier recorded a refused Secure Boot change at the stage that writes it.
+	for _, tc := range []struct {
+		name, nvram, vmName    string
+		grow, undone, released bool
+	}{
+		{name: "refused Secure Boot change", released: true},
+		{name: "started Secure Boot change", nvram: "/nvram.fd"},
+		{name: "refused Secure Boot change after a rename", vmName: "renamed"},
+		{name: "refused Secure Boot change after disk growth", grow: true},
+		{name: "rename undone after Secure Boot refusal", vmName: "renamed", undone: true, released: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, previous, attempted, write := newUpdateEvidenceFixture(t)
+			attempted.Boot.SecureBoot = protocol.SecureBootOff
+			if tc.vmName != "" {
+				attempted.Name = tc.vmName
+			}
+			if tc.grow {
+				attempted.Disks = slices.Clone(previous.Disks)
+				attempted.Disks[0].SizeGiB++
+			}
+			write(managedJournal{Command: protocol.Command{OperationID: "create", Kind: "vm-create", VM: &previous}, Result: protocol.Result{OperationID: "create", Status: "succeeded"}})
+			write(managedJournal{Command: protocol.Command{OperationID: "failed", Kind: "vm-update", VM: &attempted}, Result: protocol.Result{OperationID: "failed", Status: "failed"}, Stage: secureBootVariablesStage, SecureBootNVRAM: tc.nvram, UnappliedObserved: tc.undone})
+			if _, err := e.FailedVMUpdateEvidence(context.Background(), attempted.ID, "failed", attempted); (err == nil) != tc.released {
+				t.Fatalf("evidence: %v, want released %v", err, tc.released)
+			}
+		})
+	}
 	t.Run("operation and attempted definition must match", func(t *testing.T) {
 		e, _, attempted, _ := valid(t)
 		if _, err := e.FailedVMUpdateEvidence(context.Background(), attempted.ID, "other", attempted); err == nil {

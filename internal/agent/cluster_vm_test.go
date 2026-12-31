@@ -868,6 +868,9 @@ func TestClusterVMUpdatePeerTransitionRequiresExactJournalEvidence(t *testing.T)
 	if err = clusterVMUpdateRequestPeer(context.Background(), member, vm, "update-reserve", "update-peer-1", previous, &next, nil); err != nil {
 		t.Fatalf("peer reserve: %v", err)
 	}
+	if err = clusterVMUpdateRequestPeer(context.Background(), member, vm, "update-reserve", "update-peer-2", previous, &next, nil); err == nil || !strings.Contains(err.Error(), "has not finished yet (task update-peer-1)") {
+		t.Fatalf("refusal of a second change does not name the first: %v", err)
+	}
 	state, err := loadClusterVMs(master)
 	if err != nil || state.VMs[vm].PendingUpdate == nil || !clusterVMRecordMatchesSpec(state.VMs[vm], *previous) {
 		t.Fatalf("master reserve state = %#v %v", state.VMs[vm], err)
@@ -1511,6 +1514,62 @@ func TestStartNamesAnUnfinishedChange(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A change the master refuses says what holds the VM and names the task, on the master's own VMs and
+// on a member's. One text for every reason once told the operator nothing.
+func TestVMChangeRefusalNamesWhatHoldsTheVM(t *testing.T) {
+	const vmID = "11111111-1111-4111-8111-111111111111"
+	spec := *clusterVMTestSpec(vmID, "owner-1")
+	next := spec
+	next.Revision++
+	stale := next
+	stale.Revision++
+	invalid := next
+	invalid.Name = ""
+	for name, tc := range map[string]struct {
+		change func(*clusterVMRecord)
+		next   protocol.VMCreateSpec
+		want   string
+	}{
+		"earlier change": {func(r *clusterVMRecord) { r.PendingUpdate = &clusterVMPendingUpdate{OperationID: "update-1"} }, next, "has not finished yet (task update-1)"},
+		"snapshot": {func(r *clusterVMRecord) {
+			r.PendingRecovery = &protocol.ClusterVMRecoveryReservation{OperationID: "snapshot-1"}
+		}, next, "snapshot task of this VM is not finished (task snapshot-1)"},
+		"start":   {func(r *clusterVMRecord) { r.State, r.PendingStartOperationID = "starting", "start-1" }, next, "is starting (task start-1)"},
+		"moved":   {func(r *clusterVMRecord) { r.HostID = "owner-2" }, next, "on another host (owner-2)"},
+		"stale":   {func(*clusterVMRecord) {}, stale, "was changed after you opened it"},
+		"invalid": {func(*clusterVMRecord) {}, invalid, protocol.ValidateVMSpec(invalid).Error()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			record := clusterVMRecord{ClusterID: spec.ClusterID, VMID: vmID, HostID: "owner-1", State: "stopped", Epoch: 1, Spec: spec}
+			tc.change(&record)
+			if err := reserveClusterVMUpdate(&record, "owner-1", "update-2", tc.next); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("refusal = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// A change that failed on its host while the master still holds the VM keeps the host's own reason. It
+// was once replaced by "Waiting for the cluster master to confirm it".
+func TestHeldVMChangeKeepsTheHostsReason(t *testing.T) {
+	const reason = "Secure Boot cannot be changed for this VM."
+	s := peerStore(t, "host-a", "cluster-1")
+	previous := clusterVMTestSpec("11111111-1111-4111-8111-111111111111", "host-a")
+	attempted := *previous
+	attempted.Revision++
+	command := protocol.Command{OperationID: "update-failed", Kind: "vm-update", VM: &attempted}
+	s.State.Journal[command.OperationID] = JournalEntry{Command: &command, Status: "needs_attention"}
+	dir := filepath.Join(s.dir, vmhost.JournalDir)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	outcomes := []protocol.ManagedOutcome{{OperationID: command.OperationID, Kind: command.Kind, ID: attempted.ID, Status: "failed", Error: reason}}
+	got := confirmClusterVMUpdateOutcomes(context.Background(), s, outcomes, []protocol.StorageRegistration{{ID: "repo-1", Kind: protocol.StorageKindNFS}})
+	if got[0].Status != "needs_attention" || !strings.HasPrefix(got[0].Error, reason) || !strings.Contains(got[0].Error, "this host has no record that the change failed") {
+		t.Fatalf("held change = %+v", got[0])
 	}
 }
 
@@ -3978,5 +4037,48 @@ func TestAgentJournalsTheFolderCoreChooses(t *testing.T) {
 	numbered.Folder = protocol.NumberedStorageFolder(created.VM.Folder, 1)
 	if !commandsEqualForReplay(&created, &protocol.Command{OperationID: "create-1", Kind: "vm-create", VM: &numbered}) {
 		t.Fatal("a create's retry with a newly numbered folder was refused")
+	}
+}
+
+// A refused Secure Boot change that an earlier release recorded at the step that writes it held its VM
+// for good. The next report releases the VM.
+func TestReportReleasesVMHeldByRefusedSecureBootChange(t *testing.T) {
+	const vmID, operation, reason = "11111111-1111-4111-8111-111111111111", "update-refused", "Secure Boot cannot be changed for this VM"
+	s := peerStore(t, "host-a", "cluster-1")
+	maintenanceMembership(t, s, "host-a", maintenanceMember("host-a", false))
+	previous := *clusterVMTestSpec(vmID, "host-a")
+	next := previous
+	next.Revision, next.Autostart = 1, true
+	record := clusterVMRecord{ClusterID: "cluster-1", VMID: vmID, HostID: "host-a", State: "stopped", Epoch: 1, Spec: previous, PendingUpdate: &clusterVMPendingUpdate{OperationID: operation, Next: next}}
+	if err := saveClusterVMs(s, clusterVMState{VMs: map[string]clusterVMRecord{vmID: record}}); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(s.dir, vmhost.JournalDir)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeManagedJournal(t, dir, "create", protocol.Command{OperationID: "create", Kind: "vm-create", VM: &previous})
+	command := protocol.Command{OperationID: operation, Kind: "vm-update", VM: &next}
+	b, err := json.Marshal(map[string]any{"command": command, "stage": "updating-secure-boot-vars", "result": protocol.Result{OperationID: operation, Status: "failed", Error: reason}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(dir, operation+".json"), b, 0600); err != nil {
+		t.Fatal(err)
+	}
+	s.State.Journal[operation] = JournalEntry{Command: &command, Status: "needs_attention"}
+	got := confirmClusterVMUpdateOutcomes(context.Background(), s, []protocol.ManagedOutcome{{OperationID: operation, Kind: "vm-update", ID: vmID, Status: "failed", Error: reason}}, []protocol.StorageRegistration{{ID: "repo-1", Kind: protocol.StorageKindNFS}})
+	if got[0].Status != "failed" || got[0].Error != reason {
+		t.Fatalf("reported task = %+v", got[0])
+	}
+	state, err := loadClusterVMs(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record = state.VMs[vmID]
+	later := previous
+	later.Revision++
+	if err = reserveClusterVMUpdate(&record, "host-a", "update-later", later); err != nil {
+		t.Fatalf("the VM is still locked: %v", err)
 	}
 }
