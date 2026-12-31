@@ -1,0 +1,16 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-only
+# Run by docker.service before the engine starts and again after (ExecStartPre, ExecStartPost). Docker sets the FORWARD
+# policy to DROP and loads br_netfilter, which sends every frame crossing a Linux bridge through that chain: without these
+# rules the VMs on Nex's bridges would lose their traffic while Docker runs. A VM's own port on a bridge is the tap device
+# libvirt names vnetN, and an application's own address on a network uses the port Core names nxbN, so frames to or from
+# either are accepted; Docker's other containers use veth ports and keep Docker's own rules and isolation. Docker inserts
+# its rules ahead of these and never flushes FORWARD, so they hold across engine restarts; each is checked first and
+# appended only when missing, before Docker's first start as well.
+set -eu
+for port in vnet+ nxb+; do
+    for rule in "-m physdev --physdev-in $port -j ACCEPT" "-m physdev --physdev-out $port -j ACCEPT"; do
+        # shellcheck disable=SC2086
+        iptables -w -C FORWARD $rule 2>/dev/null || iptables -w -A FORWARD $rule
+    done
+done

@@ -1,0 +1,222 @@
+Subject: nodedev: Do not hold the udev lock while joining its thread
+Origin: Nex native shutdown investigation, 2026-10-18
+License: LGPL-2.1-or-later, as in src/node_device/node_device_udev.c
+
+Shutdown prepare sets udevThreadQuit and signals the handler under priv's
+lock. Shutdown wait must not hold that lock while joining: the handler needs
+it to observe the quit flag and exit. The driver retains privateData until
+cleanup, which follows shutdown wait; the handler also owns its reference.
+The thread pointer is established during initialization and remains valid
+until cleanup. No extra locking or reference is needed around the join.
+Keep the existing worker-pool drain after the join and outside the lock.
+
+Add a behavioral test which includes the actual private production callbacks,
+following the upstream source-inclusion test pattern. A test-local join gate
+prevents the real udev handler from taking priv's lock until shutdown wait
+reaches its join. The original locking then deadlocks deterministically; the
+unlocked join allows the real handler to observe quit and finish. An already
+executing worker is released only after that join and must finish work under
+priv's lock before shutdown wait returns. Assert both completions and zero
+remaining pool workers. The alarm bounds standalone failures, without using
+sleeps to arrange the race. No monitor, device enumeration or privileges are
+needed. Build the test in the normal bin suite when the udev nodedev backend
+is enabled, independently of JSON support.
+
+--- a/src/node_device/node_device_udev.c
++++ b/src/node_device/node_device_udev.c
+@@ -2474,10 +2474,10 @@
+     if (!priv)
+         return 0;
+ 
+-    VIR_WITH_OBJECT_LOCK_GUARD(priv) {
+-        if (priv->udevThread)
+-            virThreadJoin(priv->udevThread);
+-    }
++    /* The driver retains priv until cleanup, after this wait. The udev
++     * thread needs the object lock to observe the quit flag and exit. */
++    if (priv->udevThread)
++        virThreadJoin(priv->udevThread);
+ 
+     if (priv->workerPool)
+         virThreadPoolDrain(priv->workerPool);
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -406,6 +406,16 @@
+   ]
+ endif
+ 
++if conf.has('WITH_NODE_DEVICES') and conf.has('WITH_UDEV')
++  tests += [
++    {
++      'name': 'nodedevshutdowntest',
++      'link_with': [ node_device_driver_impl ],
++      'deps': [ pciaccess_dep, udev_dep, thread_dep ],
++    },
++  ]
++endif
++
+ if conf.has('WITH_NODE_DEVICES') and conf.has('WITH_JSON')
+   tests += [
+     { 'name': 'nodedevmdevctltest', 'link_with': [ node_device_driver_impl ] },
+--- /dev/null
++++ b/tests/nodedevshutdowntest.c
+@@ -0,0 +1,159 @@
++/*
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library.  If not, see
++ * <http://www.gnu.org/licenses/>.
++ */
++
++#include <config.h>
++
++#include <unistd.h>
++
++#include "testutils.h"
++#include "virthread.h"
++
++static struct {
++    GMutex lock;
++    GCond cond;
++    bool allowUdev;
++    bool allowWorker;
++    bool workerStarted;
++    bool udevFinished;
++    bool workerFinished;
++} testState;
++
++
++static void
++testThreadJoin(virThread *thread)
++{
++    /* Force shutdown-wait to reach its join before the real udev handler
++     * can acquire priv's lock and observe the quit flag. */
++    g_mutex_lock(&testState.lock);
++    testState.allowUdev = true;
++    g_cond_broadcast(&testState.cond);
++    g_mutex_unlock(&testState.lock);
++
++    virThreadJoin(thread);
++
++    /* Keep an executing worker alive until the udev handler has exited,
++     * so shutdown-wait must also drain the worker pool. */
++    g_mutex_lock(&testState.lock);
++    testState.allowWorker = true;
++    g_cond_broadcast(&testState.cond);
++    g_mutex_unlock(&testState.lock);
++}
++
++
++/* Exercise the private production callbacks without adding a test API.
++ * Only the join's scheduling is controlled; the join itself is real. */
++#define virThreadJoin testThreadJoin
++#include "node_device/node_device_udev.c"
++#undef virThreadJoin
++
++
++static void
++testUdevThread(void *opaque)
++{
++    g_mutex_lock(&testState.lock);
++    while (!testState.allowUdev)
++        g_cond_wait(&testState.cond, &testState.lock);
++    g_mutex_unlock(&testState.lock);
++
++    udevEventHandleThread(opaque);
++
++    g_mutex_lock(&testState.lock);
++    testState.udevFinished = true;
++    g_mutex_unlock(&testState.lock);
++}
++
++
++static void
++testWorker(void *job G_GNUC_UNUSED,
++           void *opaque)
++{
++    udevEventData *priv = opaque;
++
++    g_mutex_lock(&testState.lock);
++    testState.workerStarted = true;
++    g_cond_broadcast(&testState.cond);
++    while (!testState.allowWorker)
++        g_cond_wait(&testState.cond, &testState.lock);
++    g_mutex_unlock(&testState.lock);
++
++    /* A running job must be able to finish work protected by priv's lock. */
++    VIR_WITH_OBJECT_LOCK_GUARD(priv) {
++        g_mutex_lock(&testState.lock);
++        testState.workerFinished = true;
++        g_mutex_unlock(&testState.lock);
++    }
++}
++
++
++static int
++testShutdown(const void *opaque G_GNUC_UNUSED)
++{
++    g_autoptr(udevEventData) priv = udevEventDataNew();
++    virNodeDeviceDriverState state = { .privateData = priv };
++
++    g_assert_nonnull(priv);
++    driver = &state;
++
++    /* No event sources or monitor are needed: prepare requests shutdown
++     * before the real handler is allowed to start. */
++    priv->watch = 0;
++    priv->udevThread = g_new0(virThread, 1);
++    g_assert_cmpint(virThreadCreate(priv->udevThread, true, testUdevThread,
++                                  virObjectRef(priv)), ==, 0);
++    priv->workerPool = virThreadPoolNewFull(1, 1, 0, testWorker,
++                                         "nodedev-shutdown-test", NULL, priv);
++    g_assert_nonnull(priv->workerPool);
++    g_assert_cmpint(virThreadPoolSendJob(priv->workerPool, 0, NULL), ==, 0);
++
++    /* Ensure prepare stops a pool with an executing job, not a queued job
++     * which the pool is allowed to discard during shutdown. */
++    g_mutex_lock(&testState.lock);
++    while (!testState.workerStarted)
++        g_cond_wait(&testState.cond, &testState.lock);
++    g_mutex_unlock(&testState.lock);
++
++    g_assert_cmpint(nodeStateShutdownPrepare(), ==, 0);
++    g_assert_cmpint(nodeStateShutdownWait(), ==, 0);
++
++    g_mutex_lock(&testState.lock);
++    g_assert_true(testState.udevFinished);
++    g_assert_true(testState.workerFinished);
++    g_mutex_unlock(&testState.lock);
++    g_assert_cmpuint(virThreadPoolGetCurrentWorkers(priv->workerPool), ==, 0);
++
++    driver = NULL;
++    return 0;
++}
++
++
++static int
++mymain(void)
++{
++    int ret;
++
++    /* A deadlock must also fail when this binary is run outside Meson. */
++    alarm(10);
++    ret = virTestRun("udev shutdown joins and drains without holding priv", testShutdown, NULL);
++    alarm(0);
++
++    g_cond_clear(&testState.cond);
++    g_mutex_clear(&testState.lock);
++    return ret < 0 ? EXIT_FAILURE : EXIT_SUCCESS;
++}
++
++VIR_TEST_MAIN(mymain)

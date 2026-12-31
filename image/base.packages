@@ -1,0 +1,104 @@
+# Packages of the Nex Core base image (one per line; '#' comments).
+# Host tools, minus what ships as signed layers (nex-cluster: sanlock, lvm2-lockd; nex-gpu-reset: vendor-reset),
+# plus boot and image packages.
+# Debian is the package source only; the host never runs apt or dpkg (image-lock.py pins this set).
+
+# Virtualisation
+qemu-system-x86
+qemu-utils
+libvirt-daemon-system
+libvirt-clients
+ovmf
+python3-virt-firmware
+swtpm
+swtpm-tools
+
+# Networking and base services
+openssh-server
+nftables
+chrony
+ifupdown
+ifenslave
+bridge-utils
+vlan
+dhcpcd-base
+iproute2
+ca-certificates
+
+# Storage clients, RAID and OpenZFS
+mdadm
+nfs-common
+cifs-utils
+smbclient
+libnfs-utils
+open-iscsi
+libiscsi7
+libblkid1
+# OpenZFS: prebuilt modules come from scripts/build-zfs-modules.sh (never zfs-dkms or headers on the host).
+zfsutils-linux
+zfs-zed
+nex-zfs-modules
+
+# Platform tools used by Core
+python3
+genisoimage
+dmidecode
+pciutils
+fdisk
+dosfstools
+e2fsprogs
+erofs-utils
+dmsetup
+efibootmgr
+# Applications: Docker Engine with Swarm (pulls containerd, runc and tini; iptables is already here) and its client, which
+# Core runs against the local socket. Off until Core starts it (mkosi.extra/usr/lib/systemd/system-preset/10-nex.preset).
+docker.io
+docker-cli
+
+# Curated diagnostics
+procps
+less
+strace
+tcpdump
+ethtool
+smartmontools
+iperf3
+
+# Boot chain (shim, signed GRUB, kernel) and the UKI the release carries the kernel and initrd in (systemd-boot-efi is
+# its stub); no initramfs tooling is used on the host
+systemd
+systemd-sysv
+systemd-container
+systemd-boot
+systemd-boot-efi
+systemd-boot-efi-amd64-signed
+shim-signed
+grub-efi-amd64-signed
+# BIOS boot: grub-install --target=i386-pc runs on the host (nex-hostimage esp-sync) when a replaced disk lacks boot code
+grub2-common
+grub-common
+grub-pc-bin
+udev
+dbus
+kmod
+linux-image-amd64
+
+# Console sign-in: agetty executes login(1), which Debian marks Priority required but not Essential, so mkosi
+# installs it only when it is listed. Without it neither the serial nor the VGA console can log anyone in.
+login
+
+# Firmware and CPU microcode, so hardware Debian itself drives works here too (Debian's non-free-firmware component).
+# Server NIC/HBA blobs and the CPU microcode early-loaded by image/release.py; graphics, wireless, audio and Bluetooth
+# firmware stay out (image/denylist.txt, console graphics work without them).
+firmware-linux-free
+firmware-misc-nonfree
+firmware-bnx2
+firmware-bnx2x
+firmware-qlogic
+firmware-realtek
+firmware-intel-misc
+firmware-myricom
+firmware-cavium
+firmware-netxen
+intel-microcode
+amd64-microcode

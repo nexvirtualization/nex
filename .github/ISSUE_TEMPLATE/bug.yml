@@ -1,0 +1,50 @@
+name: Bug report
+description: Something is broken or does not work as expected
+labels: [bug]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Nex version
+      description: In Nex Controller, open Activity & settings, then About.
+      placeholder: 0.11.4-pre1
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Where is the problem?
+      options:
+        - Installer
+        - Virtual machines
+        - Docker apps
+        - Storage
+        - Networks
+        - Backups and restores
+        - Hosts and clusters
+        - Updates
+        - Something else
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: Include what you expected, and the exact error message if there was one.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: Hardware, logs and screenshots
+      description: Activity & settings, Diagnostics can download a report to attach. Remove anything private first.

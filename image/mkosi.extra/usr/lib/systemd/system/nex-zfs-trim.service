@@ -1,0 +1,17 @@
+[Unit]
+Description=Nex Core: TRIM ZFS pools on NVMe disks
+After=zfs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/nex/zfs-maintain trim
+NoNewPrivileges=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectKernelLogs=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes

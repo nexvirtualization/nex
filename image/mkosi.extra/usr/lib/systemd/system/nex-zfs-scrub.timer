@@ -1,0 +1,8 @@
+[Unit]
+Description=Nex Core: monthly ZFS scrub
+# Debian starts this from /etc/cron.d/zfsutils-linux, but the image has no cron.
+
+[Timer]
+OnCalendar=Sun *-*-08..14 00:24:00
+RandomizedDelaySec=1h
+Persistent=true

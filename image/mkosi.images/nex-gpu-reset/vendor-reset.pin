@@ -1,0 +1,10 @@
+# Upstream source of the vendor-reset kernel module shipped by the nex-gpu-reset layer.
+# scripts/build-vendor-reset-module.sh clones the repository, checks out `commit` and refuses any other
+# HEAD: a commit ID is content-addressed, so the source cannot change without this file changing.
+repository=https://github.com/gnif/vendor-reset.git
+commit=cbb4dd50926337e0f9fe1dd1e8a74aa5cb3448a7
+date=2026-06-29
+license=GPL-2.0
+# Upstream release this commit follows (PACKAGE_VERSION in its dkms.conf); the layer's package version is
+# <version>+git<first 12 characters of commit>+nex1.
+version=0.1.1

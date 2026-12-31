@@ -1,0 +1,42 @@
+services:
+  nex-000000000000_jellyfin:
+    image: jellyfin/jellyfin:latest
+    user: 1000:1000
+    volumes:
+      - nex_config:/config
+      - /var/lib/nex/apps/binds/00000000-0000-4000-8000-000000000000/CACHE-c2a69018a89d07a4cb43cc35dd062a35f783cb1dbce6e6364ab1acdf0b99ab3a:/cache
+      - /var/lib/nex/apps/binds/00000000-0000-4000-8000-000000000000/MEDIA-5e4445b9a02cfc61895a01b04c702530e4e7c9772307c4fad47420158d03b226:/media:ro
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: any
+        delay: 5s
+      placement:
+        constraints:
+          - node.labels.nex.host == 22222222-2222-4222-8222-222222222222
+          - node.labels.nex.policy == 1
+    dns:
+      - 1.1.1.1
+    networks:
+      default:
+        aliases:
+          - jellyfin
+      nex_apps:
+        aliases:
+          - jellyfin
+      nex_swarm_0:
+        aliases:
+          - jellyfin
+volumes:
+  nex_config:
+    name: nex-000000000000-config
+networks:
+  default:
+    driver_opts:
+      encrypted: "true"
+  nex_apps:
+    external: true
+    name: nex-apps
+  nex_swarm_0:
+    external: true
+    name: arrsuite-network

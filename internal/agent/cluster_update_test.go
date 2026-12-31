@@ -1,0 +1,2922 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"reflect"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/nexvirtualization/nex/internal/nexupdate"
+	"github.com/nexvirtualization/nex/internal/protocol"
+)
+
+// fakeUpdateHost stands for one host's image engine and guests. It records what the coordinator
+// does to it and fails the test the moment a cluster-wide safety property would be broken.
+type fakeUpdateHost struct {
+	id          string
+	sequence    uint64 // running release
+	staged      bool
+	phase       string
+	guests      map[string]bool // vm id -> running
+	starts      map[string]int  // vm id -> number of start requests that really started it
+	activations map[string]int  // step id -> times the engine armed
+	rollbacks   map[string]int  // rollback identities that actually armed the previous slot
+	downFor     int             // status/step calls that still fail while the host reboots
+	bootsTo     uint64          // release the host comes back on
+	bootFails   bool            // never comes back
+	checkCode   string
+	stageCode   string
+	state       int
+	target      protocol.ClusterUpdateTarget
+	channel     string
+	free        uint64
+	stageSeen   map[string]bool // engine request IDs already used to stage: a replay changes nothing
+	stageIDs    []string        // request IDs of the stage operations that really ran, in order
+	// controllerVM is a Controller appliance this host owns; the controller step swaps it once per
+	// distinct step ID and fails once with controllerCode when that is set.
+	controllerVM   bool
+	swapped        bool
+	controllerCode string
+	controllerIDs  []string          // every step ID the controller step was asked under
+	stageFailed    map[string]string // stage request IDs that failed, with the code: the engine answers a replay the same way
+	failedOps      map[string]bool   // undrain step IDs whose guest start failed: the engine's journal replays the failure
+	startFailures  int               // how many distinct undrain step IDs still fail to start a guest
+	guestCode      string            // a definite refusal of every drain and undrain
+	statusFails    bool              // the status read fails while steps still work
+	drainPending   bool              // a drain that has not finished and has not failed either
+	booted         int               // ticks the host stays booted but unconfirmed after it comes back
+	slow           int               // how many asks of a stage, drain or controller step answer "still running"
+	asked          map[string]int    // asks per step ID, for slow
+	busy           bool              // the engine runs a non-terminal operation
+	failure        string            // the engine's last failure code
+	rebootPending  bool              // armed; the host reboots at the next tick
+}
+
+type fakeUpdateCluster struct {
+	t      *testing.T
+	master *Store
+	hosts  map[string]*fakeUpdateHost
+	mu     sync.Mutex
+	// downNow is the set of hosts that are rebooting right now.
+	maxDown           int
+	maxMaintenance    int
+	activationOrder   []string
+	crashAfterStep    func(host, action string) // called after a step returns, to simulate a crash
+	loseRollbackReply bool
+	stepCalls         int // every step the coordinator sent, to prove a paused rollout sends none
+}
+
+func (p *fakeUpdateCluster) host(id string) *fakeUpdateHost { return p.hosts[id] }
+
+func (p *fakeUpdateCluster) checkInvariants(where string) {
+	p.t.Helper()
+	membership, err := Membership(p.master)
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	inMaintenance, down := 0, 0
+	for _, member := range membership.Members {
+		if member.Maintenance {
+			inMaintenance++
+		}
+		if h := p.hosts[member.HostID]; h != nil && h.downFor > 0 {
+			down++
+		}
+	}
+	if inMaintenance > p.maxMaintenance {
+		p.maxMaintenance = inMaintenance
+	}
+	if down > p.maxDown {
+		p.maxDown = down
+	}
+	if inMaintenance > 1 {
+		p.t.Fatalf("%s: %d hosts are in maintenance at once", where, inMaintenance)
+	}
+	// Quorum: votes do not shrink when a host stops, so a majority of the ready voters must stay.
+	ready := 0
+	for _, member := range membership.Members {
+		if member.Status == "ready" {
+			ready++
+		}
+	}
+	if voters := ready; voters >= 3 && down > 0 && (voters-down)*2 <= voters {
+		p.t.Fatalf("%s: quorum lost: %d of %d voters are down", where, down, voters)
+	}
+}
+
+func (p *fakeUpdateCluster) Status(_ context.Context, member protocol.ClusterMember) (protocol.ClusterUpdateHostStatus, error) {
+	h := p.hosts[member.HostID]
+	if h.downFor > 0 || h.statusFails {
+		return protocol.ClusterUpdateHostStatus{}, errors.New("unreachable")
+	}
+	st := protocol.ClusterUpdateHostStatus{HostID: h.id, Channel: h.channel, Phase: h.phase, RunningSequence: h.sequence,
+		StateFormat: h.state, FreeBytes: h.free, Busy: h.busy, Failure: h.failure, ObservedAt: time.Now()}
+	st.ControllerVM = h.controllerVM
+	if h.staged {
+		st.StagedSequence = h.target.Sequence
+	}
+	// The engine offers no release the host already runs, so Target is nil once it does.
+	if target := h.target; h.sequence < target.Sequence {
+		st.Target = &target
+	}
+	for id, running := range h.guests {
+		if running {
+			st.RunningVMs = append(st.RunningVMs, id)
+		}
+	}
+	return st, nil
+}
+
+func (p *fakeUpdateCluster) Step(_ context.Context, member protocol.ClusterMember, step protocol.ClusterUpdateStep) (protocol.ClusterUpdateStepResult, error) {
+	p.stepCalls++
+	h := p.hosts[member.HostID]
+	if err := step.Valid(); err != nil {
+		p.t.Fatalf("coordinator sent an invalid step: %v", err)
+	}
+	// Every step ID is an engine request ID for stage, activate and rollback; the engine refuses
+	// a malformed one, so the fake fails the test the moment the coordinator mints one.
+	if !nexupdate.ValidRequestID(step.StepID) {
+		p.t.Fatalf("coordinator sent step id %q, which the engine would refuse", step.StepID)
+	}
+	if h.downFor > 0 {
+		return protocol.ClusterUpdateStepResult{}, errors.New("unreachable")
+	}
+	p.checkInvariants(member.HostID + " " + step.Action)
+	res := protocol.ClusterUpdateStepResult{Done: true}
+	switch step.Action {
+	case "check":
+		if h.checkCode != "" {
+			res = protocol.ClusterUpdateStepResult{Code: h.checkCode, Message: "refused by the host"}
+		}
+	case "stage":
+		switch {
+		case h.stageFailed[step.StepID] != "":
+			res = protocol.ClusterUpdateStepResult{Code: h.stageFailed[step.StepID], Message: "refused by the host"}
+		case h.stageCode != "":
+			h.stageFailed[step.StepID] = h.stageCode
+			res = protocol.ClusterUpdateStepResult{Code: h.stageCode, Message: "refused by the host"}
+		case !h.stageSeen[step.StepID]:
+			h.stageSeen[step.StepID] = true
+			h.stageIDs = append(h.stageIDs, step.StepID)
+			h.staged = true
+		}
+	case "drain":
+		if h.guestCode != "" {
+			res = protocol.ClusterUpdateStepResult{Code: h.guestCode, Message: "the host cannot do this"}
+			break
+		}
+		if h.drainPending {
+			res = protocol.ClusterUpdateStepResult{}
+			break
+		}
+		for _, id := range step.VMIDs {
+			h.guests[id] = false
+		}
+	case "undrain":
+		if h.guestCode != "" {
+			res = protocol.ClusterUpdateStepResult{Code: h.guestCode, Message: "the host cannot do this"}
+			break
+		}
+		if h.failedOps[step.StepID] || h.startFailures > 0 {
+			if !h.failedOps[step.StepID] {
+				h.startFailures--
+				h.failedOps[step.StepID] = true
+			}
+			res = protocol.ClusterUpdateStepResult{Message: "the shared storage is not mounted yet"}
+			break
+		}
+		for _, id := range step.VMIDs {
+			if !h.guests[id] {
+				h.guests[id] = true
+				h.starts[id]++
+			}
+		}
+	case "controller":
+		if !h.controllerVM {
+			p.t.Fatalf("controller step on %s, which owns no Controller", h.id)
+		}
+		h.controllerIDs = append(h.controllerIDs, step.StepID)
+		if h.controllerCode != "" {
+			res = protocol.ClusterUpdateStepResult{Code: h.controllerCode, Message: "the previous image and its data were restored"}
+			h.controllerCode = ""
+			break
+		}
+		h.swapped = true
+	case "activate":
+		// controller_first: no host may go down before the Controller runs its new image.
+		for _, other := range p.hosts {
+			if other.controllerVM && other.target.ControllerImage && !other.swapped {
+				p.t.Fatalf("activate on %s before the Controller on %s was swapped", h.id, other.id)
+			}
+		}
+		// The engine's last guard: never reboot a host that still runs guests, and the host
+		// must already be the one host in maintenance.
+		for id, running := range h.guests {
+			if running {
+				p.t.Fatalf("activate on %s while guest %s still runs", h.id, id)
+			}
+		}
+		if m, _ := memberOf(p.master, h.id); !m.Maintenance {
+			p.t.Fatalf("activate on %s outside maintenance mode", h.id)
+		}
+		if h.activations[step.StepID] == 0 && h.sequence != step.Sequence {
+			if !h.staged {
+				res = protocol.ClusterUpdateStepResult{Code: "not_staged", Message: "nothing is staged on this host"}
+				break
+			}
+			p.activationOrder = append(p.activationOrder, h.id)
+			h.phase, h.rebootPending, h.staged = "armed", true, false
+		}
+		h.activations[step.StepID]++
+	case "confirm":
+		// The host only answers Done once it runs the release and the engine committed it: the
+		// booted-but-unconfirmed window is a plain "ask again".
+		switch {
+		case h.phase == "rolled_back":
+			res = protocol.ClusterUpdateStepResult{Code: protocol.ClusterUpdateRolledBack, Message: "the host fell back to its previous release"}
+		case h.sequence != step.Sequence || h.phase == "armed" || h.phase == "booted":
+			res = protocol.ClusterUpdateStepResult{}
+		}
+	case "rollback":
+		// The engine rolls back with running_vms refuse: a guest that runs blocks it.
+		for _, running := range h.guests {
+			if running {
+				res = protocol.ClusterUpdateStepResult{Code: "running_vms", Message: "a guest still runs on this host"}
+			}
+		}
+		if res.Code == "" && h.rollbacks[step.StepID] == 0 {
+			h.sequence, h.phase, h.downFor = h.sequence-1, "rolled_back", 1
+			h.rollbacks[step.StepID]++
+		}
+	}
+	// The real stage, drain and controller steps start the work and answer Done=false until the
+	// engine operation or the guests have finished; a replay of the same step ID asks again.
+	if res.Done && (step.Action == "stage" || step.Action == "drain" || step.Action == "controller") {
+		if h.asked == nil {
+			h.asked = map[string]int{}
+		}
+		if h.asked[step.StepID]++; h.asked[step.StepID] <= h.slow {
+			res = protocol.ClusterUpdateStepResult{}
+		}
+	}
+	if p.crashAfterStep != nil {
+		p.crashAfterStep(h.id, step.Action)
+	}
+	if step.Action == "rollback" && p.loseRollbackReply {
+		p.loseRollbackReply = false
+		return protocol.ClusterUpdateStepResult{}, errors.New("rollback reply lost after delivery")
+	}
+	return res, nil
+}
+
+func memberOf(s *Store, id string) (protocol.ClusterMember, bool) {
+	membership, err := Membership(s)
+	if err != nil {
+		return protocol.ClusterMember{}, false
+	}
+	return clusterMemberByID(membership, id)
+}
+
+// tick is one second of wall time: hosts that are rebooting get closer to coming back.
+func (p *fakeUpdateCluster) tick() {
+	for _, h := range p.hosts {
+		if h.rebootPending {
+			// The engine armed the slot; the host reboots when the clock moves, and until then it
+			// still runs the old release and answers (so a repeated activate sees the armed phase).
+			h.rebootPending, h.downFor, h.sequence = false, 2, h.bootsTo
+			if h.bootFails {
+				h.downFor = 1 << 30
+			}
+			continue
+		}
+		switch {
+		case h.downFor > 0 && h.downFor < 1<<20:
+			h.downFor--
+			if h.downFor == 0 && h.phase == "armed" {
+				// A host that boots a release other than the armed one fell back to its old slot.
+				if h.sequence < h.target.Sequence {
+					h.phase, h.failure = "rolled_back", "boot_failed"
+				} else {
+					h.phase, h.booted = "booted", 2
+				}
+			}
+		case h.downFor == 0 && h.phase == "booted":
+			if h.booted--; h.booted <= 0 {
+				h.phase = "committed"
+			}
+		}
+	}
+}
+
+type updateLab struct {
+	*testing.T
+	cluster *fakeUpdateCluster
+	clock   time.Time
+	// restartCoordinator, when set, builds a fresh coordinator for every pass: the whole
+	// in-memory state is thrown away between steps.
+	restartCoordinator bool
+	c                  *clusterUpdateCoordinator
+	controlRequests    int
+}
+
+// newUpdateLab builds a cluster master with n hosts (master-1 plus members) with addresses so the
+// cluster forms a cluster of n voters, and a fake image engine on each.
+func newUpdateLab(t *testing.T, n int) *updateLab {
+	t.Helper()
+	master := peerStore(t, "master-1", "cluster-1")
+	var members []protocol.ClusterMember
+	cluster := &fakeUpdateCluster{t: t, master: master, hosts: map[string]*fakeUpdateHost{}}
+	for i := 1; i <= n; i++ {
+		id := fmt.Sprintf("member-%d", i)
+		if i == 1 {
+			id = "master-1"
+		}
+		member := maintenanceMember(id, false)
+		member.PeerOrigin = fmt.Sprintf("https://192.0.2.%d:8443", i)
+		members = append(members, member)
+		cluster.hosts[id] = &fakeUpdateHost{id: id, sequence: 1, phase: "committed", guests: map[string]bool{}, starts: map[string]int{},
+			activations: map[string]int{}, rollbacks: map[string]int{}, stageSeen: map[string]bool{}, stageFailed: map[string]string{}, failedOps: map[string]bool{},
+			bootsTo: 2, state: 2, channel: "stable", free: 1 << 40,
+			target: protocol.ClusterUpdateTarget{Sequence: 2, StateFormat: 2, MixedCluster: true, RequiredBytes: 1 << 20}}
+	}
+	maintenanceMembership(t, master, "master-1", members...)
+	lab := &updateLab{T: t, cluster: cluster, clock: time.Date(2026, 10, 2, 9, 0, 0, 0, time.UTC)}
+	prevPeers, prevNow, prevHA := clusterUpdatePeerFactory, clusterUpdateNow, clusterUpdateHAEnabled
+	prevPush, prevMaintPush := pushClusterAuthorityReplicasAfterUpdate, pushClusterAuthorityReplicasAfterMaintenance
+	prevTimeout, prevBoot, prevSoak := clusterUpdateStepTimeout, clusterUpdateBootDeadline, clusterUpdateMinSoak
+	clusterUpdatePeerFactory = func(*Store) clusterUpdatePeers { return cluster }
+	clusterUpdateNow = func() time.Time { return lab.clock }
+	noPush := func(context.Context, *Store, time.Duration) error { return nil }
+	pushClusterAuthorityReplicasAfterUpdate, pushClusterAuthorityReplicasAfterMaintenance = noPush, noPush
+	clusterUpdateStepTimeout, clusterUpdateBootDeadline, clusterUpdateMinSoak = 10*time.Minute, 5*time.Minute, 3*time.Second
+	t.Cleanup(func() {
+		clusterUpdatePeerFactory, clusterUpdateNow, clusterUpdateHAEnabled = prevPeers, prevNow, prevHA
+		pushClusterAuthorityReplicasAfterUpdate, pushClusterAuthorityReplicasAfterMaintenance = prevPush, prevMaintPush
+		clusterUpdateStepTimeout, clusterUpdateBootDeadline, clusterUpdateMinSoak = prevTimeout, prevBoot, prevSoak
+	})
+	lab.c = NewClusterUpdateCoordinator(master)
+	return lab
+}
+
+func (l *updateLab) coordinator() *clusterUpdateCoordinator {
+	if l.restartCoordinator {
+		l.c = NewClusterUpdateCoordinator(l.cluster.master)
+	}
+	return l.c
+}
+
+func (l *updateLab) start(id, vms string) error {
+	_, _, err := l.coordinator().Start(context.Background(), id, protocol.ClusterUpdateRequest{Sequence: 2, RunningVMs: vms})
+	return err
+}
+
+func (l *updateLab) nextControlID() string {
+	l.controlRequests++
+	return fmt.Sprintf("control-%d", l.controlRequests)
+}
+
+func (l *updateLab) rollout() *protocol.ClusterUpdateRollout {
+	l.Helper()
+	r, err := LoadClusterUpdate(l.cluster.master)
+	if err != nil || r == nil {
+		l.Fatalf("no rollout record: %v", err)
+	}
+	return r
+}
+
+// run advances the rollout one second at a time until stop(r) holds.
+func (l *updateLab) run(limit int, stop func(*protocol.ClusterUpdateRollout) bool) *protocol.ClusterUpdateRollout {
+	l.Helper()
+	for range limit {
+		if err := l.coordinator().Advance(context.Background()); err != nil {
+			l.Fatalf("advance: %v", err)
+		}
+		l.cluster.checkInvariants("after pass")
+		if r := l.rollout(); stop(r) {
+			return r
+		}
+		l.clock = l.clock.Add(time.Second)
+		l.cluster.tick()
+	}
+	l.Fatalf("rollout did not reach the expected state in %d passes: %+v", limit, l.rollout())
+	return nil
+}
+
+func ended(r *protocol.ClusterUpdateRollout) bool  { return r.State != protocol.ClusterUpdateRunning }
+func paused(r *protocol.ClusterUpdateRollout) bool { return r.State == protocol.ClusterUpdatePaused }
+
+func refusalCode(err error) string {
+	var refusal *ClusterUpdateError
+	if errors.As(err, &refusal) {
+		return refusal.Code
+	}
+	if err == nil {
+		return ""
+	}
+	return "other: " + err.Error()
+}
+
+// The whole rollout: members first by running-guest count then host ID, the master last, one
+// host in maintenance at a time, quorum kept, guests restarted once each on their own host.
+func TestRolloutUpdatesOneHostAtATimeMasterLast(t *testing.T) {
+	lab := newUpdateLab(t, 3)
+	lab.cluster.host("member-2").guests["vm-a"] = true
+	lab.cluster.host("member-3").guests["vm-b"], lab.cluster.host("member-3").guests["vm-c"] = true, true
+	lab.cluster.host("master-1").guests["vm-m"] = true
+	if err := lab.start("rollout-1", "shutdown"); err != nil {
+		t.Fatal(err)
+	}
+	r := lab.rollout()
+	var order []string
+	for _, h := range r.Hosts {
+		order = append(order, h.HostID)
+	}
+	if got := strings.Join(order, ","); got != "member-2,member-3,master-1" {
+		t.Fatalf("order = %s, want members by running guests then ID, master last", got)
+	}
+	r = lab.run(400, ended)
+	if r.State != protocol.ClusterUpdateFinalized || r.FinalizedSequence != 2 {
+		t.Fatalf("final = %+v", r)
+	}
+	for id, h := range lab.cluster.hosts {
+		if h.sequence != 2 {
+			t.Fatalf("%s runs release %d", id, h.sequence)
+		}
+		for vm, n := range h.starts {
+			if n != 1 || !h.guests[vm] {
+				t.Fatalf("guest %s on %s started %d times, running=%v", vm, id, n, h.guests[vm])
+			}
+		}
+		if member, _ := memberOf(lab.cluster.master, id); member.Maintenance {
+			t.Fatalf("%s left in maintenance mode", id)
+		}
+	}
+	if lab.cluster.maxMaintenance != 1 || lab.cluster.maxDown != 1 {
+		t.Fatalf("observed %d hosts in maintenance and %d down at once, want exactly one", lab.cluster.maxMaintenance, lab.cluster.maxDown)
+	}
+	if lab.cluster.host("member-2").starts["vm-b"] != 0 || lab.cluster.host("member-3").starts["vm-b"] != 1 {
+		t.Fatal("a guest was restarted somewhere other than the host that ran it")
+	}
+}
+
+// Throw the coordinator's memory away between every pass: the record alone resumes the rollout,
+// no guest starts twice, and the same safety properties hold.
+func TestRolloutResumesAfterEveryCoordinatorRestart(t *testing.T) {
+	lab := newUpdateLab(t, 3)
+	lab.restartCoordinator = true
+	lab.cluster.host("member-2").guests["vm-a"] = true
+	if err := lab.start("rollout-restart", "shutdown"); err != nil {
+		t.Fatal(err)
+	}
+	if r := lab.run(400, ended); r.State != protocol.ClusterUpdateFinalized {
+		t.Fatalf("final = %+v", r)
+	}
+	if lab.cluster.host("member-2").starts["vm-a"] != 1 {
+		t.Fatalf("restart duplicated a guest start: %+v", lab.cluster.host("member-2").starts)
+	}
+}
+
+// A coordinator that dies after a step was delivered but before it saved repeats that step with
+// the same step ID, and the host engine acts once. The crash is a real one: the pass panics
+// inside the step, so nothing after it (including the save) runs, and a fresh coordinator
+// resumes from the file.
+func TestRolloutStepsAreIdempotentAcrossACrashAfterActivate(t *testing.T) {
+	lab := newUpdateLab(t, 3)
+	if err := lab.start("rollout-crash", "refuse"); err != nil {
+		t.Fatal(err)
+	}
+	crashes := 0
+	lab.cluster.crashAfterStep = func(host, action string) {
+		if action == "activate" && crashes < 2 {
+			crashes++
+			panic("coordinator crashed after the step was delivered")
+		}
+	}
+	advance := func() (crashed bool) {
+		defer func() { crashed = recover() != nil }()
+		lab.c = NewClusterUpdateCoordinator(lab.cluster.master)
+		if err := lab.c.Advance(context.Background()); err != nil {
+			t.Fatalf("advance: %v", err)
+		}
+		return false
+	}
+	for pass := 0; ; pass++ {
+		if pass == 400 {
+			t.Fatalf("rollout did not finish: %+v", lab.rollout())
+		}
+		if advance() {
+			// The replacement coordinator starts at once, before the armed host reboots.
+			continue
+		}
+		if ended(lab.rollout()) {
+			break
+		}
+		lab.clock = lab.clock.Add(time.Second)
+		lab.cluster.tick()
+	}
+	if crashes != 2 {
+		t.Fatalf("the coordinator crashed %d times, want 2", crashes)
+	}
+	if r := lab.rollout(); r.State != protocol.ClusterUpdateFinalized {
+		t.Fatalf("final = %+v", r)
+	}
+	replayed := 0
+	for id, h := range lab.cluster.hosts {
+		if len(h.activations) != 1 {
+			t.Fatalf("%s was activated under %d step identities: %v", id, len(h.activations), h.activations)
+		}
+		for _, n := range h.activations {
+			replayed += n - 1
+		}
+	}
+	if replayed == 0 {
+		t.Fatal("no activate step was repeated after a crash")
+	}
+	if len(lab.cluster.activationOrder) != 3 {
+		t.Fatalf("activations = %v, want one per host", lab.cluster.activationOrder)
+	}
+}
+
+func TestPreflightRefusals(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(*updateLab)
+		vms   string
+		code  string
+	}{
+		{"different channel", func(l *updateLab) { l.cluster.host("member-3").channel = "dev" }, "refuse", "channel_mismatch"},
+		{"bridge release required", func(l *updateLab) { l.cluster.host("member-2").checkCode = "bridge_required" }, "refuse", "bridge_required"},
+		{"state format would go down", func(l *updateLab) { l.cluster.host("member-2").target.StateFormat = 1 }, "refuse", "state_format_downgrade"},
+		{"not enough free space", func(l *updateLab) { l.cluster.host("member-3").free = 10 }, "refuse", "insufficient_space"},
+		{"release not offered", func(l *updateLab) { l.cluster.host("member-2").target.Sequence = 9 }, "refuse", "release_unavailable"},
+		{"mixed cluster not allowed without shutdown", func(l *updateLab) {
+			for _, h := range l.cluster.hosts {
+				h.target.MixedCluster = false
+			}
+		}, "refuse", "mixed_cluster_requires_shutdown"},
+		{"controller too old to know", func(l *updateLab) {
+			for _, h := range l.cluster.hosts {
+				h.target.MinControllerAPIEpoch = 3
+			}
+		}, "refuse", "controller_unknown"},
+		{"HA enabled", func(*updateLab) { clusterUpdateHAEnabled = func(*Store) bool { return true } }, "refuse", protocol.ClusterUpdateHAEnabled},
+		{"a host is already in maintenance", func(l *updateLab) {
+			if err := clusterUpdateSetMaintenance(l.cluster.master, "member-2", true); err != nil {
+				l.Fatal(err)
+			}
+		}, "refuse", protocol.ClusterUpdateHostBusy},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lab := newUpdateLab(t, 3)
+			tc.setup(lab)
+			err := lab.start("rollout-refused", tc.vms)
+			if refusalCode(err) != tc.code {
+				t.Fatalf("code = %q (%v), want %q", refusalCode(err), err, tc.code)
+			}
+			if r, _ := LoadClusterUpdate(lab.cluster.master); r != nil {
+				t.Fatalf("a refused preflight left a record: %+v", r)
+			}
+		})
+	}
+}
+
+// A refusal names the member by its hostname, not its ID.
+func TestPreflightRefusalNamesHostByHostname(t *testing.T) {
+	lab := newUpdateLab(t, 3)
+	clusterPeerMu.Lock()
+	state, err := loadClusterPeer(lab.cluster.master)
+	if err == nil {
+		for i := range state.Membership.Members {
+			if state.Membership.Members[i].HostID == "member-2" {
+				state.Membership.Members[i].Hostname = "bravo"
+			}
+		}
+		err = saveClusterPeer(lab.cluster.master, state)
+	}
+	clusterPeerMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lab.cluster.host("member-2").target.Sequence = 9
+	err = lab.start("named", "refuse")
+	if err == nil || !strings.Contains(err.Error(), "host bravo does not offer release") || strings.Contains(err.Error(), "member-2") {
+		t.Fatalf("refusal = %v, want it to name host bravo", err)
+	}
+	// Pause and rollback messages use the same name; a host that left the membership keeps its ID.
+	if got := lab.c.hostName("member-2"); got != "bravo" {
+		t.Fatalf("hostName(member-2) = %q, want bravo", got)
+	}
+	if got := lab.c.hostName("gone"); got != "gone" {
+		t.Fatalf("hostName(gone) = %q, want the ID", got)
+	}
+}
+
+func TestDryRunChecksEverythingAndRecordsNothing(t *testing.T) {
+	lab := newUpdateLab(t, 3)
+	_, plan, err := lab.c.Start(context.Background(), "dry", protocol.ClusterUpdateRequest{Sequence: 2, DryRun: true})
+	if err != nil || plan == nil || strings.Join(plan.Order, ",") != "member-2,member-3,master-1" {
+		t.Fatalf("plan = %+v err = %v", plan, err)
+	}
+	if r, _ := LoadClusterUpdate(lab.cluster.master); r != nil {
+		t.Fatalf("dry run recorded %+v", r)
+	}
+	lab.cluster.host("member-3").free = 1
+	if _, _, err = lab.c.Start(context.Background(), "dry", protocol.ClusterUpdateRequest{Sequence: 2, DryRun: true}); refusalCode(err) != "insufficient_space" {
+		t.Fatalf("dry run did not refuse: %v", err)
+	}
+}
+
+// A second rollout is refused while one is active; replaying the same request is the same rollout.
+func TestStartIsIdempotentAndExclusive(t *testing.T) {
+	lab := newUpdateLab(t, 3)
+	if err := lab.start("one", "refuse"); err != nil {
+		t.Fatal(err)
+	}
+	first := lab.rollout()
+	if err := lab.start("one", "refuse"); err != nil {
+		t.Fatalf("exact replay failed: %v", err)
+	}
+	if again := lab.rollout(); again.CreatedAt != first.CreatedAt || again.ID != "one" {
+		t.Fatalf("replay changed the record: %+v", again)
+	}
+	if refusalCode(lab.start("two", "refuse")) != "rollout_in_progress" {
+		t.Fatal("a second rollout was accepted while one is active")
+	}
+	if _, _, err := lab.c.Start(context.Background(), "one", protocol.ClusterUpdateRequest{Sequence: 3}); refusalCode(err) != "request_conflict" {
+		t.Fatalf("a changed request under the same ID: %v", err)
+	}
+}
+
+// running_vms refuse waits for the guest, then pauses naming it; that host is not rebooted and no
+// later host is touched.
+func TestRefusePolicyWaitsThenPausesNamingTheGuest(t *testing.T) {
+	lab := newUpdateLab(t, 3)
+	lab.cluster.host("member-3").guests["vm-busy"] = true
+	if err := lab.start("refuse", "refuse"); err != nil {
+		t.Fatal(err)
+	}
+	var drainStarted time.Time
+	r := lab.run(2000, func(r *protocol.ClusterUpdateRollout) bool {
+		if h := r.Hosts[1]; drainStarted.IsZero() && h.HostID == "member-3" && h.Stage == stageDrain {
+			drainStarted = lab.clock
+		}
+		return paused(r)
+	})
+	if r.Pause.Code != protocol.ClusterUpdateRunningGuests || !strings.Contains(r.Pause.Message, "vm-busy") {
+		t.Fatalf("pause = %+v", r.Pause)
+	}
+	if drainStarted.IsZero() || lab.clock.Sub(drainStarted) < clusterUpdateStepTimeout {
+		t.Fatalf("paused %v after the drain began at %v, want the guest waited for the whole step timeout (%v)", lab.clock.Sub(drainStarted), drainStarted, clusterUpdateStepTimeout)
+	}
+	if h := lab.cluster.host("member-3"); !h.staged || len(h.stageIDs) != 1 || r.Hosts[1].Stage != stageDrain {
+		t.Fatalf("the blocked host was not staged once and left draining: %+v %+v", h, r.Hosts[1])
+	}
+	if h := lab.cluster.host("member-3"); h.sequence != 1 || len(h.activations) != 0 || !h.guests["vm-busy"] {
+		t.Fatalf("the blocked host was touched: %+v", h)
+	}
+	if h := lab.cluster.host("master-1"); h.sequence != 1 {
+		t.Fatalf("the master was updated before the blocked member: %+v", h)
+	}
+	if lab.cluster.host("member-2").sequence != 2 {
+		t.Fatal("the member before the blocked one was not updated")
+	}
+	// The operator stops the guest and resumes: the rollout completes.
+	lab.cluster.host("member-3").guests["vm-busy"] = false
+	if _, err := lab.c.Control(context.Background(), lab.nextControlID(), protocol.ClusterUpdateRequest{RolloutID: "refuse", Control: "resume"}); err != nil {
+		t.Fatal(err)
+	}
+	if r = lab.run(400, ended); r.State != protocol.ClusterUpdateFinalized {
+		t.Fatalf("final = %+v", r)
+	}
+}
+
+// A host that never returns pauses needs_attention at boot_deadline; nothing restarts elsewhere
+// and no guest is assumed stopped.
+func TestHostThatDoesNotReturnPausesNeedsAttention(t *testing.T) {
+	lab := newUpdateLab(t, 3)
+	lab.cluster.host("member-3").bootFails = true
+	lab.cluster.host("member-3").guests["vm-a"] = true
+	if err := lab.start("lost", "shutdown"); err != nil {
+		t.Fatal(err)
+	}
+	r := lab.run(2000, paused)
+	if r.Pause.Code != protocol.ClusterUpdateNeedsAttention || r.Hosts[1].HostID != "member-3" || r.Hosts[1].Stage != stageBoot {
+		t.Fatalf("pause = %+v hosts = %+v", r.Pause, r.Hosts)
+	}
+	if lab.cluster.host("member-3").starts["vm-a"] != 0 || lab.cluster.host("master-1").sequence != 1 {
+		t.Fatal("something was restarted or updated while a host was missing")
+	}
+	if member, _ := memberOf(lab.cluster.master, "member-3"); !member.Maintenance {
+		t.Fatal("the missing host left maintenance mode on its own")
+	}
+	if got := r.Hosts[1].StoppedByUpdate; len(got) != 1 || got[0] != "vm-a" {
+		t.Fatalf("the stopped guest was not remembered: %v", got)
+	}
+}
+
+// A host that comes back on its old release (boot fell back) pauses; finalize never runs.
+func TestRolledBackHostPausesAndBlocksFinalize(t *testing.T) {
+	lab := newUpdateLab(t, 3)
+	h := lab.cluster.host("member-3")
+	h.bootsTo = 1 // the boot falls back to the old slot
+	if err := lab.start("rb", "refuse"); err != nil {
+		t.Fatal(err)
+	}
+	r := lab.run(600, paused)
+	if r.Pause.Code != protocol.ClusterUpdateRolledBack || r.Hosts[1].HostID != "member-3" || r.Hosts[1].Stage != stageRolledBack {
+		t.Fatalf("pause = %+v hosts = %+v", r.Pause, r.Hosts)
+	}
+	if !slices.Equal(lab.cluster.activationOrder, []string{"member-2", "member-3"}) || len(h.activations) != 1 || len(h.stageIDs) != 1 || h.phase != "rolled_back" {
+		t.Fatalf("the host was not staged once and activated once: order=%v activations=%v stages=%v phase=%s", lab.cluster.activationOrder, h.activations, h.stageIDs, h.phase)
+	}
+	if r.FinalizedSequence != 0 || r.State == protocol.ClusterUpdateFinalized || lab.cluster.host("master-1").sequence != 1 {
+		t.Fatalf("finalized or moved on with a rolled back host: %+v", r)
+	}
+}
+
+// Another host leaving ready during the rollout stops it before the next host enters maintenance.
+func TestGateRefusesWhenAnotherHostIsNotReady(t *testing.T) {
+	lab := newUpdateLab(t, 3)
+	if err := lab.start("g", "refuse"); err != nil {
+		t.Fatal(err)
+	}
+	clusterPeerMu.Lock()
+	state, _ := loadClusterPeer(lab.cluster.master)
+	for i := range state.Membership.Members {
+		if state.Membership.Members[i].HostID == "member-3" {
+			state.Membership.Members[i].Status = "failed"
+		}
+	}
+	err := saveClusterPeer(lab.cluster.master, state)
+	clusterPeerMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := lab.run(50, paused)
+	if r.Pause.Code != protocol.ClusterUpdateHostBusy || lab.cluster.host("member-2").sequence != 1 {
+		t.Fatalf("pause = %+v", r.Pause)
+	}
+}
+
+func TestControlsPauseResumeAbortRollback(t *testing.T) {
+	lab := newUpdateLab(t, 3)
+	ctx := context.Background()
+	if err := lab.start("c", "refuse"); err != nil {
+		t.Fatal(err)
+	}
+	ctl := func(control, host string) (*protocol.ClusterUpdateRollout, error) {
+		return lab.c.Control(ctx, lab.nextControlID(), protocol.ClusterUpdateRequest{RolloutID: "c", Control: control, HostID: host})
+	}
+	// pause takes effect between hosts, not in the middle of one.
+	if r, err := ctl("pause", ""); err != nil || r.State != protocol.ClusterUpdatePaused || r.Pause.Code != protocol.ClusterUpdatePausedByOperator {
+		t.Fatalf("pause before any host started = %+v %v", r, err)
+	}
+	if err := lab.c.Advance(ctx); err != nil || lab.rollout().Hosts[0].Stage != stagePending {
+		t.Fatalf("a paused rollout advanced: %+v", lab.rollout())
+	}
+	if _, err := ctl("resume", ""); err != nil {
+		t.Fatal(err)
+	}
+	lab.run(30, func(r *protocol.ClusterUpdateRollout) bool {
+		return r.Hosts[0].Stage != stagePending && r.Hosts[0].Stage != stageStaged
+	})
+	if r, err := ctl("pause", ""); err != nil || r.State != protocol.ClusterUpdateRunning || !r.PauseRequested {
+		t.Fatalf("pause mid-host did not wait for the host: %+v %v", r, err)
+	}
+	r := lab.run(400, paused)
+	if r.Hosts[0].Stage != stageDone || r.Hosts[1].Stage != stageStaged {
+		t.Fatalf("pause did not land after the current host: %+v", r.Hosts)
+	}
+	if _, err := ctl("rollback_host", "member-2"); err != nil {
+		t.Fatalf("rollback_host: %v", err)
+	}
+	if r = lab.rollout(); r.Pause.Code != protocol.ClusterUpdateRolledBack || r.Hosts[0].Stage != stageRolledBack {
+		t.Fatalf("after rollback_host = %+v", r)
+	}
+	if _, err := ctl("rollback_host", "member-3"); refusalCode(err) != "host_not_activated" {
+		t.Fatalf("rollback of an untouched host: %v", err)
+	}
+	if r, err := ctl("abort", ""); err != nil || r.State != protocol.ClusterUpdateAborted {
+		t.Fatalf("abort = %+v %v", r, err)
+	}
+	if member, _ := memberOf(lab.cluster.master, "member-2"); member.Maintenance {
+		t.Fatal("abort left the rolled back host in maintenance mode")
+	}
+	if _, err := ctl("resume", ""); refusalCode(err) != "rollout_finished" {
+		t.Fatalf("resume after abort: %v", err)
+	}
+	if _, err := lab.c.Control(ctx, lab.nextControlID(), protocol.ClusterUpdateRequest{RolloutID: "nope", Control: "pause"}); refusalCode(err) != "rollout_not_found" {
+		t.Fatalf("unknown rollout: %v", err)
+	}
+	// After an abort the cluster can roll out again.
+	lab.cluster.tick() // the rolled back host finished rebooting
+	if err := lab.start("again", "refuse"); err != nil {
+		t.Fatalf("a new rollout after abort: %v", err)
+	}
+}
+
+// A promoted master finds the rollout paused master_changed, whatever it was doing; the old
+// master, no longer the master, changes nothing.
+func TestPromotedMasterFindsRolloutPausedMasterChanged(t *testing.T) {
+	lab := newUpdateLab(t, 3)
+	if err := lab.start("m", "refuse"); err != nil {
+		t.Fatal(err)
+	}
+	lab.run(30, func(r *protocol.ClusterUpdateRollout) bool {
+		return r.Hosts[0].Stage == stageDrain || r.Hosts[0].Stage == stageActivate
+	})
+	inherited := lab.rollout()
+	promoted := peerStore(t, "member-2", "cluster-1")
+	undo, err := AdoptClusterUpdateOnPromotion(promoted, inherited)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadClusterUpdate(promoted)
+	if err != nil || got.State != protocol.ClusterUpdatePaused || got.Pause.Code != protocol.ClusterUpdateMasterChanged {
+		t.Fatalf("promoted record = %+v %v", got, err)
+	}
+	if got.Hosts[0].Stage != inherited.Hosts[0].Stage {
+		t.Fatal("adoption rewrote host progress")
+	}
+	if inherited.State != protocol.ClusterUpdateRunning {
+		t.Fatal("adoption mutated the record it was given")
+	}
+	// A promotion that does not complete takes the inherited record back out again.
+	undo()
+	if r, _ := LoadClusterUpdate(promoted); r != nil {
+		t.Fatalf("undo left the adopted record behind: %+v", r)
+	}
+	// A finished rollout is adopted as it is, not resurrected as a paused one.
+	done := *inherited
+	done.State = protocol.ClusterUpdateFinalized
+	other := peerStore(t, "member-3", "cluster-1")
+	if _, err = AdoptClusterUpdateOnPromotion(other, &done); err != nil {
+		t.Fatal(err)
+	}
+	if r, _ := LoadClusterUpdate(other); r == nil || r.State != protocol.ClusterUpdateFinalized || r.Pause != nil {
+		t.Fatalf("the finalized rollout was not adopted verbatim: %+v", r)
+	}
+	// It also replaces an older finished record this host kept from an earlier time as master.
+	older := done
+	older.ID, older.FinalizedSequence = "earlier", 1
+	newer := done
+	newer.ID, newer.FinalizedSequence = "later", 2
+	again := peerStore(t, "member-2", "cluster-1")
+	if err = saveClusterUpdate(again, &older); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = AdoptClusterUpdateOnPromotion(again, &newer); err != nil {
+		t.Fatal(err)
+	}
+	if r, _ := LoadClusterUpdate(again); r == nil || r.ID != "later" || r.FinalizedSequence != 2 {
+		t.Fatalf("a stale finished record was kept over the inherited one: %+v", r)
+	}
+	// The old master no longer holds authority: its pass changes nothing.
+	clusterPeerMu.Lock()
+	state, _ := loadClusterPeer(lab.cluster.master)
+	state.Membership.MasterHostID = "member-2"
+	err = saveClusterPeer(lab.cluster.master, state)
+	clusterPeerMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := lab.rollout()
+	if err = lab.c.Advance(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if after := lab.rollout(); after.UpdatedAt != before.UpdatedAt || after.State != protocol.ClusterUpdateRunning {
+		t.Fatalf("a former master advanced the rollout: %+v", after)
+	}
+}
+
+// The rollout record rides in the signed replica as the update_rollout section, and only then.
+func TestRolloutIsAReplicatedAuthoritySection(t *testing.T) {
+	lab := newUpdateLab(t, 3)
+	plain, _, err := buildClusterAuthorityReplica(lab.cluster.master)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plain.UpdateRollout != nil || len(plain.Sections) != len(protocol.ClusterReplicaSections) {
+		t.Fatalf("a cluster that never rolled out declares %d sections", len(plain.Sections))
+	}
+	if err = lab.start("section", "refuse"); err != nil {
+		t.Fatal(err)
+	}
+	withRollout, digest, err := buildClusterAuthorityReplica(lab.cluster.master)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := withRollout.Sections[len(withRollout.Sections)-1]
+	if withRollout.UpdateRollout == nil || last.Name != protocol.ClusterReplicaUpdateRolloutSection || withRollout.VerifySections() != nil {
+		t.Fatalf("sections = %+v", withRollout.Sections)
+	}
+	changed := withRollout
+	rollout := *withRollout.UpdateRollout
+	rollout.State = protocol.ClusterUpdatePaused
+	changed.UpdateRollout = &rollout
+	if changed.VerifySections() == nil {
+		t.Fatal("a tampered rollout section still verified")
+	}
+	if again, _ := changed.ContentDigest(); again == digest {
+		t.Fatal("the content digest does not cover the rollout record")
+	}
+}
+
+// With no Controller configured anywhere the rollout still completes, and what a fresh Controller
+// would read from inventory is the master's own record.
+func TestRolloutNeedsNoController(t *testing.T) {
+	lab := newUpdateLab(t, 3)
+	if lab.cluster.master.State.Controller != "" {
+		t.Fatal("the lab master knows a Controller")
+	}
+	if err := lab.start("nc", "refuse"); err != nil {
+		t.Fatal(err)
+	}
+	r := lab.run(400, ended)
+	if r.State != protocol.ClusterUpdateFinalized {
+		t.Fatalf("final = %+v", r)
+	}
+	if projected := ClusterUpdateForCluster(lab.cluster.master); projected == nil || projected.ID != "nc" || projected.FinalizedSequence != 2 {
+		t.Fatalf("inventory projection = %+v", projected)
+	}
+}
+
+// Membership generation change (a join, an eject) pauses before the next step.
+func TestMembershipChangePausesTheRollout(t *testing.T) {
+	lab := newUpdateLab(t, 3)
+	if err := lab.start("mg", "refuse"); err != nil {
+		t.Fatal(err)
+	}
+	clusterPeerMu.Lock()
+	state, _ := loadClusterPeer(lab.cluster.master)
+	state.Membership.Generation++
+	for i := range state.Membership.Members {
+		state.Membership.Members[i].Generation = state.Membership.Generation
+	}
+	err := saveClusterPeer(lab.cluster.master, state)
+	clusterPeerMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := lab.run(5, paused)
+	if r.Pause.Code != protocol.ClusterUpdateMembershipChanged {
+		t.Fatalf("pause = %+v", r.Pause)
+	}
+}
+
+// Step IDs are engine request IDs: whatever the rollout and host IDs look like they come out
+// valid, bounded, repeatable, and different for every stage and attempt. (Every rollout test also
+// runs against a fake host that refuses an ID the engine would refuse.)
+func TestStepIDsAreValidBoundedAndDifferPerAttempt(t *testing.T) {
+	seen := map[string]bool{}
+	for _, tc := range [][3]string{
+		{"rollout-1", "master-1", "stage"},
+		{strings.Repeat("r", 128), "host/with/slashes and spaces", "activate"},
+		{"é", "ü", "x"},
+	} {
+		for attempt := range 3 {
+			id := clusterUpdateStepID(tc[0], tc[1], tc[2], attempt)
+			if !nexupdate.ValidRequestID(id) || id != clusterUpdateStepID(tc[0], tc[1], tc[2], attempt) {
+				t.Fatalf("step id %q for %v attempt %d is not a valid, repeatable request id", id, tc, attempt)
+			}
+			if seen[id] {
+				t.Fatalf("step id %q repeats", id)
+			}
+			seen[id] = true
+		}
+	}
+}
+
+// The gates read the membership where the decision is made: a host that left ready blocks the
+// next host from entering maintenance, and blocks an activation that was already waiting.
+func TestGatesAreRunAgainBeforeMaintenanceAndBeforeActivate(t *testing.T) {
+	t.Run("before maintenance", func(t *testing.T) {
+		lab := newUpdateLab(t, 3)
+		if err := lab.start("gate-m", "refuse"); err != nil {
+			t.Fatal(err)
+		}
+		lab.setMemberStatus("member-3", "failed")
+		r := lab.run(20, paused)
+		if r.Pause.Code != protocol.ClusterUpdateHostBusy {
+			t.Fatalf("pause = %+v", r.Pause)
+		}
+		if m, _ := memberOf(lab.cluster.master, "member-2"); m.Maintenance {
+			t.Fatal("member-2 entered maintenance while another host was not ready")
+		}
+	})
+	t.Run("a crash after the maintenance flip is cleaned up by abort", func(t *testing.T) {
+		lab := newUpdateLab(t, 3)
+		if err := lab.start("gate-r", "refuse"); err != nil {
+			t.Fatal(err)
+		}
+		lab.run(20, func(r *protocol.ClusterUpdateRollout) bool { return r.Phase == "hosts" })
+		// The coordinator died after it flipped maintenance on and before it saved the next stage.
+		if err := clusterUpdateSetMaintenance(lab.cluster.master, "member-2", true); err != nil {
+			t.Fatal(err)
+		}
+		lab.setMemberStatus("member-3", "failed")
+		r := lab.run(5, paused)
+		if r.Pause.Code != protocol.ClusterUpdateHostBusy || r.Hosts[0].Stage != stageStaged {
+			t.Fatalf("pause = %+v hosts = %+v", r.Pause, r.Hosts)
+		}
+		if _, err := lab.c.Control(context.Background(), lab.nextControlID(), protocol.ClusterUpdateRequest{RolloutID: "gate-r", Control: "abort"}); err != nil {
+			t.Fatal(err)
+		}
+		if m, _ := memberOf(lab.cluster.master, "member-2"); m.Maintenance {
+			t.Fatal("abort left maintenance on a host the record still showed as staged")
+		}
+	})
+	t.Run("before activate", func(t *testing.T) {
+		lab := newUpdateLab(t, 3)
+		if err := lab.start("gate-a", "refuse"); err != nil {
+			t.Fatal(err)
+		}
+		lab.run(60, func(r *protocol.ClusterUpdateRollout) bool { return r.Hosts[0].Stage == stageActivate })
+		lab.setMemberStatus("member-3", "failed")
+		r := lab.run(5, paused)
+		if r.Pause.Code != protocol.ClusterUpdateHostBusy || len(lab.cluster.host("member-2").activations) != 0 {
+			t.Fatalf("activate went ahead with another host not ready: pause %+v activations %v", r.Pause, lab.cluster.host("member-2").activations)
+		}
+	})
+}
+
+// A resume is a fresh entry to the host that is next: the cluster may have changed while it waited.
+func TestResumeRunsTheGatesAgain(t *testing.T) {
+	lab := newUpdateLab(t, 3)
+	lab.cluster.host("member-3").guests["vm-busy"] = true
+	if err := lab.start("resume-gate", "refuse"); err != nil {
+		t.Fatal(err)
+	}
+	lab.run(2000, paused)
+	lab.cluster.host("member-3").guests["vm-busy"] = false
+	lab.setMemberStatus("member-2", "failed") // updated earlier, no longer ready
+	resume := protocol.ClusterUpdateRequest{RolloutID: "resume-gate", Control: "resume"}
+	if _, err := lab.c.Control(context.Background(), lab.nextControlID(), resume); refusalCode(err) != protocol.ClusterUpdateMembershipChanged {
+		t.Fatalf("resume with a host not ready: %v", err)
+	}
+	if r := lab.rollout(); r.State != protocol.ClusterUpdatePaused {
+		t.Fatalf("a refused resume changed the record: %+v", r)
+	}
+	lab.setMemberStatus("member-2", "ready")
+	if _, err := lab.c.Control(context.Background(), lab.nextControlID(), resume); err != nil {
+		t.Fatal(err)
+	}
+	if r := lab.run(400, ended); r.State != protocol.ClusterUpdateFinalized {
+		t.Fatalf("final = %+v", r)
+	}
+}
+
+// The guests a rollout stops are on every member that could take over before the first one is
+// asked to shut down; while a member has not acknowledged, nothing is stopped.
+func TestGuestsAreNotStoppedBeforeTheRecordIsAcknowledged(t *testing.T) {
+	lab := newUpdateLab(t, 3)
+	lab.cluster.host("member-2").guests["vm-a"] = true
+	var acked *protocol.ClusterUpdateRollout
+	refuse := true
+	pushClusterAuthorityReplicasAfterUpdate = func(context.Context, *Store, time.Duration) error {
+		r, err := LoadClusterUpdate(lab.cluster.master)
+		if err != nil || r == nil {
+			t.Errorf("replicating a rollout that is not on disk: %v", err)
+			return err
+		}
+		if refuse {
+			return errors.New("member-3 has not acknowledged the replica")
+		}
+		acked = r
+		return nil
+	}
+	drains := 0
+	lab.cluster.crashAfterStep = func(host, action string) {
+		if action != "drain" {
+			return
+		}
+		drains++
+		recorded := clusterUpdateHostRecord(acked, host)
+		if acked == nil || recorded == nil || len(recorded.StoppedByUpdate) == 0 {
+			t.Errorf("a guest on %s was asked to stop before the record naming it was acknowledged: %+v", host, acked)
+		}
+	}
+	if err := lab.start("repl-1", "shutdown"); err != nil {
+		t.Fatal(err)
+	}
+	lab.run(120, func(r *protocol.ClusterUpdateRollout) bool {
+		return len(clusterUpdateHostRecord(r, "member-2").StoppedByUpdate) > 0
+	})
+	for range 20 {
+		if err := lab.coordinator().Advance(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		lab.clock = lab.clock.Add(time.Second)
+		lab.cluster.tick()
+	}
+	if drains != 0 || !lab.cluster.host("member-2").guests["vm-a"] {
+		t.Fatalf("the guest was stopped with no acknowledgement: drains %d", drains)
+	}
+	refuse = false
+	if r := lab.run(400, ended); r.State != protocol.ClusterUpdateFinalized {
+		t.Fatalf("final = %+v", r)
+	}
+	if drains == 0 || lab.cluster.host("member-2").starts["vm-a"] != 1 {
+		t.Fatalf("drains %d, starts %v", drains, lab.cluster.host("member-2").starts)
+	}
+}
+
+// A host rolled back by the operator and resumed is staged and activated again under a new
+// attempt: the engine answers a repeated request ID with the operation it already ran, so a
+// resume under the old IDs would reboot nothing.
+func TestResumeAfterRollbackStagesAgainUnderANewAttempt(t *testing.T) {
+	lab := newUpdateLab(t, 3)
+	ctx := context.Background()
+	if err := lab.start("restage-1", "refuse"); err != nil {
+		t.Fatal(err)
+	}
+	lab.run(400, func(r *protocol.ClusterUpdateRollout) bool { return r.Hosts[0].Stage == stageDone })
+	ctl := func(control, host string) error {
+		_, err := lab.c.Control(ctx, lab.nextControlID(), protocol.ClusterUpdateRequest{RolloutID: "restage-1", Control: control, HostID: host})
+		return err
+	}
+	if err := ctl("pause", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctl("rollback_host", "member-2"); err != nil {
+		t.Fatal(err)
+	}
+	lab.cluster.tick()
+	if err := ctl("resume", ""); err != nil {
+		t.Fatal(err)
+	}
+	if r := lab.rollout(); r.Hosts[0].Attempt != 1 || r.Hosts[0].Stage != stagePending {
+		t.Fatalf("resume did not start a new attempt: %+v", r.Hosts[0])
+	}
+	r := lab.run(600, ended)
+	h := lab.cluster.host("member-2")
+	if r.State != protocol.ClusterUpdateFinalized || h.sequence != 2 {
+		t.Fatalf("final = %+v (member-2 runs %d)", r, h.sequence)
+	}
+	if len(h.stageIDs) != 2 || h.stageIDs[0] == h.stageIDs[1] || len(h.activations) != 2 {
+		t.Fatalf("member-2 staged under %v and was activated under %v; want two attempts of each", h.stageIDs, h.activations)
+	}
+}
+
+// controller_first: the host that owns the Controller VM swaps its appliance before any host
+// activates (the fake fails the test if one does), under one step ID however often the coordinator
+// is restarted, and the rollout then completes as usual.
+func TestControllerFirstSwapsBeforeAnyHostActivates(t *testing.T) {
+	lab := newUpdateLab(t, 3)
+	lab.restartCoordinator = true
+	owner := lab.cluster.host("member-3")
+	owner.controllerVM = true
+	for _, h := range lab.cluster.hosts {
+		h.target.ControllerImage = true
+	}
+	if err := lab.start("ctl-first-1", "refuse"); err != nil {
+		t.Fatal(err)
+	}
+	r := lab.run(400, ended)
+	if r.State != protocol.ClusterUpdateFinalized || !owner.swapped {
+		t.Fatalf("final = %+v swapped=%v", r, owner.swapped)
+	}
+	if c := r.Controller; c == nil || c.Stage != protocol.ClusterUpdateControllerDone || c.HostID != "member-3" {
+		t.Fatalf("controller record = %+v", c)
+	}
+	for _, id := range owner.controllerIDs[1:] {
+		if id != owner.controllerIDs[0] {
+			t.Fatalf("the swap was asked under several step IDs: %v", owner.controllerIDs)
+		}
+	}
+	if lab.cluster.host("master-1").swapped || lab.cluster.host("member-2").swapped {
+		t.Fatal("a host without the Controller was asked to swap it")
+	}
+}
+
+func TestControllerFirstFailurePausesBeforeAnyHostAndResumeAsksAgain(t *testing.T) {
+	lab := newUpdateLab(t, 3)
+	owner := lab.cluster.host("master-1")
+	owner.controllerVM, owner.controllerCode = true, "controller_rolled_back"
+	for _, h := range lab.cluster.hosts {
+		h.target.ControllerImage = true
+	}
+	if err := lab.start("ctl-first-2", "refuse"); err != nil {
+		t.Fatal(err)
+	}
+	r := lab.run(100, paused)
+	if r.Pause == nil || r.Pause.Code != protocol.ClusterUpdateNeedsAttention || !strings.Contains(r.Pause.Message, "controller_rolled_back") || r.Phase != "controller" {
+		t.Fatalf("pause = %+v phase %s", r.Pause, r.Phase)
+	}
+	for id, h := range lab.cluster.hosts {
+		if h.sequence != 1 || len(h.activations) != 0 {
+			t.Fatalf("%s went on with the release although the Controller swap failed", id)
+		}
+	}
+	if _, err := lab.c.Control(context.Background(), lab.nextControlID(), protocol.ClusterUpdateRequest{RolloutID: "ctl-first-2", Control: "resume"}); err != nil {
+		t.Fatal(err)
+	}
+	r = lab.run(600, ended)
+	if r.State != protocol.ClusterUpdateFinalized || !owner.swapped {
+		t.Fatalf("final = %+v swapped=%v", r, owner.swapped)
+	}
+	if len(owner.controllerIDs) != 2 || owner.controllerIDs[0] == owner.controllerIDs[1] {
+		t.Fatalf("a resumed swap must be a new swap, not a replay of the failed one: %v", owner.controllerIDs)
+	}
+}
+
+func TestControllerFirstSkipsWhenThereIsNothingToSwap(t *testing.T) {
+	lab := newUpdateLab(t, 3)
+	// A Controller is here, but the release carries no Controller image.
+	lab.cluster.host("member-2").controllerVM = true
+	if err := lab.start("ctl-first-3", "refuse"); err != nil {
+		t.Fatal(err)
+	}
+	r := lab.run(400, ended)
+	if r.State != protocol.ClusterUpdateFinalized || len(lab.cluster.host("member-2").controllerIDs) != 0 {
+		t.Fatalf("final = %+v", r)
+	}
+}
+
+// setMemberStatus sets one host's status in the master's membership rows.
+func (l *updateLab) setMemberStatus(hostID, status string) {
+	l.Helper()
+	l.editMembership(func(m *protocol.ClusterMembership) {
+		for i := range m.Members {
+			if m.Members[i].HostID == hostID {
+				m.Members[i].Status = status
+			}
+		}
+	})
+}
+
+// editMembership changes the master's membership rows without changing its generation.
+func (l *updateLab) editMembership(change func(*protocol.ClusterMembership)) {
+	l.Helper()
+	clusterPeerMu.Lock()
+	state, err := loadClusterPeer(l.cluster.master)
+	if err == nil {
+		change(&state.Membership)
+		err = saveClusterPeer(l.cluster.master, state)
+	}
+	clusterPeerMu.Unlock()
+	if err != nil {
+		l.Fatal(err)
+	}
+}
+
+func (l *updateLab) control(id, control, host string) (*protocol.ClusterUpdateRollout, error) {
+	l.Helper()
+	return l.c.Control(context.Background(), l.nextControlID(), protocol.ClusterUpdateRequest{RolloutID: id, Control: control, HostID: host})
+}
+
+// A host that already runs and has committed the release (it joined on it, or an aborted rollout had
+// updated it) is not refused as "release unavailable": the engine offers no release it already runs.
+// The rollout updates the others and finalizes with that host counted as done.
+func TestRolloutStartsForHostsThatAlreadyRunTheRelease(t *testing.T) {
+	lab := newUpdateLab(t, 3)
+	current := lab.cluster.host("member-2")
+	current.sequence = 2
+	_, plan, err := lab.c.Start(context.Background(), "dry-current", protocol.ClusterUpdateRequest{Sequence: 2, DryRun: true})
+	if err != nil || strings.Join(plan.Order, ",") != "member-3,master-1" || strings.Join(plan.Current, ",") != "member-2" {
+		t.Fatalf("plan = %+v err = %v", plan, err)
+	}
+	if err = lab.start("partial", "refuse"); err != nil {
+		t.Fatal(err)
+	}
+	if r := lab.rollout(); r.Hosts[0].HostID != "member-2" || r.Hosts[0].Stage != stageDone {
+		t.Fatalf("the host already on the release is not recorded as done: %+v", r.Hosts)
+	}
+	if r := lab.run(400, ended); r.State != protocol.ClusterUpdateFinalized || r.FinalizedSequence != 2 {
+		t.Fatalf("final = %+v", r)
+	}
+	if len(current.stageIDs) != 0 || len(current.activations) != 0 {
+		t.Fatalf("a host already on the release was staged or activated: %v %v", current.stageIDs, current.activations)
+	}
+	if lab.cluster.host("member-3").sequence != 2 || lab.cluster.host("master-1").sequence != 2 {
+		t.Fatal("the other hosts were not updated")
+	}
+	// Every host on the release: nothing to do, and the rollout still finalizes.
+	if err = lab.start("nothing-left", "refuse"); err != nil {
+		t.Fatalf("a rollout of a release every host runs: %v", err)
+	}
+	if r := lab.run(100, ended); r.State != protocol.ClusterUpdateFinalized || r.FinalizedSequence != 2 {
+		t.Fatalf("final = %+v", r)
+	}
+	// A host that never updated reports idle, not committed: it runs the release, so it is done.
+	lab.cluster.host("member-3").phase = "idle"
+	if err = lab.start("idle-current", "refuse"); err != nil {
+		t.Fatalf("a host that runs the release in phase idle was refused: %v", err)
+	}
+	if r := lab.run(100, ended); r.State != protocol.ClusterUpdateFinalized || r.FinalizedSequence != 2 {
+		t.Fatalf("final = %+v pause %+v", r, r.Pause)
+	}
+	// A host that runs the release but has not committed it is not "done".
+	lab.cluster.host("member-3").phase = "booted"
+	if refusalCode(lab.start("uncommitted", "refuse")) != protocol.ClusterUpdateUnconfirmedHost {
+		t.Fatal("a host that runs the release uncommitted was treated as done")
+	}
+}
+
+// A resume after a refused or failed step is a new attempt: the engine answers a repeated request ID
+// with the failure it recorded, so a resume under the old IDs would pause again with the same code.
+func TestResumeAfterAFailedStageRetriesUnderANewAttempt(t *testing.T) {
+	lab := newUpdateLab(t, 3)
+	h := lab.cluster.host("member-3")
+	h.stageCode = "insufficient_space"
+	if err := lab.start("stage-fail", "refuse"); err != nil {
+		t.Fatal(err)
+	}
+	r := lab.run(100, paused)
+	if r.Pause.Code != protocol.ClusterUpdateNeedsAttention || !strings.Contains(r.Pause.Message, "insufficient_space") {
+		t.Fatalf("pause = %+v", r.Pause)
+	}
+	h.stageCode = "" // the operator made room
+	if _, err := lab.control("stage-fail", "resume", ""); err != nil {
+		t.Fatal(err)
+	}
+	r = lab.run(600, ended)
+	if r.State != protocol.ClusterUpdateFinalized || h.sequence != 2 {
+		t.Fatalf("final = %+v (member-3 runs %d)", r, h.sequence)
+	}
+	if got := clusterUpdateHostRecord(r, "member-3").Attempt; got != 1 {
+		t.Fatalf("member-3 attempt = %d, want 1", got)
+	}
+}
+
+// A guest start the host reports as failed is journaled by the engine under its operation ID and
+// replayed unchanged; the coordinator retries it as a new step, so a mount that was not up yet at the
+// first start does not strand the guest until the step times out.
+func TestAFailedGuestStartIsRetriedAsANewOperation(t *testing.T) {
+	lab := newUpdateLab(t, 3)
+	h := lab.cluster.host("member-2")
+	h.guests["vm-a"], h.startFailures = true, 1
+	if err := lab.start("start-fail", "shutdown"); err != nil {
+		t.Fatal(err)
+	}
+	r := lab.run(400, ended)
+	if r.State != protocol.ClusterUpdateFinalized || h.starts["vm-a"] != 1 || !h.guests["vm-a"] {
+		t.Fatalf("final = %+v starts %v", r, h.starts)
+	}
+	if len(h.failedOps) != 1 || clusterUpdateHostRecord(r, "member-2").Attempt < 1 {
+		t.Fatalf("failed ops %v, attempt %d: the retry was not a new operation", h.failedOps, clusterUpdateHostRecord(r, "member-2").Attempt)
+	}
+}
+
+// A host's definite refusal of drain or undrain stops the rollout at once with the host's own code
+// and message, instead of being waited out as "guests did not shut down in time". An inventory that
+// cannot be listed yet is the one code that is retried.
+func TestGuestStepRefusalsPauseWithTheHostsWords(t *testing.T) {
+	t.Run("drain", func(t *testing.T) {
+		lab := newUpdateLab(t, 3)
+		lab.cluster.host("member-2").guests["vm-a"] = true
+		lab.cluster.host("member-2").guestCode = "no_image_update_engine"
+		began := lab.clock
+		if err := lab.start("drain-refused", "shutdown"); err != nil {
+			t.Fatal(err)
+		}
+		r := lab.run(100, paused)
+		if r.Pause.Code != protocol.ClusterUpdateNeedsAttention || !strings.Contains(r.Pause.Message, "no_image_update_engine") ||
+			!strings.Contains(r.Pause.Message, "the host cannot do this") || clusterUpdateHostRecord(r, "member-2").Stage != stageDrain {
+			t.Fatalf("pause = %+v hosts = %+v", r.Pause, r.Hosts)
+		}
+		if lab.clock.Sub(began) >= clusterUpdateStepTimeout {
+			t.Fatal("the refusal was only reported after the step timeout")
+		}
+	})
+	t.Run("undrain", func(t *testing.T) {
+		lab := newUpdateLab(t, 3)
+		lab.cluster.host("member-2").guests["vm-a"] = true
+		if err := lab.start("undrain-refused", "shutdown"); err != nil {
+			t.Fatal(err)
+		}
+		lab.run(400, func(r *protocol.ClusterUpdateRollout) bool {
+			return clusterUpdateHostRecord(r, "member-2").Stage == stageRestart
+		})
+		lab.cluster.host("member-2").guestCode = "no_image_update_engine"
+		began := lab.clock
+		r := lab.run(100, paused)
+		if r.Pause.Code != protocol.ClusterUpdateNeedsAttention || !strings.Contains(r.Pause.Message, "the host cannot do this") {
+			t.Fatalf("pause = %+v", r.Pause)
+		}
+		if lab.clock.Sub(began) >= clusterUpdateStepTimeout {
+			t.Fatal("the refusal was only reported after the step timeout")
+		}
+	})
+	t.Run("an inventory that cannot be listed yet is retried", func(t *testing.T) {
+		lab := newUpdateLab(t, 3)
+		h := lab.cluster.host("member-2")
+		h.guests["vm-a"] = true
+		if err := lab.start("inventory", "shutdown"); err != nil {
+			t.Fatal(err)
+		}
+		lab.run(400, func(r *protocol.ClusterUpdateRollout) bool {
+			return clusterUpdateHostRecord(r, "member-2").Stage == stageRestart
+		})
+		h.guestCode = "vm_inventory_unavailable"
+		for range 10 {
+			if err := lab.coordinator().Advance(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			lab.clock = lab.clock.Add(time.Second)
+		}
+		if r := lab.rollout(); r.State != protocol.ClusterUpdateRunning {
+			t.Fatalf("a transient inventory failure stopped the rollout: %+v", r.Pause)
+		}
+		h.guestCode = ""
+		if r := lab.run(400, ended); r.State != protocol.ClusterUpdateFinalized {
+			t.Fatalf("final = %+v", r)
+		}
+	})
+}
+
+// The activation gate is not skipped when the member's status cannot be read: nothing is sent until
+// the answer is there.
+func TestActivateWaitsWhenTheStatusCannotBeRead(t *testing.T) {
+	lab := newUpdateLab(t, 3)
+	if err := lab.start("status-gap", "refuse"); err != nil {
+		t.Fatal(err)
+	}
+	lab.run(100, func(r *protocol.ClusterUpdateRollout) bool { return r.Hosts[0].Stage == stageActivate })
+	h := lab.cluster.host("member-2")
+	h.statusFails = true
+	r := lab.run(700, paused)
+	if r.Pause.Code != protocol.ClusterUpdateStepTimeout || len(h.activations) != 0 {
+		t.Fatalf("pause = %+v activations %v", r.Pause, h.activations)
+	}
+}
+
+// A timeout pauses the rollout and names the host. Expect step_timeout unless
+// the host cannot confirm, in which case the reason is unconfirmed.
+func TestEveryWaitTimesOut(t *testing.T) {
+	t.Run("staging", func(t *testing.T) {
+		lab := newUpdateLab(t, 3)
+		if err := lab.start("wait-stage", "refuse"); err != nil {
+			t.Fatal(err)
+		}
+		lab.cluster.host("member-3").downFor = 1 << 30
+		r := lab.run(700, paused)
+		if r.Pause.Code != protocol.ClusterUpdateStepTimeout || r.Phase != "staging" || !strings.Contains(r.Pause.Message, "member-3") {
+			t.Fatalf("pause = %+v phase %s", r.Pause, r.Phase)
+		}
+	})
+	t.Run("a staged host that cannot be reached", func(t *testing.T) {
+		lab := newUpdateLab(t, 3)
+		if err := lab.start("wait-staged", "refuse"); err != nil {
+			t.Fatal(err)
+		}
+		lab.run(50, func(r *protocol.ClusterUpdateRollout) bool { return r.Phase == "hosts" })
+		lab.cluster.host("member-2").downFor = 1 << 30
+		r := lab.run(700, paused)
+		if r.Pause.Code != protocol.ClusterUpdateStepTimeout || r.Hosts[0].Stage != stageStaged || !strings.Contains(r.Pause.Message, "member-2") {
+			t.Fatalf("pause = %+v hosts %+v", r.Pause, r.Hosts)
+		}
+	})
+	t.Run("a host that cannot confirm", func(t *testing.T) {
+		lab := newUpdateLab(t, 3)
+		if err := lab.start("wait-confirm", "refuse"); err != nil {
+			t.Fatal(err)
+		}
+		lab.run(100, func(r *protocol.ClusterUpdateRollout) bool { return r.Hosts[0].Stage == stageConfirm })
+		lab.cluster.host("member-2").downFor = 1 << 30
+		r := lab.run(700, paused)
+		if r.Pause.Code != protocol.ClusterUpdateUnconfirmedHost || r.Hosts[0].Stage != stageConfirm {
+			t.Fatalf("pause = %+v hosts %+v", r.Pause, r.Hosts)
+		}
+	})
+}
+
+// settle drives the coordinator pass by pass for d of fake time, whatever the rollout does.
+func (l *updateLab) settle(d time.Duration) {
+	l.Helper()
+	for end := l.clock.Add(d); l.clock.Before(end); {
+		if err := l.coordinator().Advance(context.Background()); err != nil {
+			l.Fatalf("advance: %v", err)
+		}
+		l.clock = l.clock.Add(time.Second)
+		l.cluster.tick()
+	}
+}
+
+func aborted(r *protocol.ClusterUpdateRollout) bool { return r.State == protocol.ClusterUpdateAborted }
+
+func (l *updateLab) forceAbort(id string) (*protocol.ClusterUpdateRollout, error) {
+	l.Helper()
+	return l.c.Control(context.Background(), l.nextControlID(), protocol.ClusterUpdateRequest{RolloutID: id, Control: "abort", Force: true})
+}
+
+// An abort that cannot confirm its cleanup does not end: the rollout stays paused
+// abort_cleanup_pending, the coordinator keeps putting back what it owes, and only a confirmed
+// cleanup (guests running, maintenance cleared) makes it aborted.
+func TestAbortStaysOpenUntilEveryHostIsPutBack(t *testing.T) {
+	t.Run("a host that comes back after the abort", func(t *testing.T) {
+		lab := newUpdateLab(t, 3)
+		h := lab.cluster.host("member-3")
+		h.bootFails, h.guests["vm-a"] = true, true
+		if err := lab.start("abort-boot", "shutdown"); err != nil {
+			t.Fatal(err)
+		}
+		lab.run(2000, paused)
+		r, err := lab.control("abort-boot", "abort", "")
+		if err != nil || r.State != protocol.ClusterUpdatePaused || r.Pause.Code != protocol.ClusterUpdateAbortCleanupPending || !strings.Contains(r.Pause.Message, "member-3") {
+			t.Fatalf("abort of a host that is down = %+v %v", r, err)
+		}
+		if m, _ := memberOf(lab.cluster.master, "member-3"); m.Maintenance {
+			t.Fatal("abort left a booting host in maintenance mode")
+		}
+		host := clusterUpdateHostRecord(r, "member-3")
+		if !strings.Contains(host.Error, "vm-a") || len(host.StoppedByUpdate) != 1 {
+			t.Fatalf("the guest the abort could not restart was not recorded: %+v", host)
+		}
+		lab.settle(time.Minute)
+		if r = lab.rollout(); aborted(r) || r.Pause == nil || r.Pause.Code != protocol.ClusterUpdateAbortCleanupPending {
+			t.Fatalf("the abort ended while the host was still down: %+v", r)
+		}
+		h.downFor, h.bootFails = 0, false
+		r = lab.run(200, aborted)
+		host = clusterUpdateHostRecord(r, "member-3")
+		if !h.guests["vm-a"] || len(host.StoppedByUpdate) != 0 || host.Error != "" || r.Pause != nil {
+			t.Fatalf("after the host came back: guest running %v, host %+v, pause %+v", h.guests["vm-a"], host, r.Pause)
+		}
+	})
+	t.Run("a guest that will not start", func(t *testing.T) {
+		lab := newUpdateLab(t, 3)
+		h := lab.cluster.host("member-2")
+		h.guests["vm-a"], h.startFailures = true, 1<<30
+		if err := lab.start("abort-start", "shutdown"); err != nil {
+			t.Fatal(err)
+		}
+		began := lab.clock
+		r := lab.run(2000, paused)
+		if r.Pause.Code != protocol.ClusterUpdateNeedsAttention || clusterUpdateHostRecord(r, "member-2").Stage != stageRestart ||
+			!strings.Contains(r.Pause.Message, "vm_start_failed") || !strings.Contains(r.Pause.Message, "the shared storage is not mounted yet") {
+			t.Fatalf("pause = %+v hosts %+v", r.Pause, r.Hosts)
+		}
+		if lab.clock.Sub(began) >= clusterUpdateStepTimeout {
+			t.Fatal("a failing guest start was retried until the step timeout")
+		}
+		r, err := lab.control("abort-start", "abort", "")
+		if err != nil || r.State != protocol.ClusterUpdatePaused || r.Pause.Code != protocol.ClusterUpdateAbortCleanupPending ||
+			!strings.Contains(clusterUpdateHostRecord(r, "member-2").Error, "vm-a") || !strings.Contains(r.Pause.Message, "keeps retrying") {
+			t.Fatalf("abort = %+v %v", r, err)
+		}
+		// The coordinator retries under new operations, but only for clusterUpdateAbortWindow.
+		lab.settle(clusterUpdateAbortWindow + time.Minute)
+		r = lab.rollout()
+		if aborted(r) || !strings.Contains(r.Pause.Message, "automatic retries stopped") {
+			t.Fatalf("after the window: %+v pause %+v", r.State, r.Pause)
+		}
+		attempts := len(h.failedOps)
+		if attempts > int(clusterUpdateAbortWindow/clusterUpdateRetryPause)+int(clusterUpdateRetryWindow/clusterUpdateRetryPause)+4 {
+			t.Fatalf("%d failed start operations: the retries are not bounded", attempts)
+		}
+		lab.settle(10 * time.Minute)
+		if len(h.failedOps) != attempts {
+			t.Fatalf("the coordinator kept retrying after its window: %d then %d operations", attempts, len(h.failedOps))
+		}
+		// An operator's abort tries again at once, and ends once the guest runs.
+		if r, err = lab.control("abort-start", "abort", ""); err != nil || aborted(r) || len(h.failedOps) != attempts+1 {
+			t.Fatalf("operator retry = %+v %v (operations %d, was %d)", r.State, err, len(h.failedOps), attempts)
+		}
+		h.startFailures = 0
+		r, err = lab.control("abort-start", "abort", "")
+		if err != nil || !aborted(r) || !h.guests["vm-a"] || len(clusterUpdateHostRecord(r, "member-2").StoppedByUpdate) != 0 {
+			t.Fatalf("abort once the guest can start = %+v %v", r, err)
+		}
+	})
+}
+
+// The operator can end an abort that cannot finish with force; what was left stays in the record.
+// Everything else about a pending abort is refused until then.
+func TestForcedAbortAndWhatAPendingAbortRefuses(t *testing.T) {
+	lab := newUpdateLab(t, 3)
+	h := lab.cluster.host("member-2")
+	h.guests["vm-a"], h.startFailures = true, 1<<30
+	if err := lab.start("force-abort", "shutdown"); err != nil {
+		t.Fatal(err)
+	}
+	lab.run(2000, paused)
+	if _, err := lab.forceAbort("force-abort"); refusalCode(err) != "abort_not_pending" {
+		t.Fatalf("force on a rollout that is not being aborted: %v", err)
+	}
+	if _, err := lab.c.Control(context.Background(), lab.nextControlID(), protocol.ClusterUpdateRequest{RolloutID: "force-abort", Control: "pause", Force: true}); refusalCode(err) != "invalid_request" {
+		t.Fatalf("force with another control: %v", err)
+	}
+	if r, err := lab.control("force-abort", "abort", ""); err != nil || r.Pause == nil || r.Pause.Code != protocol.ClusterUpdateAbortCleanupPending {
+		t.Fatalf("abort = %+v %v", r, err)
+	}
+	if _, err := lab.control("force-abort", "resume", ""); refusalCode(err) != protocol.ClusterUpdateAbortCleanupPending {
+		t.Fatalf("resume of a rollout being aborted: %v", err)
+	}
+	if _, err := lab.control("force-abort", "rollback_host", "member-2"); refusalCode(err) != protocol.ClusterUpdateAbortCleanupPending {
+		t.Fatalf("rollback_host of a rollout being aborted: %v", err)
+	}
+	if err := lab.start("another", "refuse"); refusalCode(err) != "rollout_in_progress" {
+		t.Fatalf("a new rollout while the abort is pending: %v", err)
+	}
+	r, err := lab.forceAbort("force-abort")
+	host := clusterUpdateHostRecord(r, "member-2")
+	if err != nil || !aborted(r) || r.Pause != nil || len(host.StoppedByUpdate) != 1 || !strings.Contains(host.Error, "vm-a") {
+		t.Fatalf("forced abort = %+v %v", r, err)
+	}
+	if _, err = lab.forceAbort("force-abort"); refusalCode(err) != "rollout_finished" {
+		t.Fatalf("a second forced abort: %v", err)
+	}
+}
+
+// A pending abort is what a promoted master inherits too: it carries on with it instead of turning
+// it into an ordinary master_changed pause that a resume could revive.
+func TestPromotedMasterKeepsAPendingAbort(t *testing.T) {
+	now := time.Date(2026, 10, 2, 9, 0, 0, 0, time.UTC)
+	pending := &protocol.ClusterUpdateRollout{ID: "abort-1", ClusterID: "cluster-1", Sequence: 2, RunningVMs: "shutdown", State: protocol.ClusterUpdatePaused,
+		Pause: &protocol.ClusterUpdatePause{Code: protocol.ClusterUpdateAbortCleanupPending, Message: "member-1 is owed"},
+		Phase: "hosts", MembershipGeneration: 1, CreatedAt: now, UpdatedAt: now,
+		Hosts: []protocol.ClusterUpdateHost{{HostID: "member-1", Stage: stageBoot, StoppedByUpdate: []string{"vm-a"}}}}
+	promoted := peerStore(t, "member-2", "cluster-1")
+	if _, err := AdoptClusterUpdateOnPromotion(promoted, pending); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadClusterUpdate(promoted)
+	if err != nil || !clusterUpdateAborting(got) || got.Hosts[0].StoppedByUpdate[0] != "vm-a" {
+		t.Fatalf("the promoted master's record = %+v %v", got, err)
+	}
+}
+
+// rollback_host reboots a host, so it takes the same readiness gate as any other
+// coordinator-initiated stop.
+func TestRollbackHostIsGated(t *testing.T) {
+	lab := newUpdateLab(t, 3)
+	if err := lab.start("rb-gate", "refuse"); err != nil {
+		t.Fatal(err)
+	}
+	lab.run(400, func(r *protocol.ClusterUpdateRollout) bool { return r.Hosts[0].Stage == stageDone })
+	if _, err := lab.control("rb-gate", "pause", ""); err != nil {
+		t.Fatal(err)
+	}
+	lab.setMemberStatus("member-3", "failed")
+	if _, err := lab.control("rb-gate", "rollback_host", "member-2"); refusalCode(err) != protocol.ClusterUpdateHostBusy {
+		t.Fatalf("rollback_host with another host not ready: %v", err)
+	}
+	if h := lab.cluster.host("member-2"); h.sequence != 2 || h.phase == "rolled_back" {
+		t.Fatalf("the host was rolled back while another host was not ready: %+v", h)
+	}
+	lab.setMemberStatus("member-3", "ready")
+	if _, err := lab.control("rb-gate", "rollback_host", "member-2"); err != nil {
+		t.Fatalf("rollback_host with the cluster whole: %v", err)
+	}
+}
+
+// The record on the members that could take over follows the rollout stage by stage, so a promoted
+// master resumes where the host stands and not at an earlier stage that would, for instance, shut its
+// restarted guests down again.
+func TestRolloutIsReplicatedAtEveryStageChange(t *testing.T) {
+	lab := newUpdateLab(t, 3)
+	seen := map[string]bool{}
+	pushClusterAuthorityReplicasAfterUpdate = func(context.Context, *Store, time.Duration) error {
+		if r, _ := LoadClusterUpdate(lab.cluster.master); r != nil && len(r.Hosts) > 0 {
+			seen[r.Hosts[0].Stage] = true
+		}
+		return nil
+	}
+	if err := lab.start("replicate", "refuse"); err != nil {
+		t.Fatal(err)
+	}
+	lab.run(400, ended)
+	for _, stage := range []string{stagePending, stageStaged, stageDrain, stageActivate, stageBoot, stageConfirm, stageRelease, stageRestart, stageSoak, stageDone} {
+		if !seen[stage] {
+			t.Fatalf("the record was never replicated with the first host at %q (seen %v)", stage, seen)
+		}
+	}
+}
+
+// A record a former master kept is not revived when authority returns to it: what it inherits decides.
+func TestStaleLocalRolloutIsNotRevivedOnPromotion(t *testing.T) {
+	now := time.Date(2026, 10, 2, 9, 0, 0, 0, time.UTC)
+	stale := &protocol.ClusterUpdateRollout{ID: "old", ClusterID: "cluster-1", Sequence: 2, RunningVMs: "refuse", State: protocol.ClusterUpdateRunning,
+		Phase: "hosts", MembershipGeneration: 1, CreatedAt: now, UpdatedAt: now,
+		Hosts: []protocol.ClusterUpdateHost{{HostID: "member-2", Stage: stageDrain}}}
+	promoted := peerStore(t, "member-2", "cluster-1")
+	if err := saveClusterUpdate(promoted, stale); err != nil {
+		t.Fatal(err)
+	}
+	// The authority it inherits has no rollout: the one on disk was ended by another master.
+	undo, err := AdoptClusterUpdateOnPromotion(promoted, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := LoadClusterUpdate(promoted); clusterUpdateActive(got) {
+		t.Fatalf("a stale running record owns the cluster again: %+v", got)
+	}
+	undo()
+	if got, _ := LoadClusterUpdate(promoted); got == nil || got.State != protocol.ClusterUpdateRunning {
+		t.Fatalf("undo did not put the earlier file back: %+v", got)
+	}
+	// The authority says the same rollout finished: that record, not the stale one.
+	finished := *stale
+	finished.State, finished.FinalizedSequence = protocol.ClusterUpdateFinalized, 2
+	if _, err = AdoptClusterUpdateOnPromotion(promoted, &finished); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := LoadClusterUpdate(promoted); got == nil || got.State != protocol.ClusterUpdateFinalized || got.FinalizedSequence != 2 {
+		t.Fatalf("the finished rollout was not adopted over the stale one: %+v", got)
+	}
+}
+
+// A guest step whose inventory stays unavailable (libvirt not coming back after a reboot) is
+// retried for a few minutes, then pauses needs_attention with the code: it is not waited out until
+// the six-hour step timeout.
+func TestInventoryThatStaysUnavailablePausesAfterTheRetryWindow(t *testing.T) {
+	for _, stage := range []string{stageDrain, stageRestart} {
+		t.Run(stage, func(t *testing.T) {
+			lab := newUpdateLab(t, 3)
+			h := lab.cluster.host("member-2")
+			h.guests["vm-a"] = true
+			if err := lab.start("inventory-gone-"+stage, "shutdown"); err != nil {
+				t.Fatal(err)
+			}
+			if stage == stageRestart {
+				lab.run(400, func(r *protocol.ClusterUpdateRollout) bool {
+					return clusterUpdateHostRecord(r, "member-2").Stage == stageRestart
+				})
+			}
+			h.guestCode = "vm_inventory_unavailable"
+			began := lab.clock
+			r := lab.run(2000, paused)
+			if r.Pause.Code != protocol.ClusterUpdateNeedsAttention || !strings.Contains(r.Pause.Message, "vm_inventory_unavailable") || clusterUpdateHostRecord(r, "member-2").Stage != stage {
+				t.Fatalf("pause = %+v hosts %+v", r.Pause, r.Hosts)
+			}
+			if waited := lab.clock.Sub(began); waited < clusterUpdateRetryWindow || waited > clusterUpdateRetryWindow+2*time.Minute {
+				t.Fatalf("paused after %s, want about %s (the step timeout is %s)", waited, clusterUpdateRetryWindow, clusterUpdateStepTimeout)
+			}
+			// The operator fixes libvirt and resumes: the retry starts a fresh window.
+			h.guestCode = ""
+			if _, err := lab.control("inventory-gone-"+stage, "resume", ""); err != nil {
+				t.Fatal(err)
+			}
+			if r = lab.run(600, ended); r.State != protocol.ClusterUpdateFinalized {
+				t.Fatalf("final = %+v pause %+v", r, r.Pause)
+			}
+		})
+	}
+}
+
+// A step that alternates between failing and making progress opens a new retry window each time
+// it fails again, but the step as a whole still ends at the step timeout.
+func TestFailureEpisodesDoNotResetTheStepTimeout(t *testing.T) {
+	lab := newUpdateLab(t, 3)
+	h := lab.cluster.host("member-2")
+	h.guests["vm-a"] = true
+	if err := lab.start("episodes", "shutdown"); err != nil {
+		t.Fatal(err)
+	}
+	lab.run(400, func(r *protocol.ClusterUpdateRollout) bool {
+		return clusterUpdateHostRecord(r, "member-2").Stage == stageDrain
+	})
+	began := lab.clock
+	r := lab.run(2000, func(r *protocol.ClusterUpdateRollout) bool {
+		// Four minutes of failure (inside the retry window), then one answer that is no failure.
+		if (lab.clock.Sub(began)/time.Second)%241 == 240 {
+			h.guestCode, h.drainPending = "", true
+		} else {
+			h.guestCode, h.drainPending = "vm_inventory_unavailable", false
+		}
+		return paused(r)
+	})
+	if r.Pause.Code != protocol.ClusterUpdateStepTimeout {
+		t.Fatalf("pause = %+v", r.Pause)
+	}
+	if waited := lab.clock.Sub(began); waited < clusterUpdateStepTimeout || waited > clusterUpdateStepTimeout+time.Minute {
+		t.Fatalf("paused after %s, want the step timeout %s", waited, clusterUpdateStepTimeout)
+	}
+}
+
+// A rollout record written before RetryStartedAt existed still loads, and the field is not written
+// while it is unset.
+func TestHostRecordWithoutRetryStartLoads(t *testing.T) {
+	var host protocol.ClusterUpdateHost
+	if err := json.Unmarshal([]byte(`{"host_id":"member-2","stage":"drain","step_started_at":"2026-01-01T00:00:00Z","deadline_at":"0001-01-01T00:00:00Z","soak_until":"0001-01-01T00:00:00Z","error":"x"}`), &host); err != nil {
+		t.Fatal(err)
+	}
+	if !host.RetryStartedAt.IsZero() || clusterUpdateRetryStart(&host) != host.StepStartedAt {
+		t.Fatalf("an old record's retry window does not fall back to the step start: %+v", host)
+	}
+	out, err := json.Marshal(protocol.ClusterUpdateHost{HostID: "member-2"})
+	if err != nil || strings.Contains(string(out), "retry_started_at") {
+		t.Fatalf("unset retry start was written: %s %v", out, err)
+	}
+}
+
+// peers that never answer until the caller gives up.
+type hangingUpdatePeers struct{}
+
+func (hangingUpdatePeers) Status(ctx context.Context, _ protocol.ClusterMember) (protocol.ClusterUpdateHostStatus, error) {
+	<-ctx.Done()
+	return protocol.ClusterUpdateHostStatus{}, ctx.Err()
+}
+
+func (hangingUpdatePeers) Step(ctx context.Context, _ protocol.ClusterMember, _ protocol.ClusterUpdateStep) (protocol.ClusterUpdateStepResult, error) {
+	<-ctx.Done()
+	return protocol.ClusterUpdateStepResult{}, ctx.Err()
+}
+
+// A pass over unreachable hosts ends at its own deadline, so the lock a pause or an abort waits for
+// is not held while every host in turn times out.
+func TestAPassIsBoundedWhileHostsDoNotAnswer(t *testing.T) {
+	lab := newUpdateLab(t, 3)
+	if err := lab.start("hang", "refuse"); err != nil {
+		t.Fatal(err)
+	}
+	lab.c.peers = hangingUpdatePeers{}
+	setAgentSeam(t, &clusterUpdatePassTimeout, 50*time.Millisecond)
+	done := make(chan error, 1)
+	go func() { done <- lab.c.Advance(context.Background()) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Minute):
+		t.Fatal("a pass over hosts that never answer did not end at its deadline")
+	}
+	if r := lab.rollout(); r.State != protocol.ClusterUpdateRunning || r.Phase != "staging" {
+		t.Fatalf("the rollout moved without an answer: %+v", r)
+	}
+}
+
+// A replica push that does not reach every member never stops the rollout, and is not silent; a
+// push that was only busy (the probe loop's push was running) is not a miss.
+func TestAReplicaPushThatFailsIsLoggedAndTheRolloutCarriesOn(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err    error
+		logged bool
+	}{
+		"unreachable member": {errors.New("member-2 is unreachable"), true},
+		"busy":               {errClusterAuthorityReplicaBusy, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			lab := newUpdateLab(t, 3)
+			pushClusterAuthorityReplicasAfterUpdate = func(context.Context, *Store, time.Duration) error { return tc.err }
+			var logged strings.Builder
+			previousOutput := log.Writer()
+			log.SetOutput(&logged)
+			t.Cleanup(func() { log.SetOutput(previousOutput) })
+			if err := lab.start("push-fails", "refuse"); err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Contains(logged.String(), "not acknowledged by every member"); got != tc.logged {
+				t.Fatalf("logged = %q, want a trace: %v", logged.String(), tc.logged)
+			}
+			if strings.Contains(logged.String(), "member-2") {
+				t.Fatalf("the log carries the push error text: %q", logged.String())
+			}
+			if r := lab.run(400, ended); r.State != protocol.ClusterUpdateFinalized {
+				t.Fatalf("final = %+v pause %+v", r, r.Pause)
+			}
+		})
+	}
+}
+
+func TestStartReplayIncludesNormalizedRunningVMsPolicy(t *testing.T) {
+	for _, first := range []string{"", "refuse", "shutdown"} {
+		t.Run("policy_"+first, func(t *testing.T) {
+			lab := newUpdateLab(t, 3)
+			if err := lab.start("policy-replay", first); err != nil {
+				t.Fatal(err)
+			}
+			before := lab.rollout()
+			equivalent := "refuse"
+			changed := "shutdown"
+			if first == "refuse" {
+				equivalent = ""
+			} else if first == "shutdown" {
+				equivalent, changed = "shutdown", "refuse"
+			}
+			if err := lab.start("policy-replay", equivalent); err != nil {
+				t.Fatalf("equivalent replay: %v", err)
+			}
+			if err := lab.start("policy-replay", changed); refusalCode(err) != "request_conflict" {
+				t.Fatalf("changed shutdown intent accepted: %v", err)
+			}
+			if !reflect.DeepEqual(before, lab.rollout()) {
+				t.Fatal("replay changed the durable rollout")
+			}
+		})
+	}
+}
+
+func TestControlReplayDoesNotRepeatRollbackAfterResumeAndLaterRollout(t *testing.T) {
+	lab := newUpdateLab(t, 3)
+	ctx := context.Background()
+	if err := lab.start("control-replay", "refuse"); err != nil {
+		t.Fatal(err)
+	}
+	lab.run(400, func(r *protocol.ClusterUpdateRollout) bool { return r.Hosts[0].Stage == stageDone })
+	if _, err := lab.control("control-replay", "pause", ""); err != nil {
+		t.Fatal(err)
+	}
+	request := protocol.ClusterUpdateRequest{RolloutID: "control-replay", Control: "rollback_host", HostID: "member-2"}
+	first, err := lab.c.Control(ctx, "rollback-replay", request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lab.cluster.tick()
+	if _, err = lab.control("control-replay", "resume", ""); err != nil {
+		t.Fatal(err)
+	}
+	if r := lab.run(600, ended); r.State != protocol.ClusterUpdateFinalized {
+		t.Fatalf("resume ended at %+v", r)
+	}
+	lab.c = NewClusterUpdateCoordinator(lab.cluster.master)
+	got, err := lab.c.Control(ctx, "rollback-replay", request)
+	if err != nil || !reflect.DeepEqual(got, first) {
+		t.Fatalf("replay after resume = %+v %v; want %+v", got, err, first)
+	}
+	for _, host := range lab.cluster.hosts {
+		host.target.Sequence, host.bootsTo = 3, 3
+	}
+	if _, _, err = lab.c.Start(ctx, "later-rollout", protocol.ClusterUpdateRequest{Sequence: 3}); err != nil {
+		t.Fatal(err)
+	}
+	latest := lab.rollout()
+	promoted := peerStore(t, "member-3", "cluster-1")
+	if _, err = AdoptClusterUpdateOnPromotion(promoted, latest); err != nil {
+		t.Fatal(err)
+	}
+	membership, err := Membership(lab.cluster.master)
+	if err != nil {
+		t.Fatal(err)
+	}
+	maintenanceMembership(t, promoted, "member-3", membership.Members...)
+	lab.cluster.master, lab.c = promoted, NewClusterUpdateCoordinator(promoted)
+	before := lab.rollout()
+	if len(before.Controls) != 0 {
+		t.Fatalf("the new rollout carried old control receipts: %+v", before.Controls)
+	}
+	// The old rollout's receipts are gone, so a delayed retry names a rollout that no longer exists.
+	if _, err = lab.c.Control(ctx, "rollback-replay", request); refusalCode(err) != "rollout_not_found" {
+		t.Fatalf("replay after new rollout and promotion = %v", err)
+	}
+	if !reflect.DeepEqual(before, lab.rollout()) || len(lab.cluster.host("member-2").rollbacks) != 1 || lab.cluster.host("member-2").sequence != 2 {
+		t.Fatal("delayed control changed current rollout or rolled the host back again")
+	}
+}
+
+func TestControlReplaysOriginalRefusalAfterStateChanges(t *testing.T) {
+	lab := newUpdateLab(t, 3)
+	if err := lab.start("refused-control", "refuse"); err != nil {
+		t.Fatal(err)
+	}
+	request := protocol.ClusterUpdateRequest{RolloutID: "refused-control", Control: "rollback_host", HostID: "member-2"}
+	_, first := lab.c.Control(context.Background(), "refusal-replay", request)
+	if refusalCode(first) != "rollout_running" {
+		t.Fatalf("first refusal = %v", first)
+	}
+	if _, err := lab.control("refused-control", "pause", ""); err != nil {
+		t.Fatal(err)
+	}
+	lab.c = NewClusterUpdateCoordinator(lab.cluster.master)
+	if _, err := lab.c.Control(context.Background(), "refusal-replay", request); err == nil || err.Error() != first.Error() {
+		t.Fatalf("refusal replay = %v; want %v", err, first)
+	}
+	request.Control, request.HostID = "resume", ""
+	if _, err := lab.c.Control(context.Background(), "refusal-replay", request); refusalCode(err) != "request_conflict" {
+		t.Fatalf("refused identity reused with changed intent: %v", err)
+	}
+}
+
+func TestPendingRollbackBlocksTransitionsAndRetriesTheSameHostOperation(t *testing.T) {
+	lab := newUpdateLab(t, 3)
+	ctx := context.Background()
+	if err := lab.start("pending-control", "refuse"); err != nil {
+		t.Fatal(err)
+	}
+	lab.run(400, func(r *protocol.ClusterUpdateRollout) bool { return r.Hosts[0].Stage == stageDone })
+	if _, err := lab.control("pending-control", "pause", ""); err != nil {
+		t.Fatal(err)
+	}
+	request := protocol.ClusterUpdateRequest{RolloutID: "pending-control", Control: "rollback_host", HostID: "member-2"}
+	lab.cluster.crashAfterStep = func(_, action string) {
+		if action == "rollback" {
+			panic("crash after rollback")
+		}
+	}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("rollback did not reach the simulated crash")
+			}
+		}()
+		_, _ = lab.c.Control(ctx, "pending-rollback", request)
+	}()
+	lab.cluster.crashAfterStep = nil
+	before := lab.rollout()
+	if _, err := lab.control("pending-control", "resume", ""); refusalCode(err) != "control_pending" {
+		t.Fatalf("resume overtook pending rollback: %v", err)
+	}
+	changed := request
+	changed.HostID = "master-1"
+	if _, err := lab.c.Control(ctx, "pending-rollback", changed); refusalCode(err) != "request_conflict" {
+		t.Fatalf("pending intent changed: %v", err)
+	}
+	if err := lab.c.Advance(ctx); refusalCode(err) != "rollback_pending" || !reflect.DeepEqual(before, lab.rollout()) {
+		t.Fatalf("Advance did not preserve ambiguous pending control: %v", err)
+	}
+	lab.cluster.tick()
+	lab.c = NewClusterUpdateCoordinator(lab.cluster.master)
+	result, err := lab.c.Control(ctx, "pending-rollback", request)
+	if err != nil || result.Pause == nil || result.Pause.Code != protocol.ClusterUpdateRolledBack {
+		t.Fatalf("pending retry = %+v %v", result, err)
+	}
+	if len(lab.cluster.host("member-2").rollbacks) != 1 || lab.cluster.host("member-2").sequence != 1 {
+		t.Fatal("pending replay armed a second rollback")
+	}
+	if _, err = lab.control("pending-control", "resume", ""); err != nil {
+		t.Fatalf("completed pending control still blocks resume: %v", err)
+	}
+}
+
+func TestPromotedMasterUpdatesLastWithoutDisplacingAnActiveHost(t *testing.T) {
+	for _, tc := range []struct {
+		name, promote, stage string
+		want                 []string
+	}{
+		{"untouched_master", "member-2", stageStaged, []string{"member-3", "master-1", "member-2"}},
+		{"active_member", "member-3", stageDrain, []string{"member-2", "master-1", "member-3"}},
+		{"active_master_finishes_safely", "member-2", stageDrain, []string{"member-2", "member-3", "master-1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lab := newUpdateLab(t, 3)
+			lab.cluster.host("member-2").guests["vm-active"] = true
+			// Keep member-2 first despite its guest, then test preservation of the active host.
+			lab.cluster.host("member-3").guests["vm-other"] = true
+			if err := lab.start("promotion-order", "shutdown"); err != nil {
+				t.Fatal(err)
+			}
+			lab.run(100, func(r *protocol.ClusterUpdateRollout) bool {
+				return r.Phase == "hosts" && r.Hosts[0].Stage == tc.stage
+			})
+			inherited := lab.rollout()
+			membership, err := Membership(lab.cluster.master)
+			if err != nil {
+				t.Fatal(err)
+			}
+			promoted := peerStore(t, tc.promote, "cluster-1")
+			if _, err = AdoptClusterUpdateOnPromotion(promoted, inherited); err != nil {
+				t.Fatal(err)
+			}
+			maintenanceMembership(t, promoted, tc.promote, membership.Members...)
+			lab.cluster.master, lab.c = promoted, NewClusterUpdateCoordinator(promoted)
+			if tc.stage == stageDrain {
+				adopted := lab.rollout()
+				if adopted.Hosts[0].HostID != "member-2" || !reflect.DeepEqual(adopted.Hosts[0], inherited.Hosts[0]) {
+					t.Fatal("promotion displaced or rewrote the host already in maintenance")
+				}
+			}
+			// The promoted coordinator sends nothing to any host until an operator resumes.
+			steps := lab.cluster.stepCalls
+			if err = lab.c.Advance(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if lab.cluster.stepCalls != steps {
+				t.Fatalf("the promoted master sent %d steps before the operator resumed", lab.cluster.stepCalls-steps)
+			}
+			if _, err = lab.control("promotion-order", "resume", ""); err != nil {
+				t.Fatal(err)
+			}
+			if r := lab.run(600, ended); r.State != protocol.ClusterUpdateFinalized {
+				t.Fatalf("promoted rollout = %+v", r)
+			}
+			if !reflect.DeepEqual(lab.cluster.activationOrder, tc.want) {
+				t.Fatalf("activation order = %v; want %v", lab.cluster.activationOrder, tc.want)
+			}
+			for _, host := range lab.cluster.hosts {
+				for vmID, running := range host.guests {
+					if !running || host.starts[vmID] != 1 {
+						t.Fatalf("promotion stranded or restarted guest twice: %s %s", host.id, vmID)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestPendingControlStopsCoordinatorBeforeAnyHostTransition(t *testing.T) {
+	lab := newUpdateLab(t, 3)
+	if err := lab.start("pending-abort", "refuse"); err != nil {
+		t.Fatal(err)
+	}
+	lab.run(50, func(r *protocol.ClusterUpdateRollout) bool { return r.Phase == "hosts" })
+	r := lab.rollout()
+	r.Controls = append(r.Controls, protocol.ClusterUpdateControlResult{RequestID: "interrupted-abort",
+		Request: protocol.ClusterUpdateRequest{RolloutID: r.ID, Control: "abort"}})
+	if err := saveClusterUpdate(lab.cluster.master, r); err != nil {
+		t.Fatal(err)
+	}
+	lab.c = NewClusterUpdateCoordinator(lab.cluster.master)
+	if err := lab.c.Advance(context.Background()); err != nil || lab.rollout().State != protocol.ClusterUpdateAborted || len(lab.cluster.activationOrder) != 0 {
+		t.Fatalf("coordinator did not complete accepted abort before advancing hosts: %v", err)
+	}
+	if _, err := lab.c.Control(context.Background(), "interrupted-abort", r.Controls[0].Request); err != nil {
+		t.Fatalf("accepted abort could not finish: %v", err)
+	}
+	if lab.rollout().State != protocol.ClusterUpdateAborted {
+		t.Fatal("pending abort did not end the rollout")
+	}
+}
+
+func TestRollbackReplicationFailureRetainsSafeReplayAcrossPromotion(t *testing.T) {
+	for _, failure := range []string{"intent", "result"} {
+		t.Run(failure, func(t *testing.T) {
+			lab := newUpdateLab(t, 3)
+			ctx := context.Background()
+			if err := lab.start("replicated-control", "refuse"); err != nil {
+				t.Fatal(err)
+			}
+			lab.run(400, func(r *protocol.ClusterUpdateRollout) bool { return r.Hosts[0].Stage == stageDone })
+			if _, err := lab.control("replicated-control", "pause", ""); err != nil {
+				t.Fatal(err)
+			}
+			request := protocol.ClusterUpdateRequest{RolloutID: "replicated-control", Control: "rollback_host", HostID: "member-2"}
+			fail := true
+			var acknowledged *protocol.ClusterUpdateRollout
+			pushClusterAuthorityReplicasAfterUpdate = func(context.Context, *Store, time.Duration) error {
+				r := lab.rollout()
+				control := r.Controls[len(r.Controls)-1]
+				pending := control.Rollout == nil && control.Code == ""
+				if fail && (failure == "intent" && pending || failure == "result" && !pending) {
+					return errors.New("replica delivery unavailable")
+				}
+				acknowledged = r
+				return nil
+			}
+			if _, err := lab.c.Control(ctx, "replicated-rollback", request); refusalCode(err) != "replica_pending" {
+				t.Fatalf("replication failure = %v", err)
+			}
+			host := lab.cluster.host("member-2")
+			if failure == "intent" {
+				if len(host.rollbacks) != 0 {
+					t.Fatal("rollback ran before its intent was acknowledged")
+				}
+				if _, err := lab.control(request.RolloutID, "resume", ""); refusalCode(err) != "control_pending" {
+					t.Fatalf("resume overtook unacknowledged rollback: %v", err)
+				}
+			} else {
+				if acknowledged == nil || clusterUpdatePendingControl(acknowledged) == nil || len(host.rollbacks) != 1 {
+					t.Fatal("result failure did not leave acknowledged pending intent and one rollback")
+				}
+				membership, err := Membership(lab.cluster.master)
+				if err != nil {
+					t.Fatal(err)
+				}
+				promoted := peerStore(t, "member-3", "cluster-1")
+				if _, err = AdoptClusterUpdateOnPromotion(promoted, acknowledged); err != nil {
+					t.Fatal(err)
+				}
+				maintenanceMembership(t, promoted, "member-3", membership.Members...)
+				lab.cluster.master, lab.c = promoted, NewClusterUpdateCoordinator(promoted)
+				lab.cluster.tick()
+			}
+			fail = false
+			if failure == "result" {
+				lab.cluster.master.State.Journal = nil // The new master has none of the old command journal.
+				if err := lab.c.Advance(ctx); err != nil || clusterUpdatePendingControl(lab.rollout()) != nil {
+					t.Fatalf("promoted Core needed old journal or Controller retry to finish accepted control: %v", err)
+				}
+			}
+			got, err := lab.c.Control(ctx, "replicated-rollback", request)
+			if err != nil || got.Pause == nil || got.Pause.Code != protocol.ClusterUpdateRolledBack || len(host.rollbacks) != 1 || host.sequence != 1 {
+				t.Fatalf("replication retry = %+v %v; rollbacks %v sequence %d", got, err, host.rollbacks, host.sequence)
+			}
+			replay, err := lab.c.Control(ctx, "replicated-rollback", request)
+			if err != nil || !reflect.DeepEqual(got, replay) || len(host.rollbacks) != 1 {
+				t.Fatalf("settled control replay = %+v %v", replay, err)
+			}
+		})
+	}
+}
+
+func TestRelayedControlUsesStableRequestIdentity(t *testing.T) {
+	lab := newUpdateLab(t, 3)
+	if err := lab.start("relayed-control", "refuse"); err != nil {
+		t.Fatal(err)
+	}
+	cmd := protocol.Command{OperationID: "controller-operation-1", Kind: "cluster-update",
+		Cluster: &protocol.ClusterCommand{RequestID: "relayed-pause", Action: "update-control",
+			Membership: protocol.ClusterMembership{MasterHostID: "master-1"},
+			Update:     &protocol.ClusterUpdateRequest{RolloutID: "relayed-control", Control: "pause"}}}
+	if result := ExecuteClusterUpdate(context.Background(), lab.cluster.master, cmd); result.Status != "succeeded" {
+		t.Fatalf("relayed pause = %+v", result)
+	}
+	if _, err := lab.control("relayed-control", "resume", ""); err != nil {
+		t.Fatal(err)
+	}
+	cmd.OperationID = "controller-operation-retry"
+	if result := ExecuteClusterUpdate(context.Background(), lab.cluster.master, cmd); result.Status != "succeeded" || lab.rollout().State != protocol.ClusterUpdateRunning {
+		t.Fatalf("relayed retry applied pause again: %+v", result)
+	}
+	cmd.Cluster.Update.Control = "abort"
+	if result := ExecuteClusterUpdate(context.Background(), lab.cluster.master, cmd); result.Status != "failed" || !strings.HasPrefix(result.Error, "request_conflict:") {
+		t.Fatalf("relayed identity accepted changed intent: %+v", result)
+	}
+}
+
+func TestCoreContinuesAmbiguousRollbackWithoutController(t *testing.T) {
+	lab := newUpdateLab(t, 3)
+	ctx := context.Background()
+	if err := lab.start("lost-rollback", "refuse"); err != nil {
+		t.Fatal(err)
+	}
+	lab.run(400, func(r *protocol.ClusterUpdateRollout) bool { return r.Hosts[0].Stage == stageDone })
+	if _, err := lab.control("lost-rollback", "pause", ""); err != nil {
+		t.Fatal(err)
+	}
+	request := protocol.ClusterUpdateRequest{RolloutID: "lost-rollback", Control: "rollback_host", HostID: "member-2"}
+	lab.cluster.loseRollbackReply = true
+	if _, err := lab.c.Control(ctx, "lost-response", request); refusalCode(err) != "rollback_pending" {
+		t.Fatalf("ambiguous rollback = %v", err)
+	}
+	if _, err := lab.control("lost-rollback", "resume", ""); refusalCode(err) != "control_pending" {
+		t.Fatalf("resume accepted while rollback outcome was unknown: %v", err)
+	}
+	if err := lab.c.Advance(ctx); refusalCode(err) != "rollback_pending" {
+		t.Fatalf("offline rollback outcome was settled: %v", err)
+	}
+	lab.cluster.tick()
+	lab.c = NewClusterUpdateCoordinator(lab.cluster.master)
+	if err := lab.c.Advance(ctx); err != nil {
+		t.Fatalf("Core continuation did not reconcile rollback: %v", err)
+	}
+	host := lab.cluster.host("member-2")
+	if len(host.rollbacks) != 1 || host.sequence != 1 || clusterUpdateHostRecord(lab.rollout(), host.id).Stage != stageRolledBack {
+		t.Fatal("continuation lost the rollback outcome or armed it twice")
+	}
+	first, err := lab.c.Control(ctx, "lost-response", request)
+	if err != nil || first.Pause == nil || first.Pause.Code != protocol.ClusterUpdateRolledBack {
+		t.Fatalf("reconciled result replay = %+v %v", first, err)
+	}
+	if _, err = lab.control("lost-rollback", "resume", ""); err != nil {
+		t.Fatal(err)
+	}
+	if r := lab.run(600, ended); r.State != protocol.ClusterUpdateFinalized {
+		t.Fatalf("resume skipped the rolled-back host: %+v", r)
+	}
+	replay, err := lab.c.Control(ctx, "lost-response", request)
+	if err != nil || !reflect.DeepEqual(replay, first) || len(host.rollbacks) != 1 {
+		t.Fatalf("original result changed after resumed update: %+v %v", replay, err)
+	}
+}
+
+func TestUnacknowledgedControlResultBlocksTransitionsUntilCoreAcknowledges(t *testing.T) {
+	for _, action := range []string{"abort", "rollback_host"} {
+		t.Run(action, func(t *testing.T) {
+			lab := newUpdateLab(t, 3)
+			ctx := context.Background()
+			if err := lab.start("unacked-result", "refuse"); err != nil {
+				t.Fatal(err)
+			}
+			request := protocol.ClusterUpdateRequest{RolloutID: "unacked-result", Control: action}
+			if action == "rollback_host" {
+				lab.run(400, func(r *protocol.ClusterUpdateRollout) bool { return r.Hosts[0].Stage == stageDone })
+				if _, err := lab.control(request.RolloutID, "pause", ""); err != nil {
+					t.Fatal(err)
+				}
+				request.HostID = "member-2"
+			}
+			fail := true
+			pushClusterAuthorityReplicasAfterUpdate = func(context.Context, *Store, time.Duration) error {
+				r := lab.rollout()
+				if fail && r.Controls[len(r.Controls)-1].Rollout != nil {
+					return errors.New("terminal replica reply unavailable")
+				}
+				return nil
+			}
+			if _, err := lab.c.Control(ctx, "unacked-control", request); refusalCode(err) != "replica_pending" {
+				t.Fatalf("failed result ACK = %v", err)
+			}
+			before := lab.rollout()
+			original := before.Controls[len(before.Controls)-1].Rollout
+			if _, err := lab.control(request.RolloutID, "resume", ""); refusalCode(err) != "control_pending" {
+				t.Fatalf("new control overtook unacknowledged terminal result: %v", err)
+			}
+			if _, _, err := lab.c.Start(ctx, "new-rollout", protocol.ClusterUpdateRequest{Sequence: 2}); refusalCode(err) != "control_pending" {
+				t.Fatalf("new rollout overtook unacknowledged terminal result: %v", err)
+			}
+			if err := lab.c.Advance(ctx); refusalCode(err) != "replica_pending" || !reflect.DeepEqual(before, lab.rollout()) {
+				t.Fatalf("Advance changed unacknowledged result: %v", err)
+			}
+			fail = false
+			lab.c = NewClusterUpdateCoordinator(lab.cluster.master)
+			if err := lab.c.Advance(ctx); err != nil || clusterUpdatePendingControl(lab.rollout()) != nil {
+				t.Fatalf("Core did not finish result ACK: %v", err)
+			}
+			replay, err := lab.c.Control(ctx, "unacked-control", request)
+			if err != nil || !reflect.DeepEqual(replay, original) {
+				t.Fatalf("result changed during ACK recovery: %+v %v", replay, err)
+			}
+		})
+	}
+}
+
+func TestControlCapacityAdmissionPreservesAcceptedReplayHistory(t *testing.T) {
+	lab := newUpdateLab(t, 64)
+	ctx := context.Background()
+	if err := lab.start("large-history", "refuse"); err != nil {
+		t.Fatal(err)
+	}
+	r := lab.rollout()
+	snapshot := *r
+	snapshot.Controls = nil
+	// A full set of receipts below the cap; each snapshot is padded so together they leave the
+	// replica room for little more than one more result.
+	count := protocol.ClusterUpdateMaxControls - 1
+	snapshot.Hosts = append([]protocol.ClusterUpdateHost(nil), r.Hosts...)
+	raw, err := json.Marshal(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot.Hosts[0].Error = strings.Repeat("x", (protocol.ClusterReplicaLimit-16384)/(count+1)-256-len(raw))
+	for i := range count {
+		r.Controls = append(r.Controls, protocol.ClusterUpdateControlResult{
+			RequestID: fmt.Sprintf("retained-control-%03d", i),
+			Request:   protocol.ClusterUpdateRequest{RolloutID: r.ID, Control: "pause"}, Rollout: &snapshot})
+	}
+	if err = saveClusterUpdate(lab.cluster.master, r); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = buildClusterAuthorityReplica(lab.cluster.master); err != nil {
+		t.Fatalf("accepted history was not representable before admission: %v", err)
+	}
+	before := lab.rollout()
+	if _, err = lab.c.Control(ctx, "no-room-for-result", protocol.ClusterUpdateRequest{RolloutID: r.ID, Control: "pause"}); refusalCode(err) != "authority_capacity" {
+		t.Fatalf("full terminal snapshot was not reserved: %v", err)
+	}
+	if !reflect.DeepEqual(before, lab.rollout()) {
+		t.Fatal("refused admission changed accepted history or left an impossible pending receipt")
+	}
+	replay, err := lab.c.Control(ctx, r.Controls[0].RequestID, r.Controls[0].Request)
+	if err != nil || !reflect.DeepEqual(replay, &snapshot) {
+		t.Fatalf("capacity refusal discarded an accepted replay: %v", err)
+	}
+}
+
+func TestPromotionPreservesMaintenanceBeforeCoordinatorStageWasSaved(t *testing.T) {
+	lab := newUpdateLab(t, 3)
+	if err := lab.start("maintenance-window", "refuse"); err != nil {
+		t.Fatal(err)
+	}
+	lab.run(50, func(r *protocol.ClusterUpdateRollout) bool { return r.Phase == "hosts" })
+	if err := clusterUpdateSetMaintenance(lab.cluster.master, "member-2", true); err != nil {
+		t.Fatal(err)
+	}
+	inherited := lab.rollout()
+	membership, err := Membership(lab.cluster.master)
+	if err != nil {
+		t.Fatal(err)
+	}
+	promoted := peerStore(t, "member-2", "cluster-1")
+	if _, err = AdoptClusterUpdateOnPromotion(promoted, inherited); err != nil {
+		t.Fatal(err)
+	}
+	maintenanceMembership(t, promoted, "member-2", membership.Members...)
+	lab.cluster.master, lab.c = promoted, NewClusterUpdateCoordinator(promoted)
+	if _, err = lab.control(inherited.ID, "resume", ""); err != nil {
+		t.Fatalf("resume displaced a host with replicated maintenance: %v", err)
+	}
+	if r := lab.run(600, ended); r.State != protocol.ClusterUpdateFinalized || lab.cluster.activationOrder[0] != "member-2" {
+		t.Fatalf("maintenance crash recovery = %+v order %v", r, lab.cluster.activationOrder)
+	}
+}
+
+func TestNewRolloutDropsPreviousControlReceipts(t *testing.T) {
+	lab := newUpdateLab(t, 64)
+	ctx := context.Background()
+	if err := lab.start("previous-rollout", "refuse"); err != nil {
+		t.Fatal(err)
+	}
+	r := lab.rollout()
+	snapshot := *r
+	snapshot.Controls = nil
+	r.State, r.Hosts = protocol.ClusterUpdateAborted, nil
+	r.Controls = []protocol.ClusterUpdateControlResult{{RequestID: "retained-large-result",
+		Request: protocol.ClusterUpdateRequest{RolloutID: r.ID, Control: "pause"}, Rollout: &snapshot}}
+	if err := saveClusterUpdate(lab.cluster.master, r); err != nil {
+		t.Fatal(err)
+	}
+	replica, _, err := buildClusterAuthorityReplica(lab.cluster.master)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(replica)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot.Hosts = append([]protocol.ClusterUpdateHost(nil), snapshot.Hosts...)
+	snapshot.Hosts[0].Error = strings.Repeat("x", protocol.ClusterReplicaLimit-len(raw)-4096)
+	if err = saveClusterUpdate(lab.cluster.master, r); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = buildClusterAuthorityReplica(lab.cluster.master); err != nil {
+		t.Fatalf("previous authority was not representable: %v", err)
+	}
+	// The old rollout's receipts do not travel into the new one, so its large history frees the room.
+	if _, _, err = lab.c.Start(ctx, "next-rollout", protocol.ClusterUpdateRequest{Sequence: 2}); err != nil {
+		t.Fatalf("a new rollout was refused by the old rollout's control history: %v", err)
+	}
+	if got := lab.rollout(); got.ID != "next-rollout" || len(got.Controls) != 0 {
+		t.Fatalf("the new rollout carried old control receipts: %+v", got)
+	}
+}
+
+func TestPendingResultReservationProtectsOtherAuthorityAdmission(t *testing.T) {
+	lab := newUpdateLab(t, 3)
+	if err := lab.start("reserved-result", "refuse"); err != nil {
+		t.Fatal(err)
+	}
+	replica, _, err := buildClusterAuthorityReplica(lab.cluster.master)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replica.UpdateRollout.Controls = []protocol.ClusterUpdateControlResult{{RequestID: "reserved-abort",
+		Request: protocol.ClusterUpdateRequest{RolloutID: replica.UpdateRollout.ID, Control: "abort"}, ReservedResultBytes: 32768}}
+	raw, err := json.Marshal(replica)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replica.VMs = json.RawMessage(`{"vm-capacity":{"description":"` + strings.Repeat("x", protocol.ClusterReplicaLimit-len(raw)-16384) + `"}}`)
+	peer, err := loadClusterPeer(lab.cluster.master)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = clusterAuthorityReplicaFitsAddressedBodies(lab.cluster.master, replica, peer.CAKeyPEM); err == nil {
+		t.Fatal("another authority write consumed the accepted control's terminal-result room")
+	}
+	replica.UpdateRollout.Controls[0].ReservedResultBytes = 0
+	if err = clusterAuthorityReplicaFitsAddressedBodies(lab.cluster.master, replica, peer.CAKeyPEM); err != nil {
+		t.Fatalf("test authority did not fit without the reservation: %v", err)
+	}
+	for _, invalid := range []int{-1, protocol.ClusterReplicaLimit + 1, int(^uint(0) >> 1)} {
+		replica.UpdateRollout.Controls[0].ReservedResultBytes = invalid
+		if err = clusterAuthorityReplicaFitsAddressedBodies(lab.cluster.master, replica, peer.CAKeyPEM); err == nil {
+			t.Fatalf("invalid/overflowing reservation admitted: %d", invalid)
+		}
+	}
+}
+
+func updateSnapshotCapacityFixture(t *testing.T, snapshotFirst bool) (*updateLab, clusterVMRequest, protocol.ClusterUpdateRequest) {
+	t.Helper()
+	lab := newUpdateLab(t, 3)
+	if err := lab.start("capacity-race", "refuse"); err != nil {
+		t.Fatal(err)
+	}
+	s := lab.cluster.master
+	spec := *clusterVMTestSpec("11111111-1111-4111-8111-111111111111", s.State.HostID)
+	if err := clusterVMLocal(s, spec.ID, "define", nil, true, &spec, nil); err != nil {
+		t.Fatal(err)
+	}
+	snapshotRequest := clusterVMRequest{VMID: spec.ID, Action: "snapshot-reserve", OperationID: "capacity-snapshot",
+		VM: &spec, Snapshot: &protocol.VMSnapshotRequest{Name: "capacity-point", Description: strings.Repeat("d", 512)},
+		SnapshotCreatedAt: lab.clock, IntentSHA256: strings.Repeat("a", 64), OwnerOperationOrder: 1}
+	if snapshotFirst {
+		if err := reserveUpdateCapacitySnapshot(s, snapshotRequest); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := lab.rollout()
+	history := *r
+	history.Controls = nil
+	history.Hosts = append([]protocol.ClusterUpdateHost(nil), r.Hosts...)
+	r.Controls = []protocol.ClusterUpdateControlResult{{RequestID: "retained-capacity-result",
+		Request: protocol.ClusterUpdateRequest{RolloutID: r.ID, Control: "pause"}, Rollout: &history}}
+	request := protocol.ClusterUpdateRequest{RolloutID: r.ID, Control: "abort"}
+	membership, err := Membership(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reserved, err := clusterUpdateResultReservation(r, membership, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prospective := *r
+	prospective.Controls = append(append([]protocol.ClusterUpdateControlResult(nil), r.Controls...),
+		protocol.ClusterUpdateControlResult{RequestID: "capacity-control", Request: request, ReservedResultBytes: reserved})
+	replica, _, err := buildClusterAuthorityReplica(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replica.UpdateRollout = &prospective
+	padUpdateCapacityHistory(t, s, &history, replica)
+	if err = saveClusterUpdate(s, r); err != nil {
+		t.Fatal(err)
+	}
+	return lab, snapshotRequest, request
+}
+
+func reserveUpdateCapacitySnapshot(s *Store, request clusterVMRequest) error {
+	clusterVMMu.Lock()
+	defer clusterVMMu.Unlock()
+	_, err := reserveClusterVMSnapshotLocked(s, request.VM.HostID, request)
+	return err
+}
+
+func TestConcurrentControlAndSnapshotCapacityAdmissionsCannotBothEnlargeAuthority(t *testing.T) {
+	lab, snapshotRequest, request := updateSnapshotCapacityFixture(t, false)
+	s := lab.cluster.master
+	originalProjection := clusterUpdateAuthorityProjection
+	originalPush := pushClusterAuthorityReplicasAfterUpdate
+	t.Cleanup(func() {
+		clusterUpdateAuthorityProjection = originalProjection
+		pushClusterAuthorityReplicasAfterUpdate = originalPush
+	})
+	projected, releaseProjection := make(chan struct{}), make(chan struct{})
+	clusterUpdateAuthorityProjection = func(store *Store, vms json.RawMessage) (protocol.ClusterAuthorityReplica, string, error) {
+		replica, digest, err := originalProjection(store, vms)
+		close(projected)
+		<-releaseProjection
+		return replica, digest, err
+	}
+	pushClusterAuthorityReplicasAfterUpdate = func(context.Context, *Store, time.Duration) error {
+		return errors.New("replica acknowledgement unavailable")
+	}
+	controlDone := make(chan error, 1)
+	go func() {
+		_, err := lab.c.Control(context.Background(), "capacity-control", request)
+		controlDone <- err
+	}()
+	<-projected
+	snapshotDone := make(chan error, 1)
+	go func() { snapshotDone <- reserveUpdateCapacitySnapshot(s, snapshotRequest) }()
+	var snapshotErr error
+	snapshotFinished := false
+	select {
+	case snapshotErr = <-snapshotDone:
+		snapshotFinished = true
+	case <-time.After(time.Second):
+		// The control has not published its reservation yet. A serialized VM
+		// admission waits until that publication rather than using the old budget.
+	}
+	close(releaseProjection)
+	controlErr := <-controlDone
+	if !snapshotFinished {
+		snapshotErr = <-snapshotDone
+	}
+	if refusalCode(controlErr) != "replica_pending" {
+		t.Fatalf("accepted control did not retain its unresolved receipt: %v", controlErr)
+	}
+	if snapshotErr == nil || !strings.Contains(snapshotErr.Error(), "limit") {
+		t.Fatalf("competing snapshot consumed the accepted control's result capacity: %v", snapshotErr)
+	}
+	clusterUpdateAuthorityProjection = originalProjection
+	pushClusterAuthorityReplicasAfterUpdate = func(context.Context, *Store, time.Duration) error { return nil }
+	result, err := lab.c.Control(context.Background(), "capacity-control", request)
+	if err != nil || result.State != protocol.ClusterUpdateAborted {
+		t.Fatalf("accepted pending control could not record its terminal outcome: %+v (%v)", result, err)
+	}
+	replayed, err := lab.c.Control(context.Background(), "capacity-control", request)
+	if err != nil || !reflect.DeepEqual(replayed, result) {
+		t.Fatalf("terminal result did not survive competing snapshot refusal: %+v (%v)", replayed, err)
+	}
+	replica, _, err := buildClusterAuthorityReplica(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer, err := loadClusterPeer(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = clusterAuthorityReplicaFitsAddressedBodies(s, replica, peer.CAKeyPEM); err != nil {
+		t.Fatalf("accepted result cannot be replicated: %v", err)
+	}
+}
+
+func TestControlCapacityRespectsAcceptedSnapshotTerminalHeadroom(t *testing.T) {
+	lab, snapshotRequest, request := updateSnapshotCapacityFixture(t, true)
+	s := lab.cluster.master
+	before := lab.rollout()
+	if _, err := lab.c.Control(context.Background(), "capacity-control", request); refusalCode(err) != "authority_capacity" {
+		t.Fatalf("control consumed an already-accepted snapshot's terminal room: %v", err)
+	}
+	if !reflect.DeepEqual(before, lab.rollout()) {
+		t.Fatal("refused control changed accepted rollout history")
+	}
+	err := settleUpdateCapacitySnapshot(s, snapshotRequest.VMID, "completed")
+	if err != nil {
+		t.Fatalf("previously accepted snapshot could not settle after control refusal: %v", err)
+	}
+	catalog, err := ListClusterVMSnapshots(context.Background(), s, snapshotRequest.VMID)
+	if err != nil || len(catalog) != 1 || catalog[0].ID != snapshotRequest.OperationID {
+		t.Fatalf("settled snapshot was not visible to its consumer: %+v (%v)", catalog, err)
+	}
+}
+
+func padUpdateCapacityHistory(t *testing.T, s *Store, history *protocol.ClusterUpdateRollout, replica protocol.ClusterAuthorityReplica) {
+	t.Helper()
+	peer, err := loadClusterPeer(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Either tested enlargement fits alone, but there is no unclaimed room for
+	// a competing enlargement or an outcome larger than this exact projection.
+	low, high := 0, protocol.ClusterReplicaLimit
+	for low < high {
+		mid := low + (high-low+1)/2
+		history.Hosts[0].Error = strings.Repeat("x", mid)
+		replica.Sections, err = replica.SectionDigests()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if clusterAuthorityReplicaFitsAddressedBodies(s, replica, peer.CAKeyPEM) == nil {
+			low = mid
+		} else {
+			high = mid - 1
+		}
+	}
+	if low < 8 {
+		t.Fatal("capacity fixture has no accepted-history room")
+	}
+	history.Hosts[0].Error = strings.Repeat("x", low-8)
+}
+
+func settleUpdateCapacitySnapshot(s *Store, vmID, outcome string) error {
+	clusterVMMu.Lock()
+	defer clusterVMMu.Unlock()
+	clusterPeerMu.Lock()
+	defer clusterPeerMu.Unlock()
+	peer, err := loadClusterPeer(s)
+	if err != nil {
+		return err
+	}
+	state, err := loadClusterVMs(s)
+	if err != nil {
+		return err
+	}
+	record := state.VMs[vmID]
+	evidence := protocol.ClusterVMRecoveryEvidence{Reservation: *record.PendingRecovery, Outcome: outcome,
+		JournalSHA256: strings.Repeat("b", 64), Snapshot: record.PendingSnapshot}
+	return settleClusterVMSnapshotStateLocked(s, &state, peer.Membership, record.HostID, evidence, nil, nil)
+}
+
+func TestControlCapacityDoesNotSpendPendingSnapshotDeleteSpace(t *testing.T) {
+	lab, snapshotRequest, request := updateSnapshotCapacityFixture(t, false)
+	s := lab.cluster.master
+	if err := reserveUpdateCapacitySnapshot(s, snapshotRequest); err != nil {
+		t.Fatal(err)
+	}
+	if err := settleUpdateCapacitySnapshot(s, snapshotRequest.VMID, "completed"); err != nil {
+		t.Fatal(err)
+	}
+	catalog, err := ListClusterVMSnapshots(context.Background(), s, snapshotRequest.VMID)
+	if err != nil || len(catalog) != 1 {
+		t.Fatalf("initial accepted snapshot missing: %+v (%v)", catalog, err)
+	}
+	deleteRequest := snapshotRequest
+	deleteRequest.OperationID, deleteRequest.RecoveryKind = "capacity-delete", "snapshot-delete"
+	deleteRequest.OwnerOperationOrder = 2
+	deleteRequest.Snapshot = &protocol.VMSnapshotRequest{SnapshotID: catalog[0].ID, Target: &catalog[0]}
+	if err = reserveUpdateCapacitySnapshot(s, deleteRequest); err != nil {
+		t.Fatal(err)
+	}
+	r := lab.rollout()
+	membership, err := Membership(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reserved, err := clusterUpdateResultReservation(r, membership, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prospective := *r
+	prospective.Controls = append(append([]protocol.ClusterUpdateControlResult(nil), r.Controls...),
+		protocol.ClusterUpdateControlResult{RequestID: "capacity-control", Request: request, ReservedResultBytes: reserved})
+	replica, _, err := buildClusterAuthorityReplica(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := loadClusterVMs(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replica.VMs = completedUpdateCapacityVMs(t, state)
+	replica.UpdateRollout = &prospective
+	// A completed deletion would make room, but it has not happened and may
+	// report a definitive no-effects failure instead.
+	padUpdateCapacityHistory(t, s, r.Controls[0].Rollout, replica)
+	if err = saveClusterUpdate(s, r); err != nil {
+		t.Fatal(err)
+	}
+	before := lab.rollout()
+	pushes := 0
+	originalPush := pushClusterAuthorityReplicasAfterUpdate
+	pushClusterAuthorityReplicasAfterUpdate = func(context.Context, *Store, time.Duration) error {
+		pushes++
+		return errors.New("replica acknowledgement unavailable")
+	}
+	t.Cleanup(func() { pushClusterAuthorityReplicasAfterUpdate = originalPush })
+	if _, err = lab.c.Control(context.Background(), "capacity-control", request); refusalCode(err) != "authority_capacity" {
+		t.Fatalf("control spent space from an uncompleted snapshot deletion: %v", err)
+	}
+	if pushes != 0 || !reflect.DeepEqual(before, lab.rollout()) {
+		t.Fatal("refused control published history or attempted replica/effect work")
+	}
+	if err = settleUpdateCapacitySnapshot(s, snapshotRequest.VMID, "failed-before-effects"); err != nil {
+		t.Fatalf("accepted deletion could not preserve its no-effects outcome: %v", err)
+	}
+	after, err := ListClusterVMSnapshots(context.Background(), s, snapshotRequest.VMID)
+	if err != nil || !reflect.DeepEqual(after, catalog) {
+		t.Fatalf("failed deletion did not retain its original catalog: %+v (%v)", after, err)
+	}
+}
+
+func completedUpdateCapacityVMs(t *testing.T, state clusterVMState) json.RawMessage {
+	t.Helper()
+	completed := make(map[string]clusterVMRecord, len(state.VMs))
+	for id, record := range state.VMs {
+		if record.PendingRecovery != nil {
+			evidence := protocol.ClusterVMRecoveryEvidence{Reservation: *record.PendingRecovery, Outcome: "completed",
+				JournalSHA256: strings.Repeat("c", 64), Snapshot: record.PendingSnapshot, ResultSpec: record.PendingRecoveryResultSpec}
+			if err := settleClusterVMRecovery(&record, record.HostID, evidence); err != nil {
+				t.Fatal(err)
+			}
+		}
+		completed[id] = record
+	}
+	raw, err := json.Marshal(completed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func TestIndependentSnapshotCreateAndDeleteKeepTheirPromisedRoom(t *testing.T) {
+	lab := newUpdateLab(t, 16)
+	s := lab.cluster.master
+	if err := lab.start("previous-capacity-rollout", "refuse"); err != nil {
+		t.Fatal(err)
+	}
+	createSpec := *clusterVMTestSpec("11111111-1111-4111-8111-111111111111", s.State.HostID)
+	if err := clusterVMLocal(s, createSpec.ID, "define", nil, true, &createSpec, nil); err != nil {
+		t.Fatal(err)
+	}
+	deleteSpec := *clusterVMTestSpec("22222222-2222-4222-8222-222222222222", "member-2")
+	state, err := loadClusterVMs(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deleteRecord := clusterVMRecord{ClusterID: s.State.ClusterID, VMID: deleteSpec.ID, HostID: deleteSpec.HostID,
+		Epoch: 1, State: "stopped", Spec: deleteSpec}
+	original, err := clusterVMRecoveryReservationFor(deleteRecord, "retained-delete-target", "snapshot-create", strings.Repeat("a", 64), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := snapshotDescriptorForTest(original, "retained-point", strings.Repeat("d", 512))
+	deleteRecord.Snapshots = []protocol.ClusterVMSnapshot{target}
+	state.VMs[deleteSpec.ID] = deleteRecord
+	if err = saveClusterVMs(s, state); err != nil {
+		t.Fatal(err)
+	}
+	createRequest := clusterVMRequest{VMID: createSpec.ID, Action: "snapshot-reserve", OperationID: "independent-create",
+		VM: &createSpec, Snapshot: &protocol.VMSnapshotRequest{Name: "new-point", Description: strings.Repeat("d", 512)},
+		SnapshotCreatedAt: lab.clock, IntentSHA256: strings.Repeat("b", 64), OwnerOperationOrder: 1}
+	deleteRequest := clusterVMRequest{VMID: deleteSpec.ID, Action: "snapshot-reserve", RecoveryKind: "snapshot-delete",
+		OperationID: "independent-delete", VM: &deleteSpec,
+		Snapshot:     &protocol.VMSnapshotRequest{SnapshotID: target.ID, Target: &target},
+		IntentSHA256: strings.Repeat("c", 64), OwnerOperationOrder: 2}
+	if err = reserveUpdateCapacitySnapshot(s, createRequest); err != nil {
+		t.Fatal(err)
+	}
+	if err = reserveUpdateCapacitySnapshot(s, deleteRequest); err != nil {
+		t.Fatal(err)
+	}
+	r := lab.rollout()
+	history := *r
+	history.Controls = nil
+	history.Hosts = append([]protocol.ClusterUpdateHost(nil), r.Hosts...)
+	r.Controls = []protocol.ClusterUpdateControlResult{{RequestID: "retained-mixed-result",
+		Request: protocol.ClusterUpdateRequest{RolloutID: r.ID, Control: "pause"}, Rollout: &history}}
+	next := *r
+	next.ID = strings.Repeat("n", 128)
+	next.Hosts = append([]protocol.ClusterUpdateHost(nil), r.Hosts...)
+	r.State, r.Phase, r.Hosts = protocol.ClusterUpdateAborted, "finalize", nil
+	replica, _, err := buildClusterAuthorityReplica(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err = loadClusterVMs(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The aggregate completed endpoint allows the deletion to cancel creation
+	// growth. Real members can finish in the opposite order, or never delete.
+	replica.VMs = completedUpdateCapacityVMs(t, state)
+	replica.UpdateRollout = &next
+	padUpdateCapacityHistory(t, s, &history, replica)
+	if err = saveClusterUpdate(s, r); err != nil {
+		t.Fatal(err)
+	}
+	if err = clusterVMRecoverySettlementHeadroom(s, state); err != nil {
+		t.Fatalf("fixture consumed previously accepted snapshot room before new-rollout admission: %v", err)
+	}
+	if err = settleUpdateCapacitySnapshot(s, createSpec.ID, "completed"); err != nil {
+		t.Fatalf("create-first settlement lost its promised room: %v", err)
+	}
+	if err = settleUpdateCapacitySnapshot(s, deleteSpec.ID, "failed-before-effects"); err != nil {
+		t.Fatalf("failed deletion could not retain its catalog and receipt: %v", err)
+	}
+	created, err := ListClusterVMSnapshots(context.Background(), s, createSpec.ID)
+	if err != nil || len(created) != 1 || created[0].ID != createRequest.OperationID {
+		t.Fatalf("completed creation was not visible: %+v (%v)", created, err)
+	}
+	retained, err := ListClusterVMSnapshots(context.Background(), s, deleteSpec.ID)
+	if err != nil || !reflect.DeepEqual(retained, []protocol.ClusterVMSnapshot{target}) {
+		t.Fatalf("no-effects deletion failed to retain its catalog: %+v (%v)", retained, err)
+	}
+	replayed, err := lab.c.Control(context.Background(), r.Controls[0].RequestID, r.Controls[0].Request)
+	if err != nil || !reflect.DeepEqual(replayed, &history) {
+		t.Fatalf("refused rollout or independent settlements changed an accepted control replay: %+v (%v)", replayed, err)
+	}
+	replica, _, err = buildClusterAuthorityReplica(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer, err := loadClusterPeer(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = clusterAuthorityReplicaFitsAddressedBodies(s, replica, peer.CAKeyPEM); err != nil {
+		t.Fatalf("independently settled outcomes cannot be replicated: %v", err)
+	}
+}
+
+func TestStepTimeoutEnvironmentValueIsParsedStrictly(t *testing.T) {
+	for value, want := range map[string]bool{"90s": true, "2m": true, "1s": true, "90": false, "999ms": false, "0s": false, "-5m": false, "soon": false} {
+		d, ok := parseClusterUpdateStepTimeout(value)
+		if ok != want || ok && d < time.Second {
+			t.Fatalf("%q = %v, %v; want accepted=%v", value, d, ok, want)
+		}
+	}
+	if d, _ := parseClusterUpdateStepTimeout("90s"); d != 90*time.Second {
+		t.Fatalf("90s parsed as %v", d)
+	}
+}
+
+// A record of another cluster (this host left one and started its own) is no rollout of this cluster.
+func TestRolloutOfAnotherClusterIsNotThisClustersRollout(t *testing.T) {
+	lab := newUpdateLab(t, 3)
+	if err := lab.start("old-cluster", "refuse"); err != nil {
+		t.Fatal(err)
+	}
+	lab.cluster.master.State.ClusterID = "cluster-2"
+	if r, err := LoadClusterUpdate(lab.cluster.master); r != nil || err != nil {
+		t.Fatalf("a record of cluster-1 was loaded for cluster-2: %+v %v", r, err)
+	}
+	if ClusterUpdateForCluster(lab.cluster.master) != nil {
+		t.Fatal("inventory reports another cluster's rollout")
+	}
+}
+
+func TestRolloutControlReceiptsAreBounded(t *testing.T) {
+	lab := newUpdateLab(t, 3)
+	if err := lab.start("bounded", "refuse"); err != nil {
+		t.Fatal(err)
+	}
+	r := lab.rollout()
+	for i := range protocol.ClusterUpdateMaxControls {
+		r.Controls = append(r.Controls, protocol.ClusterUpdateControlResult{RequestID: fmt.Sprintf("done-%d", i),
+			Request: protocol.ClusterUpdateRequest{RolloutID: r.ID, Control: "pause"}, Code: "not_running", Message: "refused"})
+	}
+	if err := saveClusterUpdate(lab.cluster.master, r); err != nil {
+		t.Fatalf("a full set of receipts was refused: %v", err)
+	}
+	if _, err := lab.control("bounded", "pause", ""); refusalCode(err) != "control_limit" {
+		t.Fatalf("a control past the cap = %v", err)
+	}
+	r.Controls = append(r.Controls, protocol.ClusterUpdateControlResult{RequestID: "one-too-many",
+		Request: protocol.ClusterUpdateRequest{RolloutID: r.ID, Control: "pause"}, Code: "not_running", Message: "refused"})
+	if r.Valid() == nil {
+		t.Fatal("a record past the receipt cap is valid")
+	}
+}
+
+// Every stage, drain and controller step may answer "still running" before it is done, and a host
+// may report a busy engine on the way: the rollout asks again with the same step and finishes.
+func TestRolloutAsksAgainWhileStepsAreStillRunning(t *testing.T) {
+	lab := newUpdateLab(t, 3)
+	for _, h := range lab.cluster.hosts {
+		h.slow = 2
+	}
+	lab.cluster.host("member-2").guests["vm-a"] = true
+	if err := lab.start("slow", "shutdown"); err != nil {
+		t.Fatal(err)
+	}
+	if r := lab.run(800, ended); r.State != protocol.ClusterUpdateFinalized {
+		t.Fatalf("final = %+v", r)
+	}
+	for id, h := range lab.cluster.hosts {
+		if len(h.stageIDs) != 1 || len(h.activations) != 1 {
+			t.Fatalf("%s staged %v and activated under %v", id, h.stageIDs, h.activations)
+		}
+	}
+}

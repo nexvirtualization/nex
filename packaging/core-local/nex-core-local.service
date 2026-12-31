@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[Unit]
+Description=Nex Core local management and Controller appliance deployment
+Wants=network-online.target
+After=network-online.target libvirtd.service
+Conflicts=nex-core-agent.service
+
+[Service]
+Type=simple
+User=root
+UMask=0077
+# core-local embeds the agent, so systemd must create both of its private stores
+# before core-local-setup starts.  The standalone agent unit's StateDirectory does
+# not apply while this unit owns the embedded agent.
+StateDirectory=nex/core-local nex/agent
+StateDirectoryMode=0700
+# Holds the root-only host-console socket /run/nex/core-local.sock. Other Nex units also use
+# /run/nex, so the directory outlives this service.
+RuntimeDirectory=nex
+RuntimeDirectoryPreserve=yes
+# Creates the host key that seals the backup credential receipt key (systemd-creds encrypt needs it).
+ExecStartPre=-/usr/bin/systemd-creds setup
+ExecStartPre=/usr/lib/nex/core-local-setup init
+ExecStart=/usr/lib/nex/core-local-setup run
+ExecStopPost=/usr/lib/nex/core-local-setup offline
+# Restart=always, not on-failure: a management-network change arms a rollback that only
+# runs when this service is running again, so a clean exit (an exit 0, a killed process
+# reaped as success) must not leave the host on an unconfirmed network with nothing armed.
+# `systemctl stop` and a package upgrade still stop the unit; only an exit does not.
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+# The embedded agent verifies ISO storage as libvirt-qemu with runuser.
+AmbientCapabilities=CAP_SETUID
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

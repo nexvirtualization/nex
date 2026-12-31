@@ -1,0 +1,5 @@
+# Test fixture only: not a real catalogue package.
+name: Demo database – ünïcode
+services:
+  db:
+    image: registry.example.com/demo/db:2.1.0

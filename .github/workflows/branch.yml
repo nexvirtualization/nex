@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name: Branch
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, edited]
+permissions: {}
+jobs:
+  from-dev:
+    name: Pull requests to main come from dev
+    if: github.repository == 'nexvirtualization/nex'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          SOURCE: ${{ github.event.pull_request.head.repo.full_name }}:${{ github.head_ref }}
+          EXPECTED: ${{ github.repository }}:dev
+        run: |
+          if [ "$SOURCE" != "$EXPECTED" ]; then
+            echo "::error::Only dev can be merged into main. Edit this pull request and change its base branch to dev."
+            exit 1
+          fi

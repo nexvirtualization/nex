@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[Unit]
+Description=Nex Controller update helper
+After=network-online.target
+StartLimitIntervalSec=0
+[Service]
+Type=oneshot
+# Runs as root: it unpacks releases, switches /opt/nex-controller/current and restarts nex-controller.service.
+# State (status.json, trust chain, sequence floor, data checkpoint) lives in /var/lib/nex-controller-update.
+StateDirectory=nex-controller-update
+StateDirectoryMode=0755
+UMask=0022
+ExecStart=/opt/nex-controller/update-helper/nex-controller update-helper
+# A download stalls out after a minute of silence (the helper's own deadline); this bounds the whole run: the download,
+# the 5-minute health window of the new release and the 5-minute rollback.
+TimeoutStartSec=1h
+Restart=on-failure
+RestartSec=30s

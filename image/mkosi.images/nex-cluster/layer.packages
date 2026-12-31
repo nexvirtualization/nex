@@ -1,0 +1,13 @@
+# Packages the nex-cluster layer adds on top of the base (disjoint from ../../base.packages).
+# Sanlock disk leases for NFS repositories and shared LVM on iSCSI (lvmlockd takes its volume group
+# and logical volume locks through sanlock). The layer enables nothing itself: Core enables wdmd (whose
+# own unit loads softdog when no watchdog answers), sanlock and lvmlockd once this host is in a cluster
+# that can use them.
+sanlock
+python3-sanlock
+libvirt-daemon-plugin-sanlock
+lvm2
+lvm2-lockd
+# Multipath for Shared iSCSI repositories with more than one portal. Core enables multipathd when the first such
+# repository attaches on this host; the layer enables nothing.
+multipath-tools

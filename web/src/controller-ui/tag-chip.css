@@ -1,0 +1,47 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+/* Ticket-shaped tag chip: pointed left end with a punched hole. Shades arrive as custom
+   properties from tagShades(); the dark pair applies under [data-theme="dark"]. */
+.tag-chip {
+  --tag-notch: 7px;
+  display: inline-block;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 4px 8px 4px 13px;
+  border: 0;
+  border-radius: 0 4px 4px 0;
+  background: var(--tag-fill);
+  color: var(--tag-text);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  clip-path: polygon(var(--tag-notch) 0, 100% 0, 100% 100%, var(--tag-notch) 100%, 0 50%);
+  /* The hole is cut out of the chip, so the surface behind shows through it. */
+  -webkit-mask: radial-gradient(circle at 8px 50%, transparent 0 2px, #000 2.5px);
+  mask: radial-gradient(circle at 8px 50%, transparent 0 2px, #000 2.5px);
+}
+
+:root[data-theme="dark"] .tag-chip {
+  background: var(--tag-fill-dark);
+  color: var(--tag-text-dark);
+}
+
+.tag-chip--md {
+  padding: 5px 10px 5px 15px;
+  font-size: 13px;
+}
+
+button.tag-chip {
+  cursor: pointer;
+}
+
+button.tag-chip:hover {
+  filter: brightness(0.95);
+}
+
+/* clip-path would cut off an outline, so the focus ring is drawn inside the chip. */
+button.tag-chip:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 2px currentColor;
+}

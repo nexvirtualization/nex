@@ -1,0 +1,77 @@
+#!/bin/sh
+# Assess the local image (writable state and config, state format, libvirt, Core, cached ZFS pools
+# and layers). Links, quorum, peers, wall time and the Controller do not affect the verdict.
+# /run/nex/maintenance-hold allows checks to run but prevents marking the entry bad or rebooting.
+#
+# The deadline is checked before retry sleeps and layer checks. A sleep and the next round
+# of local checks can run past it. When overriding the defaults in a unit drop-in, leave room
+# for command timeouts and the boot decision before TimeoutStartSec (900 s).
+set -u
+
+tries=${NEX_BOOT_CHECK_TRIES:-20}
+wait_seconds=${NEX_BOOT_CHECK_WAIT:-10}
+budget=${NEX_BOOT_CHECK_BUDGET:-600}
+state_root=${NEX_BOOT_CHECK_STATE_ROOT:-}
+zfs_dev=${NEX_BOOT_CHECK_ZFS_DEV:-/dev/zfs}
+# Whole seconds of uptime: monotonic, unlike the wall clock the boot may still be stepping, and dash has no $SECONDS.
+now() { cut -d. -f1 /proc/uptime; }
+deadline=$(($(now) + budget))
+problems=""
+note() { problems="$problems $*;"; }
+
+check_once() {
+    problems=""
+    timeout 20 sh -c 'mkdir -p "$1/var/lib/nex/image" && : > "$2" && rm -f "$2"' sh "$state_root" "$state_root/var/lib/nex/image/.boot-check.$$" || note "/var is not writable"
+    [ "$(findmnt -no FSTYPE /etc)" = overlay ] || note "/etc is not the persistent overlay"
+    timeout 20 sh -c ': > "$1" && rm -f "$1"' sh "$state_root/etc/.nex-boot-check.$$" || note "/etc is not writable"
+    systemctl is-failed --quiet nex-state-guard.service && note "retained state needs a newer state_format than this image reads"
+    if [ -x /usr/sbin/libvirtd ]; then
+        timeout 30 virsh -q -c qemu:///system version > /dev/null 2>&1 || note "libvirtd does not answer"
+    fi
+    if systemctl is-enabled --quiet nex-core-local.service 2> /dev/null; then
+        systemctl is-active --quiet nex-core-local.service || [ -e /run/nex/waiting-for-address ] || note "nex-core-local is not running"
+    fi
+    if [ -s "$state_root/etc/zfs/zpool.cache" ]; then
+        if ! command -v zpool > /dev/null 2>&1 || ! command -v zfs > /dev/null 2>&1; then
+            note "OpenZFS tools are missing for cached ZFS pools"
+        elif ! { [ -e "$zfs_dev" ] || timeout -k 5 30 modprobe zfs > /dev/null 2>&1; } || ! timeout -k 5 30 zpool list -H -o name > /dev/null 2>&1; then
+            note "OpenZFS kernel module is unavailable for cached ZFS pools"
+        else
+            systemctl is-failed --quiet zfs-import-cache.service && note "zfs-import-cache.service failed"
+            systemctl is-failed --quiet zfs-mount.service && note "zfs-mount.service failed"
+        fi
+    fi
+    for check in /usr/lib/nex/boot-check.d/*; do
+        [ -x "$check" ] || continue
+        [ "$(now)" -lt "$deadline" ] || { note "time budget used up before $(basename "$check")"; break; }
+        timeout 30 "$check" > /dev/null 2>&1 || note "$(basename "$check") failed or took over 30 s"
+    done
+    [ -z "$problems" ]
+}
+
+attempts=0
+until check_once; do
+    attempts=$((attempts + 1))
+    [ "$attempts" -lt "$tries" ] || break
+    [ "$(now)" -lt "$deadline" ] || break
+    sleep "$wait_seconds"
+done
+[ -z "$problems" ] && exit 0
+
+echo "nex-boot-check:$problems" >&2
+if [ -e /run/nex/maintenance-hold ]; then
+    exit 1
+fi
+# The menu has already counted this boot. Reboot to retry while tries remain.
+# At zero, mark the entry bad so the menu falls back to the previous image.
+# Empty output means the entry is blessed or the menu would boot it again without a fallback.
+left=$(/usr/bin/nex-hostimage boot-tries 2> /dev/null || true)
+if [ -n "$left" ]; then
+    if [ "$left" -gt 0 ]; then
+        echo "nex-boot-check: $left boot tries left, rebooting to try again" >&2
+    else
+        timeout 60 /usr/bin/nex-hostimage bless bad
+    fi
+    systemctl --no-block reboot
+fi
+exit 1

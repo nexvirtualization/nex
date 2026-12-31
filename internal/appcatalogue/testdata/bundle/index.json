@@ -1,0 +1,58 @@
+{
+ "apps": [
+  {
+   "digest": "e80ceaf6e8a220f199e900fcb14dccda197b25b9f4f1e88ce936ec53551c2ef6",
+   "id": "demo-db",
+   "logo": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGM4EaABAAMkAUEdGZ/EAAAAAElFTkSuQmCC",
+   "logo_type": "image/png",
+   "manifest": "# Test fixture only: not a real catalogue package.\nname: Demo database \u2013 \u00fcn\u00efcode\nservices:\n  db:\n    image: registry.example.com/demo/db:2.1.0\n",
+   "screenshots": [],
+   "tested": false
+  },
+  {
+   "digest": "9f46c83d5e7500a84e4e4e6427e5da8b29ffde57aaa3b1d0dec0f7f97c58c129",
+   "id": "demo-web",
+   "logo": "PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxNiAxNiI+PHJlY3Qgd2lkdGg9IjE2IiBoZWlnaHQ9IjE2IiByeD0iMyIgZmlsbD0iIzI4NzhjOCIvPjwvc3ZnPgo=",
+   "logo_type": "image/svg+xml",
+   "manifest": "# Test fixture only: not a real catalogue package.\nname: Demo web\nsummary: A fixture package for the catalogue bundle tests.\nservices:\n  web:\n    image: registry.example.com/demo/web:1.0.0\n",
+   "screenshots": [
+    {
+     "path": "screenshots/1-home.png",
+     "sha256": "fcb09310fd611849858d7876cb81b1df51857563331922b6a3b83aa9e4831b90",
+     "size": 69
+    }
+   ],
+   "tested": true
+  }
+ ],
+ "commit": "0123456789abcdef0123456789abcdef01234567",
+ "created": "2026-11-13T00:00:00Z",
+ "format": 1,
+ "sets": [
+  {
+   "apps": [
+    "demo-web",
+    "demo-db"
+   ],
+   "folders": [
+    {
+     "apps": {
+      "demo-db": "FILES",
+      "demo-web": "FILES"
+     },
+     "id": "shared",
+     "label": "Shared files"
+    }
+   ],
+   "id": "demo",
+   "name": "Demo set",
+   "summary": "The web app with its database."
+  }
+ ],
+ "shelf": {
+  "apps": [
+   "demo-web"
+  ],
+  "title": "Start here"
+ }
+}

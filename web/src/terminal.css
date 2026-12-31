@@ -1,0 +1,9 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+.terminal-screen { height: clamp(280px, 55vh, 760px); overflow: hidden; border-radius: var(--radius-control); background: var(--console-bg); }
+.terminal-screen .xterm { height: 100%; padding: 6px; }
+/* Keep terminal text readable when CSP blocks xterm’s injected style elements. */
+.terminal-screen .xterm-rows { color: var(--on-topbar); font: 13px var(--font-mono); font-kerning: none; white-space: pre; pointer-events: none; }
+.terminal-screen .xterm-rows span { display: inline-block; height: 100%; vertical-align: top; }
+.terminal-screen:focus-within { outline: 2px solid var(--accent); outline-offset: 1px; }
+.terminal-screen[data-phase="idle"] { height: 0; visibility: hidden; }
+.console-page .terminal-screen:not([data-phase="idle"]) { flex: 1; height: auto; min-height: 180px; }

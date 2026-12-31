@@ -1,0 +1,29 @@
+services:
+  nex-000000000000_miniflux:
+    image: miniflux/miniflux:latest
+    environment:
+      DATABASE_URL: '********'
+      RUN_MIGRATIONS: '1'
+      CREATE_ADMIN: '1'
+      ADMIN_USERNAME: admin
+      ADMIN_PASSWORD: '********'
+      BASE_URL: https://feeds.example.test
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: any
+        delay: 5s
+    networks:
+      default:
+        aliases:
+          - miniflux
+      nex_apps:
+        aliases:
+          - miniflux
+networks:
+  default:
+    driver_opts:
+      encrypted: "true"
+  nex_apps:
+    external: true
+    name: nex-apps

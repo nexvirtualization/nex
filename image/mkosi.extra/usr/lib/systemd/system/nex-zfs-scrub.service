@@ -1,0 +1,17 @@
+[Unit]
+Description=Nex Core: scrub every healthy ZFS pool
+After=zfs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/nex/zfs-maintain scrub
+NoNewPrivileges=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectKernelLogs=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes

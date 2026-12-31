@@ -1,0 +1,3 @@
+# Ask every guest to shut down at once (above any guest count a host runs): a host reboot waits one 300 s budget, not one per
+# guest, and no guest is left queued without a shutdown request when that budget runs out. Every other value is Debian's.
+PARALLEL_SHUTDOWN=256

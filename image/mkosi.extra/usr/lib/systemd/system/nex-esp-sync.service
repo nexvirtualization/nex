@@ -1,0 +1,10 @@
+[Unit]
+Description=Converge the boot partitions of all disks
+After=nex-bless-boot.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/nex-hostimage esp-sync
+
+[Install]
+WantedBy=multi-user.target

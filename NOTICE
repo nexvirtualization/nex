@@ -1,0 +1,18 @@
+Nex Core and Nex Controller
+
+Original Nex source code, build scripts, and configuration are licensed under
+the GNU Affero General Public License version 3 only (AGPL-3.0-only).
+See LICENSE for the complete terms and docs/LICENSING.md for scope and delivery.
+
+Debian, Linux, QEMU, libvirt, firmware, fonts, and other third-party components
+remain under their respective licenses and copyrights. Nex does not relicense
+them or claim endorsement by their authors. Preserve their supplied notices.
+
+Original Nex-branded artwork is licensed under CC BY 4.0; see
+ARTWORK-LICENSE.md. The Nex, Nex Core, and Nex Controller names, logos, and
+related brand identifiers remain reserved by the Nex project. This does not
+restrict rights granted by the AGPL for covered software.
+
+Nex Controller's browser UI bundles third-party packages, including MIT-licensed
+Mantine and Recharts; see web/public/third-party-notices.txt and
+docs/LICENSING.md.

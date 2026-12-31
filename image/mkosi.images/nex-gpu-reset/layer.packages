@@ -1,0 +1,4 @@
+# Packages the nex-gpu-reset layer adds on top of the base (disjoint from ../../base.packages).
+# nex-vendor-reset-modules is not a Debian package: build-layer.sh packs the one kernel module that
+# scripts/build-vendor-reset-module.sh built and signed from the pinned upstream vendor-reset source (vendor-reset.pin).
+nex-vendor-reset-modules

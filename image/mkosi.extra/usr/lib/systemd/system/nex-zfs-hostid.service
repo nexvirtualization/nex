@@ -1,0 +1,14 @@
+[Unit]
+Description=Nex Core: generate persistent OpenZFS hostid
+# /etc/hostid is omitted from the image for reproducibility; create a unique one per host before ZFS loads.
+DefaultDependencies=no
+ConditionPathExists=!/etc/hostid
+After=local-fs-pre.target
+Before=zfs-load-module.service zfs-import-cache.service zfs-import.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/zgenhostid
+
+[Install]
+WantedBy=sysinit.target

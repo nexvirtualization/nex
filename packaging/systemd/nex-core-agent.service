@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[Unit]
+Description=Nex Core management agent (development)
+After=network-online.target time-sync.target libvirtd.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+StateDirectory=nex/agent
+StateDirectoryMode=0700
+UMask=0077
+# The backup credential receipt key is sealed with systemd-creds; make sure the host key exists (runs unsandboxed).
+ExecStartPre=+-/usr/bin/systemd-creds setup
+ExecStartPre=/bin/mkdir -p /var/lib/libvirt/images
+ExecStartPre=/bin/chmod 0711 /var/lib/libvirt/images
+# Unsandboxed, so ReadWritePaths below finds the mount root that ProtectSystem=strict would hide.
+ExecStartPre=+/usr/bin/install -d -m 0711 /var/lib/nex/storage /var/lib/libvirt/swtpm
+ExecStartPre=+/usr/bin/install -d -m 0700 /run/nex/tpm
+ExecStart=/usr/local/lib/nex/nex-core-agent run --state-dir /var/lib/nex/agent --heartbeat 10s --probe-interval 10s --probe-timeout 3s
+# Restart=always, not on-failure: a management-network change arms a rollback that only
+# runs when this service is running again, so a clean exit (an exit 0, a killed process
+# reaped as success) must not leave the host on an unconfirmed network with nothing armed.
+# `systemctl stop` and a package upgrade still stop the unit; only an exit does not.
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+# The QEMU access probe intentionally drops to libvirt-qemu with runuser.
+# Keep only the capability needed for that UID transition.
+AmbientCapabilities=CAP_SETUID
+ProtectSystem=strict
+ReadWritePaths=-/var/lib/libvirt/images
+ReadWritePaths=-/etc/network
+# Core requests host-visible repository mounts through system-manager-owned .mount units;
+# the agent must never rely on mounts made inside this service's private namespace.
+ReadWritePaths=-/var/lib/nex/storage
+# TPM containers: the scratch and state mountpoints Core makes before mounting them in the host namespace.
+ReadWritePaths=-/run/nex/tpm
+ReadWritePaths=-/var/lib/libvirt/swtpm
+ReadWritePaths=-/var/lib/nex/agent/storage-credentials
+ReadWritePaths=-/etc/systemd/system
+# Debian open-iscsi persists Nex-owned node records here and serializes iscsiadm updates.
+ReadWritePaths=-/var/lib/iscsi
+ReadWritePaths=-/run/lock/iscsi
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+# AF_PACKET: cluster VLAN uplink detection sends and hears raw probe frames on host NICs.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_PACKET
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,2 @@
+[{"id": "demo", "name": "Demo set", "summary": "The web app with its database.", "apps": ["demo-web", "demo-db"],
+  "folders": [{"id": "shared", "label": "Shared files", "apps": {"demo-web": "FILES", "demo-db": "FILES"}}]}]

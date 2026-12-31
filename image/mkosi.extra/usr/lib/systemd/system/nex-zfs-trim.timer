@@ -1,0 +1,8 @@
+[Unit]
+Description=Nex Core: monthly ZFS trim
+# Debian starts this from /etc/cron.d/zfsutils-linux, but the image has no cron.
+# Not persistent: a missed TRIM waits for next month instead of colliding with a catch-up scrub after boot.
+
+[Timer]
+OnCalendar=Sun *-*-01..07 00:24:00
+RandomizedDelaySec=1h

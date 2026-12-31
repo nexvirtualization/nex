@@ -1,0 +1,16 @@
+enable nex-firstboot.service
+enable nex-boot-check.service
+enable nex-esp-sync.service
+enable nex-bless-boot.service
+# Network configuration is ifupdown's (written by Core); networkd would only add a wait-online stall.
+disable systemd-networkd.service
+disable systemd-networkd.socket
+disable systemd-networkd-wait-online.service
+# Core enables the TLS socket itself once the cluster CA has issued this host's libvirt certificate.
+disable libvirtd-tls.socket
+enable nex-update-reconcile.service
+enable nex-console.service
+# Docker runs only on a host whose applications switch is on: Core starts it (and starts it again after a reboot).
+disable docker.service
+disable docker.socket
+disable containerd.service

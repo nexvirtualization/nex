@@ -1,0 +1,12 @@
+{
+  "name": "nex-gpu-reset",
+  "units_enable": [],
+  "units_never_enable": [],
+  "provides": ["gpu-reset"],
+  "modules": ["vendor_reset"],
+  "busy_units": [],
+  "busy_commands": [],
+  "depmod": true,
+  "allow_var": [],
+  "allow_collisions": []
+}

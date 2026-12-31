@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[Unit]
+Description=Nex Controller update request
+[Path]
+PathExists=/var/lib/nex-controller/update-request.json
+Unit=nex-controller-update.service
+[Install]
+WantedBy=multi-user.target

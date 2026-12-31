@@ -1,0 +1,200 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+/* The card keeps its cluster's own colours in light and dark mode. */
+.cluster-card {
+  display: grid;
+  grid-template-columns: minmax(190px, 250px) minmax(0, 1fr);
+  align-items: center;
+  gap: clamp(16px, 3vw, 40px);
+  padding: clamp(16px, 2vw, 26px);
+  border-radius: 14px;
+  background: var(--ground);
+  color: var(--ink);
+}
+
+.cluster-crest {
+  display: block;
+  width: 100%;
+}
+
+.cluster-card-body {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+}
+
+.cluster-card header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  padding-bottom: 12px;
+  border-bottom: 2px solid var(--metal);
+}
+
+.cluster-card h2 {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-family: "Nex Rounded", sans-serif;
+  font-size: clamp(1.75rem, 3vw, 2.5rem);
+  font-weight: 850;
+  line-height: 1.05;
+  letter-spacing: -0.02em;
+}
+
+.cluster-card header p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+.cluster-card header p[data-attention] {
+  color: var(--accent);
+}
+
+.cluster-card-share {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 38px;
+  margin-left: auto;
+  padding: 5px 14px;
+  border: 1px solid var(--metal);
+  border-radius: 7px;
+  background: var(--raised);
+  color: var(--ink);
+  font: inherit;
+  font-size: 0.8125rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.cluster-card-share:hover {
+  background: var(--metal);
+  color: var(--ground);
+}
+
+.cluster-card-share:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+
+.cluster-card dl {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 350px), 1fr));
+  gap: 8px 32px;
+  margin: 0;
+  font-family: "Nex Mono", monospace;
+  font-size: 0.875rem;
+}
+
+.cluster-card dl > div {
+  display: grid;
+  grid-template-columns: 84px minmax(0, 1fr);
+  gap: 12px;
+}
+
+.cluster-card dl > div:is(:first-child, :last-child) {
+  grid-column: 1 / -1;
+}
+
+.cluster-card dt {
+  color: var(--muted);
+}
+
+.cluster-card dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.cluster-card-guests {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+}
+
+.cluster-card-guests span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cluster-card-guests img {
+  width: 20px;
+  height: 20px;
+  object-fit: contain;
+}
+
+.cluster-share {
+  display: grid;
+  gap: 14px;
+}
+
+.cluster-share-preview {
+  display: grid;
+  align-items: center;
+  border-radius: 10px;
+  background: var(--nex-surface-subtle);
+  overflow: auto;
+}
+
+.cluster-share-preview canvas {
+  display: block;
+  width: 100%;
+  border-radius: 10px;
+}
+
+.cluster-share-preview canvas[data-format="sticker"] {
+  width: min(340px, 80%);
+  margin: 16px auto;
+}
+
+.cluster-share-preview pre {
+  margin: 0;
+  padding: 18px;
+  font-family: "Nex Mono", monospace;
+  font-size: 0.8125rem;
+  line-height: 1.35;
+}
+
+.cluster-share-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.cluster-share-actions [role="status"] {
+  flex: 1;
+  color: var(--nex-text-muted);
+  font-size: 0.8125rem;
+}
+
+@media (max-width: 760px) {
+  .cluster-card {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .cluster-crest {
+    max-width: 190px;
+    margin-inline: auto;
+  }
+
+  .cluster-card-share {
+    min-height: 44px;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .cluster-crest g {
+    animation: cluster-crest-set 380ms cubic-bezier(0.2, 0.9, 0.3, 1.2) backwards;
+    animation-delay: calc(var(--step) * 60ms);
+    transform-box: fill-box;
+    transform-origin: center;
+  }
+}
+
+@keyframes cluster-crest-set {
+  from { opacity: 0; transform: scale(0.4) rotate(-20deg); }
+}

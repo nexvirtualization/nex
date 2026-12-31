@@ -1,0 +1,11 @@
+[Unit]
+Description=Restore Nex Core private networks before guests
+Requires=nex-state-guard.service
+Wants=network-online.target
+After=nex-state-guard.service network-online.target
+Before=libvirtd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/nex/nex-core-local private-network-restore

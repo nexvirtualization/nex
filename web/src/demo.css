@@ -1,0 +1,35 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+.public-demo body {
+  display: flex;
+  flex-direction: column;
+  min-height: 100dvh;
+}
+.public-demo #root {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+.demo-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 16px;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--nex-border, #e9eef9);
+  background: var(--nex-surface, #ffffff);
+  color: var(--nex-text-muted, #5a647a);
+  font-size: 12px;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+}
+.demo-banner strong {
+  color: var(--nex-text, #1e2436);
+}
+.demo-banner a {
+  margin-left: auto;
+  color: var(--mantine-color-nexBlue-light-color, #3b5bdb);
+  text-decoration: none;
+  font-weight: 600;
+}
+.demo-banner a:hover {
+  text-decoration: underline;
+}

@@ -1,0 +1,5 @@
+{
+  "typeCheckingMode": "standard",
+  "extraPaths": ["tests", "tests/integration", "scripts"],
+  "exclude": ["**/node_modules", "**/__pycache__", ".cache", "web/dist"]
+}

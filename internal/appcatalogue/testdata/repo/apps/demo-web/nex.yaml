@@ -1,0 +1,6 @@
+# Test fixture only: not a real catalogue package.
+name: Demo web
+summary: A fixture package for the catalogue bundle tests.
+services:
+  web:
+    image: registry.example.com/demo/web:1.0.0

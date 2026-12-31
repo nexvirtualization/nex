@@ -1,0 +1,7 @@
+[Unit]
+Description=Nex applications (Docker Engine and its containers)
+
+[Slice]
+# Applications may use at most three quarters of the host's memory: under pressure the kernel reclaims or kills in here,
+# not a VM's QEMU process (machine.slice). /etc/docker/daemon.json makes this the containers' cgroup parent.
+MemoryMax=75%

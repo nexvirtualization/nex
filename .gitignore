@@ -1,0 +1,20 @@
+.cache/
+dist/
+__pycache__/
+*.pyc
+node_modules/
+
+# Go vendor tree (regenerated via go mod vendor in scripts/build-source.py)
+vendor/
+
+# Editor / OS junk
+*.orig
+*~
+.DS_Store
+.claude/
+
+# mkosi image build output (image/build.sh)
+image/out/
+
+# Core dumps from crashed test or tool runs
+/core.[0-9]*

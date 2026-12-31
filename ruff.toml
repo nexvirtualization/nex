@@ -1,0 +1,14 @@
+# Lint rules for Nex's Python build scripts, appliance helpers and tests.
+target-version = "py311"
+extend-exclude = [".cache"]
+
+[lint]
+select = ["E4", "E7", "E9", "F", "B", "I", "UP"]
+ignore = [
+    "B905",   # zip() without strict= is intentional where lengths differ
+    "E701",   # compact one-line statements are the house style in test scripts
+    "E702",
+    "E731",   # small named lambdas are used deliberately
+    "E741",
+    "UP031",  # printf-style formatting is used deliberately in templates
+]

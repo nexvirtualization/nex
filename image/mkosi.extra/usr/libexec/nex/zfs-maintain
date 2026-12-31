@@ -1,0 +1,98 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-only
+# Run by nex-zfs-scrub.service and nex-zfs-trim.service to scrub or TRIM healthy ZFS pools
+# sequentially (one pool at a time), skipping degraded pools, opted-out pools, and pools with
+# an active scan.
+set -eu
+
+[ "$#" -eq 1 ] || { echo "usage: $0 scrub|trim" >&2; exit 2; }
+action=$1
+case "$action" in
+    scrub|trim) ;;
+    *) echo "usage: $0 scrub|trim" >&2; exit 2 ;;
+esac
+
+[ -d "${NEX_ZFS_SYSFS:-/sys/module/zfs}" ] || exit 0
+command -v zpool >/dev/null 2>&1 || exit 0
+
+tab=$(printf '\t')
+
+is_nvme_device() {
+    nvme_dev=$1
+    nvme_tran=$(lsblk -dn -o TRAN -- "$nvme_dev" </dev/null 2>/dev/null || true)
+    if [ -z "$nvme_tran" ]; then
+        nvme_pk=$(lsblk -dn -o PKNAME -- "$nvme_dev" </dev/null 2>/dev/null || true)
+        case "$nvme_pk" in
+            ""|*/*|*[[:space:]]*) return 1 ;;
+        esac
+        nvme_tran=$(lsblk -dn -o TRAN -- "/dev/$nvme_pk" </dev/null 2>/dev/null || true)
+    fi
+    [ "$nvme_tran" = nvme ]
+}
+
+pool_is_all_nvme() {
+    nvme_pool=$1
+    command -v lsblk >/dev/null 2>&1 || return 1
+    nvme_vdevs=$(zpool list -H -v -P -- "$nvme_pool" </dev/null 2>/dev/null) || return 1
+    [ -n "$nvme_vdevs" ] || return 1
+    printf '%s\n' "$nvme_vdevs" | {
+        nvme_found=0
+        while IFS= read -r nvme_line; do
+            nvme_trimmed=${nvme_line#"${nvme_line%%[![:space:]]*}"}
+            nvme_dev=${nvme_trimmed%%"$tab"*}
+            case "$nvme_dev" in
+                /*)
+                    nvme_found=1
+                    is_nvme_device "$nvme_dev" || exit 1
+                    ;;
+            esac
+        done
+        [ "$nvme_found" -eq 1 ]
+    }
+}
+
+pools=$(zpool list -H -o health,name) || exit 1
+[ -n "$pools" ] || exit 0
+
+printf '%s\n' "$pools" | {
+    status=0
+    while IFS="$tab" read -r health pool; do
+        [ "$health" = ONLINE ] && [ -n "$pool" ] || continue
+        case "$action" in
+            scrub)
+                prop=$(zfs get -H -o value -- org.debian:periodic-scrub "$pool" </dev/null 2>/dev/null || true)
+                case "$prop" in
+                    disable|off) continue ;;
+                esac
+                if ! pool_status=$(zpool status -- "$pool" </dev/null); then
+                    status=1
+                    continue
+                fi
+                case "$pool_status" in
+                    *"scrub in progress"*|*"resilver in progress"*) continue ;;
+                esac
+                zpool scrub -w -- "$pool" </dev/null || status=1
+                ;;
+            trim)
+                autotrim=$(zpool get -H -o value -- autotrim "$pool" </dev/null 2>/dev/null || true)
+                [ "$autotrim" = on ] && continue
+                prop=$(zfs get -H -o value -- org.debian:periodic-trim "$pool" </dev/null 2>/dev/null || true)
+                case "$prop" in
+                    disable|off) continue ;;
+                esac
+                if ! pool_status=$(zpool status -t -- "$pool" </dev/null); then
+                    status=1
+                    continue
+                fi
+                case "$pool_status" in
+                    *"scrub in progress"*|*"resilver in progress"*|*"(trimming)"*) continue ;;
+                esac
+                if [ "$prop" != enable ]; then
+                    pool_is_all_nvme "$pool" || continue
+                fi
+                zpool trim -w -- "$pool" </dev/null || status=1
+                ;;
+        esac
+    done
+    exit "$status"
+}

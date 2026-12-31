@@ -1,0 +1,13 @@
+{
+  "name": "nex-cluster",
+  "units_enable": [],
+  "units_never_enable": [],
+  "provides": ["sanlock"],
+  "modules": [],
+  "busy_units": ["sanlock.service", "wdmd.service", "lvmlockd.service", "multipathd.service"],
+  "busy_commands": [],
+  "depmod": false,
+  "require_versions": {},
+  "allow_var": [],
+  "allow_collisions": []
+}

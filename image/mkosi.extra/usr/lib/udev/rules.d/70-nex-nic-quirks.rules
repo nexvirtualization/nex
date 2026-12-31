@@ -1,0 +1,7 @@
+# Per-driver NIC workarounds. A udev rule rather than a .link file: systemd applies only the first .link that
+# matches a device, and the installer's per-NIC /etc/systemd/network/10-nexN.link (MAC match, rename) would shadow it.
+#
+# e1000e (I217/I218/I219): "Detected Hardware Unit Hang" under TSO/GSO/GRO offload.
+ACTION=="add", SUBSYSTEM=="net", DRIVERS=="e1000e", RUN+="/usr/sbin/ethtool -K $name tso off gso off gro off"
+# igc (I225/I226): link drops with Energy Efficient Ethernet.
+ACTION=="add", SUBSYSTEM=="net", DRIVERS=="igc", RUN+="/usr/sbin/ethtool --set-eee $name eee off"
