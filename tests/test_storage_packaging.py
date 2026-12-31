@@ -245,7 +245,8 @@ sys.exit(code)
                         script = base / Path(argument).name
                         script.write_text((layer / argument.lstrip("/")).read_text())
                         command[i] = str(script)
-                result = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=10)
+                # Each modeled command is a new process, so a busy machine needs longer than the virtual deadline.
+                result = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=60)
                 if result.returncode != 0:
                     break
             return result, json.loads(state.read_text())
@@ -352,38 +353,34 @@ class NFSLockspaceShutdownTests(unittest.TestCase):
             state = base / "state.json"
             state.write_text(json.dumps({"spaces": lockspaces, "clock": 0, "events": [], "running": running}))
             (base / "sanlock.py").write_text("""
-import errno, json, os, signal, time
+import atexit, errno, json, os, signal, time
 from pathlib import Path
 path = Path(os.environ["NEX_SANLOCK_TEST_STATE"])
+# A drain takes hundreds of virtual steps; writing each one to a busy disk can outlast the real timeout.
+state = json.loads(path.read_text())
+atexit.register(lambda: path.write_text(json.dumps(state)))
 class SanlockException(Exception):
     pass
-def load():
-    return json.loads(path.read_text())
-def save(state):
-    path.write_text(json.dumps(state))
 def monotonic():
-    return load()["clock"]
+    return state["clock"]
 def sleep(seconds):
-    state = load()
     state["clock"] += seconds
     for space in state["spaces"]:
         if space.get("release_at", float("inf")) <= state["clock"]:
             space["release_pending"] = False
         if space.get("leave_at", float("inf")) <= state["clock"]:
             space["joined"] = False
-    save(state)
 time.monotonic = monotonic
 time.sleep = sleep
 def get_lockspaces():
-    if not load()["running"]:
+    if not state["running"]:
         raise SanlockException(errno.ECONNREFUSED, "Sanlock get lockspaces failure", os.strerror(errno.ECONNREFUSED))
     return [{"lockspace": s["name"].encode(), "host_id": s["host_id"], "path": s["path"], "offset": 0, "flags": 0}
-            for s in load()["spaces"] if s["joined"]]
+            for s in state["spaces"] if s["joined"]]
 def find(state, lockspace, host_id, lease_path, offset):
     return next(s for s in state["spaces"]
                 if (s["name"].encode(), s["host_id"], s["path"], 0) == (lockspace, host_id, lease_path, offset))
 def rem_lockspace(lockspace, host_id, lease_path, offset=0, wait=True, unused=False):
-    state = load()
     space = find(state, lockspace, host_id, lease_path, offset)
     space["calls"] = space.get("calls", 0) + 1
     state["events"].append(["remove", space["name"], state["clock"]])
@@ -393,7 +390,6 @@ def rem_lockspace(lockspace, host_id, lease_path, offset=0, wait=True, unused=Fa
     if not code and "leave_at" in space:
         code = errno.EINPROGRESS
     if code:
-        save(state)
         raise SanlockException(code, "Sanlock lockspace remove failure", os.strerror(code))
     if space["holder"]:
         if space.get("holder_pid"):
@@ -401,17 +397,14 @@ def rem_lockspace(lockspace, host_id, lease_path, offset=0, wait=True, unused=Fa
         space["holder"] = False
         space["holder_killed"] = True
     space["leave_at"] = state["clock"] + space.get("leave_delay", 0.4)
-    save(state)
     if wait:
         sleep(space.get("leave_delay", 0.4))
 def inq_lockspace(lockspace, host_id, lease_path, offset=0, wait=False):
-    state = load()
     space = find(state, lockspace, host_id, lease_path, offset)
     space["inquiries"] = space.get("inquiries", 0) + 1
-    save(state)
     if wait and "leave_at" in space:
         sleep(max(0, space["leave_at"] - state["clock"]))
-        space = find(load(), lockspace, host_id, lease_path, offset)
+        space = find(state, lockspace, host_id, lease_path, offset)
     return False if not space["joined"] else None if "leave_at" in space else True
 """)
             environment = {**os.environ, "PYTHONPATH": str(base), "NEX_SANLOCK_TEST_STATE": str(state)}
