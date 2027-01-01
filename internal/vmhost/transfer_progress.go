@@ -5,10 +5,12 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"math"
 	"os"
 	"regexp"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nexvirtualization/nex/internal/protocol"
@@ -17,20 +19,23 @@ import (
 // TransferProgress observes the stages and bytes moved by one backup or restore run on this host. It is
 // never persisted. A nil tracker ignores everything, so code run without one is unchanged.
 type TransferProgress struct {
-	mu        sync.Mutex
-	now       func() time.Time
-	operation string
-	phase     string
-	stage     string
-	done      int64
-	total     int64
-	updated   time.Time // last activity or start of the phase or stage
-	filled    time.Time // when done reached total
-	sampled   int64     // done at the last rate sample
-	sampledAt time.Time
-	rate      float64
-	step      progressStep
-	percent   float64 // of the whole run; never goes back
+	mu           sync.Mutex
+	now          func() time.Time
+	operation    string
+	phase        string
+	stage        string
+	done         int64
+	total        int64
+	updated      time.Time // last activity or start of the phase or stage
+	counted      time.Time // last count change, independent of request activity
+	sampled      int64     // done at the last rate sample
+	sampledAt    time.Time
+	rate         float64
+	started      time.Time
+	elapsed      map[string]time.Duration
+	verification *TransferProgress // local read-back while the main counter follows Drive
+	step         progressStep
+	percent      float64 // of the whole run; never goes back
 }
 
 // progressStep is the part of a run's percentage its current work fills.
@@ -40,7 +45,7 @@ type progressStep struct {
 }
 
 func NewTransferProgress(operationID string) *TransferProgress {
-	return &TransferProgress{operation: operationID, now: time.Now}
+	return &TransferProgress{operation: operationID, now: time.Now, elapsed: make(map[string]time.Duration)}
 }
 
 type transferProgressKey struct{}
@@ -95,13 +100,69 @@ func (p *TransferProgress) begin(phase, stage string, done, total int64) {
 	if total > 0 {
 		done = min(done, total)
 	}
+	now := p.now()
+	if p.phase != "" {
+		p.elapsed[p.phase] = p.duration(p.phase, now)
+	}
+	p.started = now
 	p.phase, p.stage, p.total, p.done = phase, stage, total, min(done, 1<<50)
 	if total == 0 {
 		p.rate = 0
 	} // Otherwise the last rate stands until this phase has its own.
-	p.updated = p.now()
-	p.filled = p.updated
+	p.updated = now
+	p.counted = p.updated
 	p.sampled, p.sampledAt = p.done, p.updated
+}
+
+func (p *TransferProgress) duration(phase string, now time.Time) time.Duration {
+	d := p.elapsed[phase]
+	if p.phase == phase {
+		if p.total > 0 && p.done == p.total {
+			now = p.counted
+		}
+		d += now.Sub(p.started)
+	}
+	return d
+}
+
+func (p *TransferProgress) beginVerifiedUpload(size int64) *TransferProgress {
+	if p == nil {
+		return nil
+	}
+	p.Begin(protocol.BackupProgressUpload, 0, size)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.rate = 0
+	v := NewTransferProgress(p.operation)
+	v.now = p.now
+	v.Begin(protocol.BackupProgressVerify, 0, size)
+	p.verification = v
+	return v
+}
+
+func (p *TransferProgress) finishVerification() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	v := p.verification
+	if v == nil {
+		return
+	}
+	v.mu.Lock()
+	phase := v.phase
+	elapsed := v.duration(phase, p.now())
+	done := v.done
+	updated := v.updated
+	v.mu.Unlock()
+	p.elapsed[phase] += elapsed
+	p.step.moved += done
+	p.updatePercent(0)
+	if updated.After(p.updated) {
+		p.updated = updated
+	}
+	p.verification = nil
 }
 
 // Add counts n more bytes of the current phase.
@@ -126,14 +187,8 @@ func (p *TransferProgress) set(done int64) {
 	}
 	now := p.now()
 	p.step.moved += done - p.done
-	p.done, p.updated, p.filled = done, now, now
-	moved, of := p.step.moved, p.step.bytes
-	if of <= 0 {
-		moved, of = p.done, p.total
-	}
-	if of > 0 {
-		p.percent = max(p.percent, p.step.from+(p.step.to-p.step.from)*min(1, float64(moved)/float64(of)))
-	}
+	p.done, p.updated, p.counted = done, now, now
+	p.updatePercent(0)
 	elapsed := now.Sub(p.sampledAt)
 	if elapsed < time.Second {
 		return
@@ -145,6 +200,16 @@ func (p *TransferProgress) set(done int64) {
 		p.rate = p.rate*0.6 + instant*0.4
 	}
 	p.sampled, p.sampledAt = p.done, now
+}
+
+func (p *TransferProgress) updatePercent(extra int64) {
+	moved, of := p.step.moved+extra, p.step.bytes
+	if of <= 0 {
+		moved, of = p.done, p.total
+	}
+	if of > 0 {
+		p.percent = max(p.percent, p.step.from+(p.step.to-p.step.from)*min(1, float64(moved)/float64(of)))
+	}
 }
 
 // span maps a percentage onto the next size bytes of the current phase.
@@ -175,6 +240,17 @@ func (p *TransferProgress) alive() {
 	}
 }
 
+func (p *TransferProgress) aliveAt(now time.Time) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.phase != "" && now.After(p.updated) {
+		p.updated = now
+	}
+}
+
 // fullPhaseGrace is how long a phase may show its whole total before it counts as unmeasured.
 const fullPhaseGrace = 2 * time.Second
 
@@ -190,20 +266,46 @@ func (p *TransferProgress) Snapshot() (protocol.BackupProgress, bool) {
 	if p.phase == "" {
 		return protocol.BackupProgress{}, false
 	}
+	now := p.now()
 	rate := min(int64(p.rate), 1<<50)
-	if p.now().Sub(p.updated) > 10*time.Second {
+	// A live request or a simultaneous verification need not mean Drive
+	// confirmed any more bytes.
+	last := p.updated
+	if p.phase == protocol.BackupProgressUpload {
+		last = p.counted
+	}
+	if now.Sub(last) > 10*time.Second {
 		rate = 0
 	}
 	total := p.total
-	if p.done == total && p.now().Sub(p.filled) > fullPhaseGrace {
+	if p.done == total && now.Sub(p.counted) > fullPhaseGrace {
 		total, rate = 0, 0
 	}
+	sample := protocol.BackupProgress{OperationID: p.operation, Phase: p.phase, Stage: p.stage, DoneBytes: p.done, TotalBytes: total,
+		BytesPerSecond: rate, ObservedAt: p.updated.UTC()}
+	verify := p.duration(protocol.BackupProgressVerify, now)
+	if v := p.verification; v != nil {
+		other, _ := v.Snapshot()
+		p.updatePercent(other.DoneBytes)
+		verify += time.Duration(other.VerifySeconds) * time.Second
+		if p.done == p.total {
+			sample = other
+		} else {
+			sample.Verifying = true
+			if other.ObservedAt.After(sample.ObservedAt) {
+				sample.ObservedAt = other.ObservedAt
+			}
+		}
+	}
+	sample.CaptureSeconds = int64(p.duration(protocol.BackupProgressCapture, now) / time.Second)
+	sample.VerifySeconds = int64(verify / time.Second)
+	sample.UploadSeconds = int64(p.duration(protocol.BackupProgressUpload, now) / time.Second)
 	percent := 0
 	if p.step.to > 0 {
 		percent = max(1, min(99, int(p.percent))) // an unfinished run is never at 100
 	}
-	return protocol.BackupProgress{OperationID: p.operation, Phase: p.phase, Stage: p.stage, Percent: percent, DoneBytes: p.done, TotalBytes: total,
-		BytesPerSecond: rate, ObservedAt: p.updated.UTC()}, true
+	sample.Percent = percent
+	return sample, true
 }
 
 // Reader counts what is read through r as bytes of the current phase.
@@ -222,6 +324,39 @@ type progressReader struct {
 func (r progressReader) Read(b []byte) (int, error) {
 	n, err := r.r.Read(b)
 	r.p.Add(int64(n))
+	return n, err
+}
+
+const uploadAliveInterval = time.Second
+
+// UploadReader keeps a long request active. Only the repository's acknowledgement advances done.
+func (p *TransferProgress) UploadReader(r io.ReaderAt) io.ReaderAt {
+	if p == nil {
+		return r
+	}
+	u := &uploadReader{ReaderAt: r, p: p}
+	u.lastAlive.Store(math.MinInt64)
+	return u
+}
+
+type uploadReader struct {
+	io.ReaderAt
+	p         *TransferProgress
+	lastAlive atomic.Int64 // UnixNano of the last alive update, or math.MinInt64 before the first read
+}
+
+func (r *uploadReader) ReadAt(b []byte, offset int64) (int, error) {
+	n, err := r.ReaderAt.ReadAt(b, offset)
+	if n > 0 {
+		now := r.p.now()
+		ns := now.UnixNano()
+		last := r.lastAlive.Load()
+		if last == math.MinInt64 || ns < last || ns-last >= int64(uploadAliveInterval) {
+			if r.lastAlive.CompareAndSwap(last, ns) {
+				r.p.aliveAt(now)
+			}
+		}
+	}
 	return n, err
 }
 

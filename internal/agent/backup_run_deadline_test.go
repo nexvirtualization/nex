@@ -242,8 +242,8 @@ func TestHostCancelsAStalledBackupAndRecordsItAsStalled(t *testing.T) {
 	}{
 		{"hung", `exec sleep 60`, true},
 		// The source disk read at 2.7 MB/s, so its 16 MiB take two stall windows.
-		{"moving", `exec ` + nbd + ` --object throttle-group,id=slow,x-bps-read=2700000 -k "$5" --pid-file "$7" -r --image-opts \
-	driver=throttle,throttle-group=slow,file.driver=qcow2,file.file.driver=file,file.file.filename="$8"`, false},
+		{"moving", `exec ` + nbd + ` --object throttle-group,id=slow,x-bps-read=2700000 "$2" -k "$6" --pid-file "$8" -r --image-opts \
+	driver=throttle,throttle-group=slow,file.driver=qcow2,file.file.driver=file,file.file.filename="$9"`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := seedBackupMaster(t)
@@ -545,6 +545,9 @@ func TestMemberProgressReachesTheMasterRunPage(t *testing.T) {
 		t.Fatalf("a member with no moving backup sent a report: %v", err)
 	}
 	ctx, untrack := withBackupProgress(context.Background(), "schedule-1")
+	transfer, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	defer registerBackupTransfer(member, "schedule-1", transfer, cancel)()
 	vmhost.TransferProgressFrom(ctx).Begin(protocol.BackupProgressCapture, 4<<20, 8<<20)
 	err := ReportClusterBackupProgress(context.Background(), member)
 	samples := hostBackupProgress(member, protocol.ClusterMembership{ClusterID: master.State.ClusterID})
@@ -552,7 +555,7 @@ func TestMemberProgressReachesTheMasterRunPage(t *testing.T) {
 	if err == nil {
 		t.Fatal("a member with a moving backup sent no report")
 	}
-	if len(samples) != 1 || samples[0].Phase != protocol.BackupProgressCapture || samples[0].DoneBytes != 4<<20 || samples[0].TotalBytes != 8<<20 {
+	if len(samples) != 1 || samples[0].CancelHostID != "member-1" || samples[0].Phase != protocol.BackupProgressCapture || samples[0].DoneBytes != 4<<20 || samples[0].TotalBytes != 8<<20 {
 		t.Fatalf("member progress = %+v", samples)
 	}
 	lab.powerOn("master-1")
@@ -574,7 +577,12 @@ func TestMemberProgressReachesTheMasterRunPage(t *testing.T) {
 	if page := backupRunPageFor(t, master, ""); page.Progress != nil {
 		t.Fatalf("another host showed progress for the member's run: %+v", page.Progress)
 	}
-	if page := send(); len(page.Progress) != 1 || page.Progress[0].OperationID != "schedule-1" || page.Progress[0].DoneBytes != samples[0].DoneBytes {
+	samples[0].CancelHostID = "member-2"
+	if page := send(); page.Progress != nil {
+		t.Fatal("member advertised a different stop target")
+	}
+	samples[0].CancelHostID = "member-1"
+	if page := send(); len(page.Progress) != 1 || page.Progress[0].CancelHostID != "member-1" || page.Progress[0].OperationID != "schedule-1" || page.Progress[0].DoneBytes != samples[0].DoneBytes {
 		t.Fatalf("relayed progress = %+v", page.Progress)
 	}
 	settled := run("succeeded")

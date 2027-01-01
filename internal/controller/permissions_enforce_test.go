@@ -103,6 +103,7 @@ func TestPermissionEnforcement(t *testing.T) {
 		{"snapshot.delete", "POST /api/v1/vms/{id}/snapshots/delete", "/api/v1/vms/{vm}/snapshots/delete", `{}`},
 		{"snapshot.policy", "POST /api/v1/clusters/{id}/snapshot-policies", "/api/v1/clusters/{cluster}/snapshot-policies", `{}`},
 		{"backup.run", "POST /api/v1/vms/{id}/backup", "/api/v1/vms/{vm}/backup", `{"repository_id":"repository"}`},
+		{"backup.cancel", "POST /api/v1/hosts/{id}/backup-runs/{operation_id}/cancel", "/api/v1/hosts/{host}/backup-runs/run-1/cancel", `{}`},
 		{"inventory.read", "GET /api/v1/clusters/{id}/backup-workloads", "/api/v1/clusters/{cluster}/backup-workloads", ""},
 		{"inventory.read", "GET /api/v1/clusters/{id}/backup-activity", "/api/v1/clusters/{cluster}/backup-activity", ""},
 		{"backup.configure", "GET /api/v1/clusters/{id}/backup-catalog", "/api/v1/clusters/{cluster}/backup-catalog", ""},

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import type { BackupProgress } from "../backup-types";
+import { backupOutcome, type BackupProgress } from "../backup-types";
 import { convergenceLive } from "../cluster-convergence";
 import { unfinished } from "../dock";
 import { detachedDiskNote, taskTitle } from "../labels";
@@ -70,7 +70,7 @@ export function taskNotifications(
     const sample = liveIDs.has(op.host_id) && unfinished.has(op.status) ? backupProgress(op) : undefined;
     tasks.set(op.id, {
       id: op.id, title: taskTitle(op, data.vms), updatedAt: sample?.observed_at || op.updated_at,
-      status: op.status, host: hostNames.get(op.host_id), detail: op.error || detachedDiskNote(op),
+      status: backupOutcome(op).status, host: hostNames.get(op.host_id), detail: op.error || detachedDiskNote(op),
       meter: sample && {
         percent: sample.percent, done: sample.done_bytes, total: sample.total_bytes,
         bytesPerSecond: freshRate(sample.bytes_per_second, sample.observed_at, now),

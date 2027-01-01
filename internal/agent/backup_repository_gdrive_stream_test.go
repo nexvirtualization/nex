@@ -17,7 +17,7 @@ func TestDriveStreamPublishesOnlyVerifiedDisk(t *testing.T) {
 	const header = 64 << 10
 	payload := make([]byte, 8<<20+header)
 	payload[0], payload[len(payload)-1] = 1, 2
-	for _, fault := range []string{"resume", "no checksum", "capture", "full", "duplicate", "collision", "manifest"} {
+	for _, fault := range []string{"resume", "no checksum", "capture", "full", "duplicate", "collision", "manifest", "disk changed"} {
 		t.Run(fault, func(t *testing.T) {
 			r := newDriveTest(t)
 			b := r.backend
@@ -50,6 +50,11 @@ func TestDriveStreamPublishesOnlyVerifiedDisk(t *testing.T) {
 				staged = map[string]string{"vda.qcow2": writeS3Stage(t, payload)}
 			case "collision":
 				r.mustPublish(t, "point-1")
+			case "disk changed":
+				// Replace the uploaded image just as Core starts the manifest.
+				r.fake.inject(&fakeDriveFault{on: "start", skip: 1, times: 1, before: func() {
+					r.put(driveTestPoint+"/vda.qcow2", make([]byte, len(payload)))
+				}})
 			case "manifest":
 				r.fake.inject(&fakeDriveFault{on: "start", skip: 1, status: 400, body: badDriveRequest()})
 			}

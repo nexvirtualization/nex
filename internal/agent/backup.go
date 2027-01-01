@@ -2076,6 +2076,8 @@ func executeBackupNow(ctx context.Context, store *Store, cmd protocol.Command, o
 	defer snapshot.Close()
 	transfer, cancel := watchBackupDiskRoom(ctx, snapshot.Heads, time.Second, vmhost.BackupStagingAvailableBytes)
 	defer cancel(nil)
+	unregister := registerBackupTransfer(store, cmd.OperationID, transfer, cancel)
+	defer unregister()
 	manifest, streams, err := prepareSnapshotBackup(transfer, store, engine, backend, &run, snapshot)
 	if err != nil {
 		if cause := context.Cause(transfer); cause != nil {
@@ -2095,7 +2097,9 @@ func executeBackupNow(ctx context.Context, store *Store, cmd protocol.Command, o
 		drive.stagingRoot = stagingRoot
 		backend = drive
 	}
-	if _, err = backend.Publish(transfer, run.PointPath, manifest, files, streams...); err != nil {
+	_, err = backend.Publish(transfer, run.PointPath, manifest, files, streams...)
+	unregister()
+	if err != nil {
 		if cause := context.Cause(transfer); cause != nil {
 			err = errors.Join(cause, err)
 		}
@@ -2104,13 +2108,17 @@ func executeBackupNow(ctx context.Context, store *Store, cmd protocol.Command, o
 		if errors.Is(err, ErrBackupConflict) {
 			return failBackupRun(store, cmd, observed, err.Error()), nil
 		}
-		if _, filesystem := backend.(filesystemBackupStorage); filesystem && !errors.Is(err, vmhost.ErrBackupPublishUncertain) {
-			return failBackupRun(store, cmd, observed, err.Error()), nil
+		message := err.Error()
+		if context.Cause(transfer) == errBackupCancelled {
+			message = protocol.BackupCancelledMessage
 		}
-		if saveErr := saveBackupPublicationRun(store, cmd, run, observed, "needs_attention", err.Error()); saveErr != nil {
+		if _, filesystem := backend.(filesystemBackupStorage); filesystem && !errors.Is(err, vmhost.ErrBackupPublishUncertain) {
+			return failBackupRun(store, cmd, observed, message), nil
+		}
+		if saveErr := saveBackupPublicationRun(store, cmd, run, observed, "needs_attention", message); saveErr != nil {
 			return protocol.Result{OperationID: cmd.OperationID, Status: "needs_attention", Error: saveErr.Error(), ObservedAt: observed}, nil
 		}
-		return reconcilePublishedBackupNow(ctx, store, cmd, err.Error(), observed), nil
+		return reconcilePublishedBackupNow(ctx, store, cmd, message, observed), nil
 	}
 	if settled := settlePublishedBackupNow(ctx, store, backend, repo, run, cmd, observed); settled != nil {
 		return *settled, nil

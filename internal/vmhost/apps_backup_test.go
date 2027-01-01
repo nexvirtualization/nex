@@ -183,6 +183,18 @@ func TestAppFolderReadCountsFilesAndSkipsLinksAndSockets(t *testing.T) {
 	}
 }
 
+func TestAppFolderCancelWithinFile(t *testing.T) {
+	dir := appFolderTestVolumeDir(t, t.TempDir())
+	writeTestFiles(t, map[string]string{filepath.Join(dir, "data.db"): strings.Repeat("x", 1<<20)})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	w := &onHeader{entry: strings.Repeat("x", 128), change: cancel}
+	_, err := ReadAppFolder(ctx, AppFolderSource{Volume: appFolderTestVolume}, false, w)
+	if !errors.Is(err, context.Canceled) || w.Len() >= 1<<20 {
+		t.Fatalf("read %d bytes before cancellation: %v", w.Len(), err)
+	}
+}
+
 func TestAppFolderStoppedReadFailsWhenAFileShrinks(t *testing.T) {
 	dir := appFolderTestVolumeDir(t, t.TempDir())
 	file := filepath.Join(dir, "grow.db")

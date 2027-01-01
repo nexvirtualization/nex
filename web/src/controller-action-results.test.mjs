@@ -8,7 +8,7 @@ import { getDefaultZIndex, MantineContext } from "@mantine/core";
 import { bundleExports, fullAccess } from "./test-helpers.mjs";
 import { mountUI, uiNodes } from "./ui-state-test-helpers.mjs";
 
-const { AppsPage, TaskNotifications, AppShellLayout, VMInspectorDrawer, DeleteVMModal, ActivityPage, WorkloadsPage, appStatusInfo, nextMountVariable, mountsIssue } = await bundleExports(`
+const { AppsPage, TaskNotifications, AppShellLayout, VMInspectorDrawer, DeleteVMModal, ActivityPage, OverviewPage, WorkloadsPage, appStatusInfo, nextMountVariable, mountsIssue, useLiveBackupProgress } = await bundleExports(`
   export { AppsPage } from "./controller-ui/pages/apps/AppsPage";
   export { TaskNotifications } from "./controller-ui/TaskNotifications";
   export { AppShellLayout } from "./controller-ui/AppShellLayout";
@@ -16,8 +16,10 @@ const { AppsPage, TaskNotifications, AppShellLayout, VMInspectorDrawer, DeleteVM
   export { DeleteVMModal } from "./controller-ui/pages/vms/VMModals";
   export { WorkloadsPage } from "./controller-ui/pages/workloads/WorkloadsPage";
   export { ActivityPage } from "./controller-ui/pages/activity/ActivityPage";
+  export { OverviewPage } from "./controller-ui/pages/OverviewPage";
   export { appStatusInfo } from "./controller-ui/pages/workloads/workloads-model";
   export { nextMountVariable, mountsIssue } from "./controller-ui/pages/apps/AppInstallModal";
+  export { useLiveBackupProgress } from "./controller-ui/useLiveBackupProgress";
 `, "controller-action-results");
 
 globalThis.window = globalThis;
@@ -255,6 +257,7 @@ for (const found of [true, false]) {
 // Backups report a whole-run percentage. Restores measure the current transfer in bytes.
 for (const [kind, sample, percent] of [
   ["backup-now", { phase: "upload", percent: 44 }, 44],
+  ["backup-now", { phase: "upload", verifying: true, capture_seconds: 2880, verify_seconds: 34, upload_seconds: 34, percent: 65 }, 65],
   ["backup-restore-as-new", { phase: "download" }, 10],
 ]) {
   const observed_at = new Date().toISOString();
@@ -268,7 +271,7 @@ for (const [kind, sample, percent] of [
     observed_at: new Date(Date.now() + 850).toISOString() };
   document.visibilityState = "visible";
   const ctx = context({
-    api: async (path) => path.endsWith("/backup-runs") ? { items: [], progress: [{ ...progress, operation_id: backup.id }] } : {},
+    api: async (path) => path.endsWith("/backup-runs?limit=20") ? { items: [], progress: [{ ...progress, operation_id: backup.id }] } : {},
   });
   let hosts = [migrating], rerender;
   const operations = [op, backup];
@@ -288,6 +291,8 @@ for (const [kind, sample, percent] of [
   const shown = page.nodes().map((n) => [].concat(n.props.children ?? []).join(""));
   assert.ok(shown.some((s) => s.includes("143 MiB/s")), "the disk migration card");
   assert.ok(shown.includes("46 MiB/s · 384 Mbps"), "both units use the unrounded transfer speed");
+  assert.equal(shown.some(s => s.startsWith("Uploading and verifying · ")), !!sample.verifying);
+  assert.equal(shown.includes("Capture 48 min · Verify 34 s · Upload 34 s"), !!sample.verifying);
   assert.ok(shown.includes(`${percent}%`), `${kind} shows the percentage beside the title`);
   const fills = page.nodes().filter(n => n.props.className === "nex-transfer-fill");
   assert.deepEqual(fills.map(n => [n.props["aria-valuenow"], n.props.style.width]), [[percent, `${percent}%`], [50, "50%"]]);
@@ -300,11 +305,259 @@ for (const [kind, sample, percent] of [
   const stale = page.nodes().map((n) => [].concat(n.props.children ?? []).join(""));
   assert.ok(stale.includes(`${percent}%`), "the percentage stays in place when the host stops reporting");
   assert.equal(stale.some((s) => /iB\/s|Mbps/.test(s)), false, "no speed is shown as current");
+  assert.equal(stale.some(s => s.includes("Capture 48 min")), false, "no live timings on a stale host");
   assert.equal(page.nodes().filter(n => n.props["data-live"] === false).length, 2);
   assert.equal(page.nodes().filter((n) => n.props.label === "State unknown").length, 4, "both cards and both rows");
   assert.equal(page.nodes().some((n) => n.props.animated === true || n.props.label === "Running"), false);
   assert.equal(stale.filter((s) => s.startsWith("Last observation only;")).length, 2);
   assert.equal(stale.filter((s) => s.startsWith("Last known: ")).length, 2);
+  page.unmount();
+}
+
+// Stop targets the host and run in Core's live sample, even for adopted and scheduled tasks.
+{
+  const member = { ...host, id: "member", hostname: "executor" };
+  const now = new Date().toISOString();
+  const op = { id: "adopted", request_id: "adopt-outcome:member:source", kind: "backup-now",
+    vm_id: vm.id, host_id: host.id, status: "running", created_at: now, updated_at: now };
+  const operations = [op, ...["app-backup-now", "backup-restore-replace", "uncancellable", "stopping"].map(id =>
+    ({ ...op, id, request_id: id, kind: id.startsWith("backup-") || id.startsWith("app-") ? id : "backup-now" }))];
+  const items = [{ operation_id: "scheduled", kind: "backup-scheduled", vm_id: vm.id, status: "pending" }];
+  let progress = ["source", "scheduled", "older-page", ...operations.slice(1).map(o => o.id)].map(operation_id => ({
+    operation_id, phase: "capture", observed_at: now, done_bytes: 1,
+    cancel_host_id: operation_id === "uncancellable" ? undefined : member.id, cancelling: operation_id === "stopping",
+  }));
+  const calls = [];
+  let refuse = true;
+  const ctx = context({ api: async (path, method, body) => {
+    if (path.endsWith("/backup-runs?limit=20")) return { items, progress };
+    calls.push([path, method, body]);
+    if (refuse) throw new Error("Already publishing.");
+    return { operation_id: "source" };
+  } });
+  ctx.data = { ...ctx.data, operations, hosts: [host, member] };
+  const show = async (permissions, connection = "fresh", masterConnection = "fresh") => {
+    const page = mountUI(ActivityPage, {
+      ctx: { ...ctx, data: { ...ctx.data, hosts: [{ ...host, connection: masterConnection }, { ...member, connection }] },
+        access: { full_access: false, access: [{ scope: { cluster_id: cluster.id }, permissions }] } },
+      clusterID: cluster.id, searchQuery: "", routeParams: new URLSearchParams(), conditions: [],
+      onNotify() {}, onNavigate() {}, onClearConditions() {},
+    });
+    await page.settle();
+    const controls = page.nodes().filter(n => n.props.runID);
+    page.unmount();
+    return controls;
+  };
+  const allowed = ["inventory.read", "backup.cancel"];
+  assert.deepEqual(await show(["inventory.read", "backup.run"]), []);
+  assert.deepEqual(await show(allowed, "stale"), []);
+  const controls = await show(allowed);
+  assert.deepEqual(controls.map(n => n.props.runID).sort(), ["app-backup-now", "older-page", "scheduled", "source"]);
+  ctx.data.operations = [];
+  progress = progress.filter(p => p.operation_id === "scheduled");
+  assert.deepEqual((await show(allowed, "fresh", "stale")).map(n => n.props.runID), ["scheduled"]);
+  const control = controls.find(n => n.props.runID === "source");
+  const view = mountUI(control.type, control.props);
+  const modal = () => view.nodes().find(n => n.props.confirmLabel === "Stop backup");
+  view.nodes().find(n => text(n) === "Stop").props.onClick();
+  view.flush();
+  assert.equal(modal().props.opened, true);
+  assert.equal(calls.length, 0);
+  await modal().props.onConfirm();
+  view.flush();
+  assert.equal(modal().props.error, "Already publishing.");
+  refuse = false;
+  await modal().props.onConfirm();
+  view.flush();
+  assert.deepEqual(calls, Array(2).fill(["hosts/member/backup-runs/source/cancel", "POST", {}]));
+  assert.ok(has(view, "Stopping…"));
+  view.unmount();
+}
+
+// A scoped inventory.read-only account still sees a live scheduled backup without host IDs, with no Stop button.
+{
+  const now = new Date().toISOString();
+  document.visibilityState = "visible";
+  const items = [{ operation_id: "sched-scoped", kind: "backup-scheduled", vm_id: vm.id, status: "pending", updated_at: now }];
+  const progress = [{ operation_id: "sched-scoped", phase: "upload", done_bytes: 512, total_bytes: 1024, bytes_per_second: 48e6, observed_at: now }];
+  const base = context({
+    api: async (path) => path.endsWith("/backup-runs?limit=20") ? { items, progress } : {},
+    access: { full_access: false, access: [{ scope: { cluster_id: cluster.id }, permissions: ["inventory.read"] }] },
+  });
+  let hosts = [host], rerender;
+  const page = mountUI(() => {
+    const [, bump] = useState(0);
+    rerender = bump;
+    return ActivityPage({
+      ctx: { ...base, data: { ...base.data, hosts } },
+      clusterID: cluster.id, searchQuery: "", routeParams: new URLSearchParams({ tab: "tasks" }), conditions: [],
+      onNotify() {}, onNavigate() {}, onClearConditions() {},
+    });
+  }, {});
+  await page.settle();
+  const card = () => page.nodes().find((n) => "data-live" in n.props);
+  const shown = () => page.nodes().map((n) => [].concat(n.props.children ?? []).join(""));
+  assert.equal(card()?.props["data-live"], true, "scheduled backup renders live when cluster has a reporting host");
+  assert.ok(shown().some((s) => s.includes("Uploading")), "shows phase label");
+  assert.ok(shown().includes("46 MiB/s · 384 Mbps"), "shows live transfer speed");
+  assert.equal(page.nodes().some((n) => n.props.label === "State unknown"), false, "no stale badge");
+  assert.equal(shown().some((s) => s.startsWith("Last observation only;")), false, "no stale warning");
+  assert.deepEqual(page.nodes().filter((n) => n.props.runID), [], "no Stop button without backup.cancel");
+
+  hosts = [{ ...host, connection: "stale" }];
+  rerender((n) => n + 1);
+  page.flush();
+  await page.settle();
+  // Once no host in the cluster is fresh, scheduledBackupClusters stops polling so no live card remains.
+  assert.equal(page.nodes().some((n) => n.props["data-live"] === true), false);
+  page.unmount();
+}
+
+// A cross-cluster cancel_host_id on a progress sample must never attach Stop to a host in another cluster.
+{
+  const now = new Date().toISOString();
+  document.visibilityState = "visible";
+  const clusterB = { id: "cluster-b", name: "Beta", master_host_id: "host-b" };
+  const hostB = { ...host, id: "host-b", hostname: "beta-01.example.test", cluster_id: clusterB.id };
+  const opA = { id: "op-a", kind: "backup-now", vm_id: vm.id, host_id: host.id, status: "running", created_at: now, updated_at: now };
+  const page = mountUI(ActivityPage, {
+    ctx: context({
+      data: {
+        sites: [], clusters: [cluster, clusterB], hosts: [host, hostB], networks: [], storage: [], vms: [vm],
+        operations: [opA], media: [], bonds: [], audit: [],
+      },
+      api: async (path) => {
+        if (path === "clusters/cluster-a/backup-runs?limit=20") {
+          return {
+            items: [{ operation_id: "sched-a", kind: "backup-scheduled", vm_id: vm.id, status: "pending", updated_at: now }],
+            progress: ["op-a", "sched-a", "unlisted-a"].map((operation_id) => ({
+              operation_id, phase: "capture", done_bytes: 10, total_bytes: 100, cancel_host_id: hostB.id, observed_at: now,
+            })),
+          };
+        }
+        if (path === "clusters/cluster-b/backup-runs?limit=20") return { items: [], progress: [] };
+        return {};
+      },
+    }),
+    clusterID: "*", searchQuery: "", routeParams: new URLSearchParams({ tab: "tasks" }), conditions: [],
+    onNotify() {}, onNavigate() {}, onClearConditions() {},
+  });
+  await page.settle();
+  assert.deepEqual(page.nodes().filter((n) => n.props.runID), [], "cross-cluster cancel_host_id never targets another cluster's host");
+  page.unmount();
+}
+
+// useLiveBackupProgress shares polling across concurrent subscribers, backs off when idle, and avoids idle re-renders.
+{
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  const timers = new Map();
+  let nextTimer = 1;
+  globalThis.setTimeout = function (fn, delay) {
+    if (this !== globalThis.window) throw new TypeError("Illegal invocation");
+    const id = nextTimer++;
+    timers.set(id, { fn, delay });
+    return id;
+  };
+  globalThis.clearTimeout = function (id) {
+    if (this !== globalThis.window) throw new TypeError("Illegal invocation");
+    timers.delete(id);
+  };
+  try {
+    document.visibilityState = "visible";
+    const requests = [];
+    let response = { items: [], progress: [], generation: "g1" };
+    const api = async (path) => {
+      requests.push(path);
+      return response;
+    };
+    const scheduled = [cluster.id];
+    const mountSub = (ops = []) => {
+      let renders = 0;
+      let latest;
+      const view = mountUI(() => {
+        renders++;
+        latest = useLiveBackupProgress(api, ops, [host], scheduled);
+        return null;
+      }, {});
+      return { view, renders: () => renders, latest: () => latest };
+    };
+    const sub1 = mountSub();
+    const sub2 = mountSub();
+    await sub1.view.settle();
+    await sub2.view.settle();
+
+    assert.deepEqual(requests, ["clusters/cluster-a/backup-runs?limit=20"], "concurrent subscribers share a single poll request with limit=20");
+    assert.equal(timers.size, 1);
+    assert.equal([...timers.values()][0].delay, 15_000, "idle polling backs off to 15 s");
+    const idleRenders = [sub1.renders(), sub2.renders()];
+
+    // Fire an idle poll returning the same empty progress: neither subscriber re-renders.
+    const [[idleId, idleTimer]] = timers;
+    timers.delete(idleId);
+    idleTimer.fn();
+    await sub1.view.settle();
+    await sub2.view.settle();
+    assert.equal(requests.length, 2, "one shared poll on idle tick");
+    assert.deepEqual([sub1.renders(), sub2.renders()], idleRenders, "idle poll with unchanged empty progress causes no re-render");
+    assert.equal([...timers.values()][0].delay, 15_000);
+
+    // When a scheduled backup reports live progress, both subscribers update and polling accelerates to 3 s.
+    const now = new Date().toISOString();
+    response = {
+      items: [{ operation_id: "sched-1", kind: "backup-scheduled", vm_id: vm.id, status: "pending", updated_at: now }],
+      progress: [{ operation_id: "sched-1", phase: "capture", done_bytes: 50, total_bytes: 100, observed_at: now }],
+      generation: "g2",
+    };
+    const [[activeId, activeTimer]] = timers;
+    timers.delete(activeId);
+    activeTimer.fn();
+    await sub1.view.settle();
+    await sub2.view.settle();
+    assert.equal(sub1.latest().scheduled.length, 1);
+    assert.equal(sub2.latest().scheduled.length, 1);
+    assert.equal(sub1.latest().scheduled[0].clusterID, cluster.id);
+    assert.equal([...timers.values()][0].delay, 3_000, "active progress polls every 3 s");
+
+    // Once progress clears, both subscribers clear and polling backs off to 15 s.
+    response = { items: [], progress: [], generation: "g2" };
+    const [[clearId, clearTimer]] = timers;
+    timers.delete(clearId);
+    clearTimer.fn();
+    await sub1.view.settle();
+    await sub2.view.settle();
+    assert.equal(sub1.latest().scheduled.length, 0);
+    assert.equal(sub2.latest().scheduled.length, 0);
+    assert.equal([...timers.values()][0].delay, 15_000, "backs off to 15 s once progress ends");
+
+    // Unmounting one subscriber keeps the shared poll alive; unmounting the last cleans up timers.
+    sub1.view.unmount();
+    assert.equal(timers.size, 1);
+    sub2.view.unmount();
+    assert.equal(timers.size, 0, "timer is cleared when the last subscriber unmounts");
+
+    // An active backup operation polls every 3 s even before Core emits progress samples.
+    const activeOp = { id: "op-fast", kind: "backup-now", vm_id: vm.id, host_id: host.id, status: "running", created_at: now, updated_at: now };
+    const sub3 = mountSub([activeOp]);
+    await sub3.view.settle();
+    assert.equal([...timers.values()][0].delay, 3_000, "active operation polls every 3 s");
+    sub3.view.unmount();
+    assert.equal(timers.size, 0);
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+  }
+}
+
+// A cancellation and a real failure in the same job stay distinct in both task lists.
+for (const Page of [ActivityPage, OverviewPage]) {
+  const ctx = context({ unavailable: true });
+  ctx.data.operations = ["Backup cancelled by operator.", "Upload failed."].map((error, i) => ({
+    id: "backup-" + i, kind: "app-backup-now", host_id: host.id, status: "failed", error, updated_at: new Date().toISOString(),
+  }));
+  const page = mountUI(Page, { ctx, clusterID: cluster.id, searchQuery: "", routeParams: new URLSearchParams(), conditions: [] });
+  assert.ok(page.nodes().some(n => n.props.status === "cancelled" && n.props.label === "Cancelled"));
+  assert.ok(page.nodes().some(n => n.props.status === "failed" && n.props.label === "Failed"));
   page.unmount();
 }
 

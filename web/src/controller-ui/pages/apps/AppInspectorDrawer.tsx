@@ -140,6 +140,7 @@ import {
 } from "../../../apps-model";
 import {
   appRunNotes,
+  backupOutcome,
   captureWords,
   appRunResult,
   backUpNowTicks,
@@ -3655,7 +3656,8 @@ export function AppBackupsPanel({
                 </Table.Tr>
               </Table.Thead>
               <Table.Tbody>
-                {runs.slice(0, 15).map((r) => {
+                {runs.slice(0, 15).map((run) => {
+                  const r = backupOutcome(run);
                   const res = appRunResult(r);
                   const notes = appRunNotes(r, folderLabel).join(" · ");
                   return (

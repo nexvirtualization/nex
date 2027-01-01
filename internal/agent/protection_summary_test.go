@@ -32,6 +32,10 @@ func TestProtectionSummaryDurableRetry(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	cancelled := protocol.BackupRun{OperationID: "stopped", Kind: protocol.BackupKindScheduled, ClusterID: s.State.ClusterID, VMID: "vm-1", RepositoryID: "private-repository", Status: "failed", Stage: "cancelled", Error: protocol.BackupCancelledMessage, CreatedAt: now.Add(time.Hour), UpdatedAt: now.Add(time.Hour)}
+	if err := saveClusterBackupRun(s, cancelled); err != nil {
+		t.Fatal(err)
+	}
 	server := httptest.NewServer(statsChannelHandler(http.NotFoundHandler(), s))
 	defer server.Close()
 	get := func(status int) string {

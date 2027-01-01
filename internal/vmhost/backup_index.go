@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 
 	"github.com/nexvirtualization/nex/internal/protocol"
 )
@@ -268,179 +269,137 @@ func copyChangedBlocks(ctx context.Context, c IndexedCapture, index backupIndex,
 	if err != nil {
 		return err
 	}
-	readCtx, cancelRead := context.WithCancel(ctx)
-	defer cancelRead()
-	src, err := openNBDExport(readCtx, c.Disk)
+	readCtx, cancelRead := context.WithCancelCause(ctx)
+	defer cancelRead(nil)
+	src, err := openNBDExport(readCtx, c.Disk, total)
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, src.close()) }()
-	if src.size != c.Disk.Bytes {
-		return errors.New("backup source disk size differs from the VM")
+
+	// Each reader owns one buffer and hashes whole, non-overlapping index
+	// blocks. Only the caller may write the qcow2, in original disk order.
+	type chunk struct {
+		wg     sync.WaitGroup
+		offset int64
+		data   []byte
+		blocks [nbdChunk / backupIndexBlock]struct{ changed, zero bool }
 	}
+	chunks := make([]chunk, len(src.clients))
+	defer func() {
+		if err != nil {
+			cancelRead(err)
+		}
+		for i := range chunks {
+			chunks[i].wg.Wait()
+		}
+		err = errors.Join(err, src.close())
+	}()
+
 	progress := TransferProgressFrom(ctx)
 	progress.Begin(protocol.BackupProgressCapture, 0, total)
 	var empty [backupIndexBlock]byte
 	zero := sha256.Sum256(empty[:])
+	update := func(number int64, block []byte, isZero bool) bool {
+		digest := zero
+		if !isZero || len(block) != backupIndexBlock {
+			digest = sha256.Sum256(block)
+		}
+		stored := index.sum(number)
+		changed := !isZero
+		if c.Index != "" {
+			changed = !bytes.Equal(stored, digest[:backupIndexSum])
+		}
+		copy(stored, digest[:backupIndexSum])
+		return changed
+	}
+	read := func(client *nbdReader, part *chunk) {
+		if err := client.request(nbdCmdRead, part.offset, part.data); err != nil {
+			cancelRead(err)
+			return
+		}
+		for at := 0; at < len(part.data); at += backupIndexBlock {
+			block := part.data[at:min(at+backupIndexBlock, len(part.data))]
+			b := &part.blocks[at/backupIndexBlock]
+			b.zero = bytes.Equal(block, empty[:len(block)])
+			b.changed = update((part.offset+int64(at))/backupIndexBlock, block, b.zero)
+		}
+	}
 
-	// Overlap NBD reads into one 4 MiB buffer with 64 KiB SHA-256 hashing and
-	// destination writes on the previous buffer.
-	const copyChunkSize = 4 << 20
-	type readChunk struct {
-		offset int64
-		data   []byte
-		err    error
-	}
-	free := make(chan []byte, 2)
-	ready := make(chan readChunk, 2)
-	stop := make(chan struct{})
-	free <- make([]byte, copyChunkSize)
-	free <- make([]byte, copyChunkSize)
-	readerDone := make(chan struct{})
-	go func() {
-		defer close(readerDone)
-		for _, r := range c.read {
-			for offset, end := r.Offset, r.Offset+r.Length; offset < end; {
-				var buf []byte
-				select {
-				case <-stop:
-					return
-				case buf = <-free:
-				}
-				if err := readCtx.Err(); err != nil {
-					select {
-					case ready <- readChunk{err: err}:
-					case <-stop:
-					}
-					return
-				}
-				chunk := buf[:min(int64(len(buf)), end-offset)]
-				if err := src.ReadAt(chunk, offset); err != nil {
-					select {
-					case ready <- readChunk{err: err}:
-					case <-stop:
-					}
-					return
-				}
-				select {
-				case ready <- readChunk{offset: offset, data: chunk}:
-				case <-stop:
-					return
-				}
-				offset += int64(len(chunk))
-			}
-		}
-		close(ready)
-	}()
-	stopped := false
-	stopReader := func(abort bool) {
-		if !stopped {
-			stopped = true
-			close(stop)
-		}
-		if abort {
-			cancelRead()
-		}
-		<-readerDone
-	}
-	defer func() { stopReader(false) }()
-
-	// Regions start on a block boundary and chunks are whole blocks, so every index entry is
-	// computed from one whole block (the disk's last block may be short).
-	writeZeroRange := func(offset, end int64) error {
-		for offset < end {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			blockLen := int(min(int64(backupIndexBlock), end-offset))
-			digest := zero
-			if blockLen != backupIndexBlock {
-				digest = sha256.Sum256(empty[:blockLen])
-			}
-			number := offset / backupIndexBlock
-			stored := index.sum(number)
-			changed := false
-			if c.Index != "" {
-				changed = !bytes.Equal(stored, digest[:backupIndexSum])
-			}
-			copy(stored, digest[:backupIndexSum])
-			if changed {
-				if err := image.block(number, empty[:blockLen], true); err != nil {
-					return err
-				}
-			}
-			offset += int64(blockLen)
-		}
-		return nil
-	}
-	processChunk := func(offset int64, chunk []byte) error {
-		for at := 0; at < len(chunk); at += backupIndexBlock {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			block := chunk[at:min(at+backupIndexBlock, len(chunk))]
-			digest := zero
-			isZero := bytes.Equal(block, empty[:len(block)])
-			if !isZero {
-				digest = sha256.Sum256(block)
-			} else if len(block) != backupIndexBlock {
-				digest = sha256.Sum256(empty[:len(block)])
-			}
-			number := (offset + int64(at)) / backupIndexBlock
-			stored := index.sum(number)
-			changed := !isZero
-			if c.Index != "" {
-				changed = !bytes.Equal(stored, digest[:backupIndexSum])
-			}
-			copy(stored, digest[:backupIndexSum])
-			if changed {
-				if err := image.block(number, block, isZero); err != nil {
-					return err
-				}
-			}
-		}
-		progress.Add(int64(len(chunk)))
-		return nil
-	}
 	// In a full scan, gaps in the map are zeroes. With an explicit change
 	// list they are inherited and must keep their parent digest.
 	var cursor int64
-	for _, r := range c.read {
-		if c.Changed == nil {
-			if err := writeZeroRange(cursor, r.Offset); err != nil {
-				stopReader(true)
-				return err
-			}
+	gap := func(end int64) error {
+		if c.Changed != nil {
+			return nil
 		}
-		cursor = r.Offset + r.Length
-		for at := r.Offset; at < cursor; {
-			if err := ctx.Err(); err != nil {
-				stopReader(true)
+		for cursor < end {
+			if err := context.Cause(readCtx); err != nil {
 				return err
 			}
-			item, ok := <-ready
-			if !ok {
-				return io.ErrUnexpectedEOF
+			block := empty[:min(int64(backupIndexBlock), end-cursor)]
+			number := cursor / backupIndexBlock
+			if update(number, block, true) {
+				if err := image.block(number, block, true); err != nil {
+					return err
+				}
 			}
-			if item.err != nil {
-				stopReader(true)
-				return item.err
-			}
-			if err := processChunk(item.offset, item.data); err != nil {
-				stopReader(true)
-				return err
-			}
-			at += int64(len(item.data))
-			free <- item.data[:cap(item.data)]
+			cursor += int64(len(block))
 		}
+		return nil
 	}
-	if c.Changed == nil {
-		if err := writeZeroRange(cursor, c.Disk.Bytes); err != nil {
-			stopReader(true)
+	write := func(part *chunk) error {
+		part.wg.Wait()
+		if err := context.Cause(readCtx); err != nil {
 			return err
 		}
+		if len(part.data) == 0 {
+			return nil
+		}
+		if err := gap(part.offset); err != nil {
+			return err
+		}
+		for at := 0; at < len(part.data); at += backupIndexBlock {
+			b := part.blocks[at/backupIndexBlock]
+			if b.changed {
+				if err := context.Cause(readCtx); err != nil {
+					return err
+				}
+				block := part.data[at:min(at+backupIndexBlock, len(part.data))]
+				if err := image.block((part.offset+int64(at))/backupIndexBlock, block, b.zero); err != nil {
+					return err
+				}
+			}
+		}
+		cursor = part.offset + int64(len(part.data))
+		progress.Add(int64(len(part.data)))
+		return nil
 	}
-	return nil
+
+	next := 0
+	for _, r := range c.read {
+		for offset, end := r.Offset, r.Offset+r.Length; offset < end; {
+			part := &chunks[next]
+			if err := write(part); err != nil {
+				return err
+			}
+			if part.data == nil {
+				part.data = make([]byte, nbdChunk)
+			}
+			part.offset = offset
+			part.data = part.data[:min(int64(nbdChunk), end-offset)]
+			client := &src.clients[next]
+			part.wg.Go(func() { read(client, part) })
+			offset += int64(len(part.data))
+			next = (next + 1) % len(chunks)
+		}
+	}
+	for range chunks {
+		if err := write(&chunks[next]); err != nil {
+			return err
+		}
+		next = (next + 1) % len(chunks)
+	}
+	return gap(c.Disk.Bytes)
 }
 
 // alignBackupRegions widens regions to whole index blocks within size, sorted and merged.

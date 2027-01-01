@@ -418,11 +418,7 @@ func backupPointsInUse(runs []protocol.BackupRun) map[string]bool {
 // backupRunPublishes reports a backup run, which publishes the point at its PointPath; a
 // restore run's PointPath is the point it reads.
 func backupRunPublishes(run protocol.BackupRun) bool {
-	switch run.Kind {
-	case protocol.BackupKindBackupNow, protocol.BackupKindScheduled, protocol.BackupKindPolicyRunNow, protocol.BackupKindAppBackupNow:
-		return run.PointPath != ""
-	}
-	return false
+	return protocol.IsBackupCaptureKind(run.Kind) && run.PointPath != ""
 }
 
 // markBackupPointDeleted records on the run that published a point that Nex deleted it.

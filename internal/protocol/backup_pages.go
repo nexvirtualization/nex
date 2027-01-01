@@ -58,19 +58,31 @@ type BackupProgress struct {
 	DoneBytes      int64     `json:"done_bytes"`
 	TotalBytes     int64     `json:"total_bytes,omitempty"`      // 0 = unknown
 	BytesPerSecond int64     `json:"bytes_per_second,omitempty"` // 0 = stalled or not yet measured
-	ObservedAt     time.Time `json:"observed_at"`                // last activity or start of the phase or stage
+	CaptureSeconds int64     `json:"capture_seconds,omitempty"`
+	VerifySeconds  int64     `json:"verify_seconds,omitempty"`
+	UploadSeconds  int64     `json:"upload_seconds,omitempty"`
+	CancelHostID   string    `json:"cancel_host_id,omitempty"`
+	Cancelling     bool      `json:"cancelling,omitempty"`
+	Verifying      bool      `json:"verifying,omitempty"`
+	ObservedAt     time.Time `json:"observed_at"` // last activity or start of the phase or stage
 }
 
 // backupProgressMaxBytes bounds every byte count of a sample (1 PiB).
 const backupProgressMaxBytes = 1 << 50
 
 func (p BackupProgress) Valid() error {
+	if p.Cancelling && p.CancelHostID == "" || p.CancelHostID != "" && (!ValidSnapshotOperationID(p.CancelHostID) ||
+		p.Phase != BackupProgressCapture && p.Phase != BackupProgressUpload && p.Phase != BackupProgressVerify) {
+		return errors.New("invalid backup cancellation target")
+	}
 	validStage := p.Stage == "" ||
 		(p.Stage == BackupProgressS3Finalize && p.Phase == BackupProgressUpload &&
 			p.DoneBytes == 0 && p.TotalBytes == 0 && p.BytesPerSecond == 0) ||
 		(p.Stage == BackupProgressS3Readback && p.Phase == BackupProgressVerify)
 	if !ValidSnapshotOperationID(p.OperationID) || !slices.Contains(BackupProgressPhases, p.Phase) ||
-		!validStage || p.Percent < 0 || p.Percent > 99 ||
+		!validStage || p.Verifying && (p.Phase != BackupProgressUpload || p.Stage != "") ||
+		p.CaptureSeconds < 0 || p.VerifySeconds < 0 || p.UploadSeconds < 0 ||
+		p.Percent < 0 || p.Percent > 99 ||
 		p.DoneBytes < 0 || p.DoneBytes > backupProgressMaxBytes || p.TotalBytes < 0 || p.TotalBytes > backupProgressMaxBytes ||
 		p.TotalBytes != 0 && p.DoneBytes > p.TotalBytes ||
 		p.BytesPerSecond < 0 || p.BytesPerSecond > backupProgressMaxBytes || p.ObservedAt.IsZero() {

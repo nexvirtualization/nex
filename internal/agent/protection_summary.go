@@ -22,18 +22,16 @@ func serveProtectionSummary(w http.ResponseWriter, r *http.Request, s *Store) {
 		http.Error(w, "backup history unavailable", 503)
 		return
 	}
-	// Runs arrive newest attempt first. A pending attempt has no outcome yet.
+	// Runs arrive newest attempt first. Pending and cancelled attempts leave the previous outcome intact.
 	for _, run := range runs {
-		switch run.Kind {
-		case protocol.BackupKindBackupNow, protocol.BackupKindScheduled, protocol.BackupKindPolicyRunNow, protocol.BackupKindAppBackupNow:
-		default:
+		if !protocol.IsBackupCaptureKind(run.Kind) {
 			continue
 		}
 		group, id := out.VMs, run.VMID
 		if run.AppID != "" {
 			group, id = out.Apps, run.AppID
 		}
-		if _, seen := group[id]; seen || id == "" || run.Status == "pending" {
+		if _, seen := group[id]; seen || id == "" || run.Status == "pending" || run.SummaryStatus() == "cancelled" {
 			continue
 		}
 		row := protocol.ProtectionResult{Result: run.Status}

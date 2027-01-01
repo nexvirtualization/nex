@@ -2,12 +2,14 @@
 package vmhost
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -290,4 +292,198 @@ func TestProgressFileKeepsUploaderInterfaces(t *testing.T) {
 	if got, _ := p.Snapshot(); got.Phase != protocol.BackupProgressUpload || got.DoneBytes != 4 || got.TotalBytes != 10 {
 		t.Fatalf("upload progress = %+v", got)
 	}
+}
+
+func TestOverlappingBackupPhaseTimes(t *testing.T) {
+	p, now := clockedProgress(time.Now())
+	p.Step(0, 100, 300)
+	p.Begin("capture", 0, 100)
+	*now = now.Add(5 * time.Second)
+	p.Add(100)
+	verify := p.beginVerifiedUpload(100)
+	*now = now.Add(2 * time.Second)
+	verify.Add(50)
+	p.Add(25)
+	got, _ := p.Snapshot()
+	if got.Valid() != nil || !got.Verifying || got.Phase != "upload" || got.DoneBytes != 25 || got.Percent != 58 || got.CaptureSeconds != 5 || got.VerifySeconds != 2 || got.UploadSeconds != 2 || got.BytesPerSecond != 12 {
+		t.Fatalf("overlap: %+v", got)
+	}
+	*now = now.Add(time.Second)
+	verify.Add(50)
+	p.finishVerification()
+	*now = now.Add(4 * time.Second)
+	p.Add(75)
+	got, _ = p.Snapshot()
+	if got.Verifying || got.VerifySeconds != 3 || got.UploadSeconds != 7 || got.Percent != 99 {
+		t.Fatalf("finished: %+v", got)
+	}
+	p.Begin("capture", 0, 100)
+	*now = now.Add(2 * time.Second)
+	p.Add(100)
+	got, _ = p.Snapshot()
+	if got.CaptureSeconds != 7 || got.UploadSeconds != 7 || got.VerifySeconds != 3 {
+		t.Fatalf("second disk: %+v", got)
+	}
+}
+
+func TestDriveReadsKeepUploadAliveWithoutCountingRetries(t *testing.T) {
+	p, now := clockedProgress(time.Now())
+	v := p.beginVerifiedUpload(100)
+	r := p.UploadReader(strings.NewReader("abcdefgh"))
+	p.Add(8)
+	for range 3 {
+		*now = now.Add(6 * time.Second)
+		if _, err := r.ReadAt(make([]byte, 8), 0); err != nil {
+			t.Fatal(err)
+		}
+		got, _ := p.Snapshot()
+		if got.DoneBytes != 8 || !got.ObservedAt.Equal(*now) {
+			t.Fatalf("request activity: %+v", got)
+		}
+	}
+	p.Add(92)
+	*now = now.Add(time.Second)
+	v.Add(20)
+	got, _ := p.Snapshot()
+	if got.Phase != "verify" || got.Verifying || got.DoneBytes != 20 || got.UploadSeconds != 18 || got.VerifySeconds != 19 {
+		t.Fatalf("verification outlasted upload: %+v", got)
+	}
+	v.Add(80)
+	p.finishVerification()
+}
+
+func TestUploadRateRequiresNewConfirmedBytes(t *testing.T) {
+	p, now := clockedProgress(time.Now())
+	v := p.beginVerifiedUpload(100)
+	*now = now.Add(time.Second)
+	p.Add(10)
+	if got, _ := p.Snapshot(); got.BytesPerSecond != 10 {
+		t.Fatalf("confirmed rate: %+v", got)
+	}
+	*now = now.Add(11 * time.Second)
+	v.Add(100)
+	p.finishVerification()
+	check := func() {
+		t.Helper()
+		got, _ := p.Snapshot()
+		if got.DoneBytes != 10 || got.BytesPerSecond != 0 || !got.ObservedAt.Equal(*now) {
+			t.Fatalf("stale upload: %+v", got)
+		}
+	}
+	check()
+	*now = now.Add(time.Second)
+	_, _ = p.UploadReader(strings.NewReader("x")).ReadAt(make([]byte, 1), 0)
+	check()
+}
+
+func TestTransferProgressNilUploadReaderAndFinishVerificationSafety(t *testing.T) {
+	var none *TransferProgress
+	src := strings.NewReader("hello")
+	if got := none.UploadReader(src); got != src {
+		t.Fatalf("nil UploadReader wrapped source reader")
+	}
+	none.finishVerification()
+
+	p, now := clockedProgress(time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC))
+	p.Step(0, 100, 200)
+	// No verification active: must be a safe no-op.
+	p.finishVerification()
+
+	v := p.beginVerifiedUpload(100)
+	*now = now.Add(2 * time.Second)
+	v.Add(100)
+	p.finishVerification()
+	first, _ := p.Snapshot()
+	// Repeated finishVerification must be a no-op and not double-count time or bytes.
+	*now = now.Add(3 * time.Second)
+	p.finishVerification()
+	second, _ := p.Snapshot()
+	if first.VerifySeconds != 2 || second.VerifySeconds != 2 || second.Percent != first.Percent {
+		t.Fatalf("repeated finishVerification changed state: first=%+v second=%+v", first, second)
+	}
+}
+
+func TestFinishVerificationConcurrentWithVerificationUpdates(t *testing.T) {
+	p := NewTransferProgress("backup-1")
+	p.Step(0, 100, 200)
+	v := p.beginVerifiedUpload(100)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 200 {
+			v.Add(1)
+			_, _ = v.Snapshot()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 50 {
+			_, _ = p.Snapshot()
+		}
+		p.finishVerification()
+		p.finishVerification()
+	}()
+	wg.Wait()
+}
+
+func TestUploadReaderThrottlesAliveUpdatesAndIsConcurrentSafe(t *testing.T) {
+	start := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	p, now := clockedProgress(start)
+	p.Begin(protocol.BackupProgressUpload, 0, 1<<20)
+	src := bytes.NewReader(make([]byte, 64<<10))
+	r := p.UploadReader(src)
+	buf := make([]byte, 4096)
+
+	// First read marks alive immediately.
+	*now = start.Add(200 * time.Millisecond)
+	firstAlive := *now
+	if _, err := r.ReadAt(buf, 0); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := p.Snapshot(); !got.ObservedAt.Equal(firstAlive) {
+		t.Fatalf("first read did not mark alive: got %v, want %v", got.ObservedAt, firstAlive)
+	}
+
+	// Reads within uploadAliveInterval do not refresh ObservedAt.
+	for i := 1; i <= 9; i++ {
+		*now = firstAlive.Add(time.Duration(i) * 100 * time.Millisecond)
+		if _, err := r.ReadAt(buf, 0); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := p.Snapshot(); !got.ObservedAt.Equal(firstAlive) {
+			t.Fatalf("read at +%dms refreshed alive early: got %v, want %v", i*100, got.ObservedAt, firstAlive)
+		}
+	}
+
+	// Once uploadAliveInterval has elapsed, the next read refreshes ObservedAt.
+	*now = firstAlive.Add(uploadAliveInterval)
+	secondAlive := *now
+	if _, err := r.ReadAt(buf, 0); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := p.Snapshot(); !got.ObservedAt.Equal(secondAlive) {
+		t.Fatalf("read after interval did not mark alive: got %v, want %v", got.ObservedAt, secondAlive)
+	}
+
+	// Concurrent ReadAt calls on a real-clock tracker must be race-free.
+	live := NewTransferProgress("backup-live")
+	live.Begin(protocol.BackupProgressUpload, 0, 1<<20)
+	cr := live.UploadReader(src)
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			local := make([]byte, 4096)
+			for range 100 {
+				if _, err := cr.ReadAt(local, 0); err != nil {
+					t.Errorf("ReadAt: %v", err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }

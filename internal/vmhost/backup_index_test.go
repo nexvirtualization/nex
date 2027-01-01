@@ -65,11 +65,14 @@ func TestBackupReaderHoldsSnapshotLockAfterCoreClosesItsFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	disk.lock = lock
-	reader, err := openNBDExport(t.Context(), disk)
+	reader, err := openNBDExport(t.Context(), disk, disk.Bytes)
 	// A crash closes Core's descriptor without explicitly unlocking the file.
 	lock.Close()
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(reader.clients) < 2 {
+		t.Error("large capture did not open parallel readers")
 	}
 	other, err := tryManagedSnapshotOperationLock(t.Context(), dir, "vm")
 	if err == nil {
@@ -198,6 +201,7 @@ func TestStreamedBackupImages(t *testing.T) {
 	}{
 		{"empty", 8 << 20, nil},
 		{"full", 8 << 20, []string{"write -P 5 0 8M"}},
+		{"striped", 22<<20 + 512, []string{"write -P 1 0 3M", "write -P 2 3M 8M", "write -P 3 12M 10M", "write -P 4 22M 512"}},
 		{"fragmented", 1025 << 20, []string{"write -P 4 8k 4k", "write -P 8 511M 2M", "write -P 7 1024M 64k"}},
 		{"odd", backupIndexBlock + 512, []string{"write -P 6 64k 512"}},
 	} {
@@ -253,6 +257,16 @@ func TestBackupImageRefcountBoundary(t *testing.T) {
 	}
 }
 
+type cancelledImageWrite struct {
+	*testImageStream
+	cancel context.CancelFunc
+}
+
+func (w cancelledImageWrite) WriteAt(p []byte, off int64) (int, error) {
+	w.cancel()
+	return w.testImageStream.WriteAt(p, off)
+}
+
 type shortImageWrite struct{ *testImageStream }
 
 func (w shortImageWrite) WriteAt(p []byte, off int64) (int, error) {
@@ -267,14 +281,20 @@ func TestIncompleteImageGetsNoHeaderOrIndex(t *testing.T) {
 	dir := t.TempDir()
 	disk := BackupDiskSource{Target: "vda", Source: filepath.Join(dir, "src"), Bytes: 8 << 20}
 	qemuTool(t, "", "qemu-img", "create", "-q", "-f", "qcow2", disk.Source, "8M")
+	qemuTool(t, "", "qemu-io", "-c", "write -P 1 0 8M", disk.Source)
 	e := NewManaged(filepath.Join(dir, "state"))
-	for _, failure := range []string{"write", "check"} {
+	for _, failure := range []string{"write", "cancel", "check"} {
 		t.Run(failure, func(t *testing.T) {
 			stream := testBackupStream(t, filepath.Join(dir, failure))
 			c := IndexedCapture{VMID: "vm", Scope: "s", Point: "p", Disk: disk, Dest: stream}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
 			want := io.ErrShortWrite
 			if failure == "write" {
 				c.Dest = shortImageWrite{stream}
+			} else if failure == "cancel" {
+				c.Dest = cancelledImageWrite{stream, cancel}
+				want = context.Canceled
 			} else {
 				tool, err := exec.LookPath("qemu-img")
 				if err != nil {
@@ -285,7 +305,10 @@ func TestIncompleteImageGetsNoHeaderOrIndex(t *testing.T) {
 exec "$REAL_IMG" "$@"`)
 				want = nil
 			}
-			err := e.CaptureIndexedDisk(t.Context(), c)
+			err := e.CaptureIndexedDisk(ctx, c)
+			if failure == "cancel" && stream.next != 2*backupIndexBlock {
+				t.Errorf("writes continued after cancellation, next offset %d", stream.next)
+			}
 			if err == nil || want != nil && !errors.Is(err, want) || stream.next < 0 || e.HasBackupIndex("vm", "s", "p", []BackupDiskSource{disk}) {
 				t.Fatalf("after failed %s, next offset %d, error %v", failure, stream.next, err)
 			}

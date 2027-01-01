@@ -9,9 +9,11 @@ import (
 	"errors"
 	"io"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/nexvirtualization/nex/internal/protocol"
 )
@@ -292,5 +294,71 @@ func TestBackupStreamRejectsIncompleteOrOversizedOutput(t *testing.T) {
 		if err == nil {
 			t.Fatalf("accepted invalid stream %v", offsets)
 		}
+	}
+}
+
+func TestBackupStreamOverlapsVerificationAndUpload(t *testing.T) {
+	const size = 2 * backupIndexBlock
+	data := bytes.Repeat([]byte{42}, size)
+	stream := BackupStream{MaxBytes: size, Capture: func(ctx context.Context, w io.WriterAt) error {
+		if _, err := w.WriteAt(data[backupIndexBlock:], backupIndexBlock); err != nil {
+			return err
+		}
+		_, err := w.WriteAt(data[:backupIndexBlock], 0)
+		return err
+	}}
+	for _, fault := range []string{"none", "verify", "upload", "cancel"} {
+		t.Run(fault, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			p := NewTransferProgress("backup-1")
+			body, writer := io.Pipe()
+			defer writer.Close()
+			put := func(int32, int64, []byte) error { return nil }
+			read := func(int64) (io.ReadCloser, error) { return body, nil }
+			upload := func(uploadCtx context.Context, n int64) error {
+				got, _ := p.Snapshot()
+				if n != size || !got.Verifying || got.Phase != "upload" {
+					t.Errorf("before verification: %+v", got)
+				}
+				if fault == "upload" {
+					return io.ErrShortWrite
+				}
+				if fault == "cancel" {
+					cancel()
+					<-uploadCtx.Done()
+					return uploadCtx.Err()
+				}
+				b := bytes.Clone(data)
+				if fault == "verify" {
+					b[0]++
+				}
+				if _, err := writer.Write(b); err != nil {
+					return err
+				}
+				writer.Close()
+				if fault == "verify" {
+					<-uploadCtx.Done()
+					return uploadCtx.Err()
+				}
+				return nil
+			}
+			n, digest, err := stream.Send(WithTransferProgress(ctx, p), put, read, BackupStreamOptions{Upload: upload})
+			sum := sha256.Sum256(data)
+			switch fault {
+			case "none":
+				if err != nil || n != size || digest != hex.EncodeToString(sum[:]) {
+					t.Fatalf("upload: %d %q %v", n, digest, err)
+				}
+			case "cancel":
+				if !errors.Is(err, context.Canceled) || n != 0 || digest != "" {
+					t.Fatalf("cancel: %d %q %v", n, digest, err)
+				}
+			default:
+				if ctx.Err() != nil || err == nil || n != 0 || digest != "" || fault == "upload" && !errors.Is(err, io.ErrShortWrite) || fault == "verify" && !strings.Contains(err.Error(), "different data") {
+					t.Fatalf("%s: %d %q %v", fault, n, digest, err)
+				}
+			}
+		})
 	}
 }

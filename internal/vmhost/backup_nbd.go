@@ -12,12 +12,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"syscall"
 	"time"
 )
 
-// qemuNBD is a private qemu-nbd serving one qcow2 image on a unix socket. It serves one client
-// and exits once that client disconnects.
+// qemuNBD is a private qemu-nbd serving one qcow2 image on a unix socket. It exits
+// when the last reader disconnects.
 type qemuNBD struct {
 	dir     string
 	socket  string
@@ -27,14 +28,14 @@ type qemuNBD struct {
 }
 
 // startQemuNBD serves the frozen image and its backing chain read-only.
-func startQemuNBD(ctx context.Context, disk BackupDiskSource) (*qemuNBD, error) {
+func startQemuNBD(ctx context.Context, disk BackupDiskSource, clients int) (*qemuNBD, error) {
 	dir, err := os.MkdirTemp("", "nex-nbd-")
 	if err != nil {
 		return nil, err
 	}
 	n := &qemuNBD{dir: dir, socket: filepath.Join(dir, "nbd.sock"), exited: make(chan error, 1)}
 	pidFile := filepath.Join(dir, "pid")
-	cmd := exec.CommandContext(ctx, "qemu-nbd", "-r", "-f", "qcow2", "-k", n.socket, "--pid-file", pidFile, disk.Source)
+	cmd := exec.CommandContext(ctx, "qemu-nbd", "-r", "--shared="+strconv.Itoa(clients), "-f", "qcow2", "-k", n.socket, "--pid-file", pidFile, disk.Source)
 	if disk.lock != nil {
 		cmd.ExtraFiles = []*os.File{disk.lock}
 	}
@@ -96,9 +97,13 @@ func (n *qemuNBD) wait() error {
 	return errors.Join(err, os.RemoveAll(n.dir))
 }
 
-// nbdExport is Core's read-only connection to a private qemu-nbd.
+// Each reader can have one read outstanding on the same frozen image.
 type nbdExport struct {
-	server *qemuNBD
+	server  *qemuNBD
+	clients []nbdReader
+}
+
+type nbdReader struct {
 	conn   net.Conn
 	stop   func() bool
 	size   int64
@@ -108,33 +113,49 @@ type nbdExport struct {
 const (
 	nbdCmdRead       = 0
 	nbdCmdDisconnect = 2
+	nbdChunk         = 2 << 20
+	nbdReaders       = 4
 )
 
-func openNBDExport(ctx context.Context, disk BackupDiskSource) (*nbdExport, error) {
-	server, err := startQemuNBD(ctx, disk)
+func openNBDExport(ctx context.Context, disk BackupDiskSource, total int64) (*nbdExport, error) {
+	count := int(max(1, min(nbdReaders, (total+nbdChunk-1)/nbdChunk)))
+	server, err := startQemuNBD(ctx, disk, count)
 	if err != nil {
 		return nil, err
 	}
-	e := &nbdExport{server: server}
-	if e.conn, err = net.Dial("unix", server.socket); err == nil {
-		// A cancelled context ends any request in flight.
-		e.stop = context.AfterFunc(ctx, func() { e.conn.Close() })
-		if err = e.handshake(); err != nil {
-			e.stop()
-			e.conn.Close()
+	e := &nbdExport{server: server, clients: make([]nbdReader, count)}
+	for i := range e.clients {
+		c := &e.clients[i]
+		c.conn, err = (&net.Dialer{}).DialContext(ctx, "unix", server.socket)
+		if err != nil {
+			break
 		}
-	} else {
-		// qemu-nbd waits for its first client until killed.
-		_ = server.process.Kill()
+		c.stop = context.AfterFunc(ctx, func() { c.conn.Close() })
+		if err = c.handshake(); err != nil {
+			break
+		}
+		if c.size != disk.Bytes {
+			err = errors.New("backup source disk size differs from the VM")
+			break
+		}
 	}
 	if err != nil {
+		// A server that never accepted its first client waits indefinitely.
+		_ = server.process.Kill()
+		for i := range e.clients {
+			c := &e.clients[i]
+			if c.stop != nil {
+				c.stop()
+				c.conn.Close()
+			}
+		}
 		return nil, errors.Join(fmt.Errorf("NBD connection: %w", err), server.wait())
 	}
 	return e, nil
 }
 
 // handshake is the fixed newstyle negotiation of the default export by NBD_OPT_EXPORT_NAME.
-func (e *nbdExport) handshake() error {
+func (e *nbdReader) handshake() error {
 	var greeting [18]byte
 	if _, err := io.ReadFull(e.conn, greeting[:]); err != nil {
 		return err
@@ -169,7 +190,7 @@ func (e *nbdExport) handshake() error {
 	return nil
 }
 
-func (e *nbdExport) request(kind uint16, offset int64, into []byte) error {
+func (e *nbdReader) request(kind uint16, offset int64, into []byte) error {
 	e.handle++
 	header := binary.BigEndian.AppendUint32(make([]byte, 0, 28), 0x25609513)
 	header = binary.BigEndian.AppendUint16(header, 0)
@@ -194,13 +215,13 @@ func (e *nbdExport) request(kind uint16, offset int64, into []byte) error {
 	return err
 }
 
-func (e *nbdExport) ReadAt(p []byte, offset int64) error {
-	return e.request(nbdCmdRead, offset, p)
-}
-
 func (e *nbdExport) close() error {
-	err := e.request(nbdCmdDisconnect, 0, nil)
-	e.stop()
-	e.conn.Close()
+	var err error
+	for i := range e.clients {
+		c := &e.clients[i]
+		err = errors.Join(err, c.request(nbdCmdDisconnect, 0, nil))
+		c.stop()
+		c.conn.Close()
+	}
 	return errors.Join(err, e.server.wait())
 }

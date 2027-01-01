@@ -3,7 +3,6 @@ import { useEffect, useMemo, useState } from "react";
 import { ActionIcon, Anchor, Indicator, Popover } from "@mantine/core";
 import { IconClose, IconNotifications } from "../icons";
 import { allows, clusterPlace } from "../access";
-import { convergenceLive } from "../cluster-convergence";
 import { unfinished } from "../dock";
 import { statusLabel } from "../labels";
 import type { ShellContext } from "../shell-types";
@@ -11,7 +10,7 @@ import type { Host } from "../types";
 import { formatRate } from "./format";
 import { buildRouteHash } from "./routes";
 import { taskNotifications, taskPercent, type TaskNotification } from "./task-notifications-model";
-import { useLiveBackupProgress } from "./useLiveBackupProgress";
+import { scheduledBackupClusters, useLiveBackupProgress } from "./useLiveBackupProgress";
 
 const noOperations: ShellContext["data"]["operations"] = [];
 const noClusters: string[] = [];
@@ -40,13 +39,10 @@ export function TaskNotifications({ ctx, clusterID, scopedHosts }: {
     const hostIDs = new Set(scopedHosts.map(host => host.id));
     return data.operations.filter(op => hostIDs.has(op.host_id));
   }, [cluster, data.operations, scopedHosts]);
-  const scheduledClusters = useMemo(() => {
-    if (!opened || ctx.unavailable || !canRead) return noClusters;
-    const freshIDs = new Set(scopedHosts.filter(host => convergenceLive(host)).map(host => host.id));
-    return data.clusters
-      .filter(item => freshIDs.has(item.master_host_id) && allows(access, "inventory.read", clusterPlace(data, item.id)))
-      .map(item => item.id);
-  }, [opened, ctx.unavailable, canRead, scopedHosts, access, data.clusters]);
+  const scheduledClusters = useMemo(
+    () => (opened && canRead ? scheduledBackupClusters(ctx, scopedHosts) : noClusters),
+    [opened, canRead, ctx, scopedHosts],
+  );
   const { forOperation, scheduled } = useLiveBackupProgress(
     ctx.api, opened && !ctx.unavailable && canRead ? operations : noOperations, scopedHosts, scheduledClusters,
   );

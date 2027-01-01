@@ -28,6 +28,13 @@ assert.deepEqual(newFailures([at("s", "running")], [waiting]), []);
 assert.deepEqual(newFailures([waiting], [ignored]), [ignored]);
 assert.deepEqual(newFailures([ignored], [ignored]), []);
 
+const stopped = { ...at("a", "failed"), kind: "backup-now", error: "Backup cancelled by operator." };
+const broken = { ...stopped, error: "Backup cancelled by operator. Cleanup failed." };
+assert.deepEqual(newFailures(before, [stopped]), []);
+assert.deepEqual(newFailures(before, [broken]), [broken]);
+assert.deepEqual(taskCounts([stopped, broken]), { running: 0, failed: 1 });
+assert.deepEqual(attentionOperations([{ ...stopped, updated_at: stopped.created_at }], new Set(), Date.parse(stopped.created_at)), []);
+
 // Needs attention keeps a failed task only until it is dismissed, superseded by a later success, or a day old.
 const now = Date.parse("2026-11-12T12:00:00Z");
 const op = (id, status, updated_at, kind = "vm-power", host_id = "h1", vm_id = "vm-a", action = "shutdown") => ({ id, kind, host_id, vm_id, action, status, updated_at });

@@ -574,6 +574,10 @@ func executeAppBackupNow(ctx context.Context, store *Store, cmd protocol.Command
 			return fail(err.Error())
 		}
 	}
+	transfer, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	unregister := registerBackupTransfer(store, run.OperationID, transfer, cancel)
+	defer unregister()
 	stageFiles, copies := map[string]string{}, map[string]vmhost.AppFolderCopy{}
 	progress := vmhost.TransferProgressFrom(ctx)
 	space := &backupSpaceWriter{key: backupOperationKey{store.dir, run.OperationID}}
@@ -587,8 +591,11 @@ func executeAppBackupNow(ctx context.Context, store *Store, cmd protocol.Command
 		}
 		dest := filepath.Join(staging, path.Base(folder.volume.Filename))
 		progress.Begin(protocol.BackupProgressCapture, read, 0)
-		copied, err := readAppBackupFolder(ctx, folder, live, dest, space)
+		copied, err := readAppBackupFolder(transfer, folder, live, dest, space)
 		if err != nil {
+			if context.Cause(transfer) == errBackupCancelled {
+				return fail(protocol.BackupCancelledMessage)
+			}
 			return fail(fmt.Sprintf("folder %s could not be read: %v", folder.volume.Variable, err))
 		}
 		read += copied.Bytes
@@ -624,16 +631,21 @@ func executeAppBackupNow(ctx context.Context, store *Store, cmd protocol.Command
 		return fail(err.Error())
 	}
 	progress.Step(50, 100, appPublicationBytes(backend, manifest))
-	manifestSHA, err := backend.Publish(ctx, run.PointPath, manifest, stageFiles)
+	manifestSHA, err := backend.Publish(transfer, run.PointPath, manifest, stageFiles)
+	unregister()
 	if err != nil {
+		message := err.Error()
+		if context.Cause(transfer) == errBackupCancelled && !errors.Is(err, ErrBackupConflict) {
+			message = protocol.BackupCancelledMessage
+		}
 		if _, filesystem := backend.(filesystemBackupStorage); filesystem && !errors.Is(err, vmhost.ErrBackupPublishUncertain) {
-			return fail(err.Error())
+			return fail(message)
 		}
 		// The point may be in the repository whatever the error said.
-		if saveErr := SettleClusterBackupRun(store, appBackupRunOutcome(run, "publication", "needs_attention", err.Error(), observed), nil); saveErr != nil {
+		if saveErr := SettleClusterBackupRun(store, appBackupRunOutcome(run, "publication", "needs_attention", message, observed), nil); saveErr != nil {
 			return protocol.Result{OperationID: run.OperationID, Status: "needs_attention", Error: saveErr.Error(), ObservedAt: observed}, nil
 		}
-		return reconcileAppBackupNow(ctx, store, cmd, err.Error(), observed), nil
+		return reconcileAppBackupNow(ctx, store, cmd, message, observed), nil
 	}
 	persisted, digest, err := backend.StatPoint(ctx, run.PointPath)
 	if err != nil || digest != manifestSHA || persisted.ClusterID != store.State.ClusterID {

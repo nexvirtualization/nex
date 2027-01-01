@@ -122,12 +122,13 @@ func serveBackupRunPage(w http.ResponseWriter, r *http.Request, s *Store) {
 	servePage(w, q, cursor, generation, runs, keep, reserved, "backup run exceeds page limit", func(items []protocol.BackupRun, total int, next string) any {
 		page := protocol.BackupRunPage{Generation: generation, Items: items, Total: total, NextCursor: next, Progress: progress, AnsweredBy: s.State.HostID}
 		for _, run := range runs {
-			if run.Status == "failed" || run.Status == "missed" || run.Status == "needs_attention" {
+			status := run.SummaryStatus()
+			if status == "failed" || status == "missed" || status == "needs_attention" {
 				page.AttentionCount++
 			}
 			if run.Kind == protocol.BackupKindBackupNow || run.Kind == protocol.BackupKindScheduled || run.Kind == protocol.BackupKindPolicyRunNow {
 				if page.LastBackupRun == nil || run.UpdatedAt.After(page.LastBackupRun.UpdatedAt) {
-					page.LastBackupRun = &protocol.BackupRunSummary{Status: run.Status, UpdatedAt: run.UpdatedAt}
+					page.LastBackupRun = &protocol.BackupRunSummary{Status: status, UpdatedAt: run.UpdatedAt}
 				}
 			}
 		}

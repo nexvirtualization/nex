@@ -133,9 +133,10 @@ func (b gdriveBackupStorage) takesBackups(ctx context.Context) (driveAbout, driv
 var driveProbeTimeout = 20 * time.Second // Google can take several seconds to answer
 
 const (
-	driveProofInterval = time.Hour
-	driveProofRetry    = 10 * time.Minute // after one that ran out of time
-	driveProofCleanup  = 10 * time.Second
+	driveProofInterval     = time.Hour
+	driveProofRetry        = 10 * time.Minute // after one that ran out of time
+	driveProofCleanup      = 10 * time.Second
+	driveSharedFolderDepth = 3
 )
 
 // driveWriteProof is what this host last learned from writing to a Drive, and when it writes again.
@@ -770,7 +771,7 @@ func (b gdriveBackupStorage) claimDiskSpace(streams []vmhost.BackupStream) (func
 }
 
 // Drive accepts only consecutive bytes, but the qcow2 header arrives last. Assemble and
-// verify one disk at a time. The unlinked file also lets a resumable upload retry any offset.
+// verify each disk while uploading it. The unlinked file also lets a resumable upload retry any offset.
 func (b gdriveBackupStorage) uploadDisk(ctx context.Context, parent driveFile, name string, stream vmhost.BackupStream) (driveFile, error) {
 	if err := checkBackupSpace([]backupSpaceNeed{{root: b.stagingRoot, bytes: uint64(stream.MaxBytes)}}); err != nil {
 		return driveFile{}, err
@@ -783,20 +784,27 @@ func (b gdriveBackupStorage) uploadDisk(ctx context.Context, parent driveFile, n
 	if err := os.Remove(disk.Name()); err != nil {
 		return driveFile{}, err
 	}
+	var stored driveFile
+	upload := func(ctx context.Context, size int64) error {
+		var err error
+		stored, err = b.sendFile(ctx, parent, name, size, disk, vmhost.TransferProgressFrom(ctx))
+		return err
+	}
 	size, digest, err := stream.Send(ctx, func(_ int32, offset int64, data []byte) error {
 		_, err := disk.WriteAt(data, offset)
 		return err
 	}, func(size int64) (io.ReadCloser, error) {
 		return io.NopCloser(io.NewSectionReader(disk, 0, size)), nil
-	})
+	}, vmhost.BackupStreamOptions{Concurrency: 2, Upload: upload})
 	if err != nil {
 		return driveFile{}, err
 	}
-	return b.uploadContent(ctx, parent, driveUploadItem{name: name, size: size, digest: digest}, disk)
+	return b.checkUpload(ctx, driveUploadItem{name: name, size: size, digest: digest}, stored)
 }
 
 func (b gdriveBackupStorage) uploadItem(ctx context.Context, parent driveFile, item driveUploadItem) (driveFile, error) {
 	var body io.ReaderAt = bytes.NewReader(item.raw)
+	var progress *vmhost.TransferProgress
 	if item.raw == nil {
 		f, err := openNoFollow(item.local, syscall.O_RDONLY)
 		if err != nil {
@@ -807,23 +815,28 @@ func (b gdriveBackupStorage) uploadItem(ctx context.Context, parent driveFile, i
 			return driveFile{}, ErrBackupInvalid
 		}
 		body = f
+		progress = vmhost.TransferProgressFrom(ctx)
+		progress.Begin(protocol.BackupProgressUpload, 0, item.size)
 	}
-	return b.uploadContent(ctx, parent, item, body)
+	stored, err := b.sendFile(ctx, parent, item.name, item.size, body, progress)
+	if err != nil {
+		return driveFile{}, err
+	}
+	return b.checkUpload(ctx, item, stored)
 }
 
-func (b gdriveBackupStorage) uploadContent(ctx context.Context, parent driveFile, item driveUploadItem, body io.ReaderAt) (driveFile, error) {
+func (b gdriveBackupStorage) sendFile(ctx context.Context, parent driveFile, name string, size int64, body io.ReaderAt, progress *vmhost.TransferProgress) (driveFile, error) {
 	var acked func(int64)
-	if item.raw == nil {
-		progress := vmhost.TransferProgressFrom(ctx)
-		progress.Begin(protocol.BackupProgressUpload, 0, item.size)
+	if progress != nil {
 		acked = progress.Add
+		body = progress.UploadReader(body)
 	}
 	// The client forgets an unused ID after some days, and the files before this one can take that long.
 	id, err := b.newID(ctx)
 	if err != nil {
 		return driveFile{}, err
 	}
-	f := driveFile{ID: id, Name: item.name, Parents: []string{parent.ID}, Size: item.size}
+	f := driveFile{ID: id, Name: name, Parents: []string{parent.ID}, Size: size}
 	stored, err := b.tree.root.Upload(ctx, f, body, acked)
 	if errors.Is(err, errDriveExists) {
 		stored, err = b.tree.root.Get(ctx, f) // sent before, and the answer was lost
@@ -832,6 +845,10 @@ func (b gdriveBackupStorage) uploadContent(ctx context.Context, parent driveFile
 		return driveFile{}, drivePointGone(err)
 	}
 	b.tree.add(stored)
+	return stored, nil
+}
+
+func (b gdriveBackupStorage) checkUpload(ctx context.Context, item driveUploadItem, stored driveFile) (driveFile, error) {
 	if item.raw == nil && stored.SHA256 == "" && stored.Size == item.size {
 		// Read back the disk once, in checkStored just before committing it.
 		stored.SHA256 = item.digest
@@ -881,12 +898,97 @@ func (b gdriveBackupStorage) makeFolder(ctx context.Context, parent driveFile, n
 	return made, nil
 }
 
-// makePointFolder makes the folder of a new point, with the ID its decision must have, in the oldest of
-// the folders above it. A merged base goes only into a published point.
-func (b gdriveBackupStorage) makePointFolder(ctx context.Context, pointPath, digest string) (driveFile, error) {
+// Prepare the common folders before members can start independent scheduled backups.
+// A reconnected repository may belong to a lost cluster. Leave its contents alone.
+func (b gdriveBackupStorage) prepareEmptyRoot(ctx context.Context) error {
+	tree, err := newDrivePath(ctx, b.root(), "")
+	if err != nil {
+		return err
+	}
+	b.tree = tree
+	site := protocol.BackupNameSegment(b.repo.SiteName, "site")
+	cluster := protocol.BackupNameSegment(ClusterName(b.s), b.s.State.ClusterID)
+	// A previous attempt may have stopped partway through this exact sequence.
+	children := tree.children[tree.root.id]
+	for _, name := range []string{site, cluster, protocol.BackupLayoutVMs} {
+		if len(children) == 0 {
+			break
+		}
+		if len(children) != 1 || children[0].Name != name || children[0].MimeType != driveFolderType {
+			return nil
+		}
+		children, err = tree.root.Within(ctx, children)
+		if err != nil {
+			return err
+		}
+		tree.addListing(children)
+	}
+	if len(children) != 0 {
+		return nil
+	}
+	for _, kind := range []string{protocol.BackupLayoutVMs, protocol.BackupLayoutApps} {
+		if _, err := b.ensureFolders(ctx, []string{site, cluster, kind}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// A member can see an earlier listing than the master that prepared the folders.
+// Wait only for shared ancestors. A scheduled backup must also work without a master.
+func (b gdriveBackupStorage) waitSharedFolders(ctx context.Context, segments []string) error {
+	membership, err := Membership(b.s)
+	if err != nil || membership.MasterHostID == b.s.State.HostID {
+		return err
+	}
+	until := b.tree.now().Add(driveListingDelay)
+	for delay := time.Second; b.tree.now().Before(until); delay *= 2 {
+		if err := b.client.env.sleep(ctx, min(delay, until.Sub(b.tree.now()))); err != nil {
+			return err
+		}
+		if err := b.tree.refreshFolders(ctx, segments); err != nil {
+			return err
+		}
+		if _, err := b.tree.folders(ctx, strings.Join(segments, "/")); !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+// prepareSharedFolders ensures the shared ancestor folders (site/cluster/kind) for pointPath
+// exist, caching recent verifications and coalescing concurrent checks for the same path.
+func (b gdriveBackupStorage) prepareSharedFolders(ctx context.Context, pointPath string) error {
 	segments := strings.Split(pointPath, "/")
+	if len(segments) < driveSharedFolderDepth || slices.Contains(segments[:driveSharedFolderDepth], "") {
+		return ErrBackupInvalid
+	}
+	shared := segments[:driveSharedFolderDepth]
+	return b.client.recent.ensureShared(ctx, b.repo.GDriveSource.FolderID, strings.Join(shared, "/"), b.client.credential.reference, b.client.env.now, func(ctx context.Context) error {
+		drive := b
+		var err error
+		drive.tree, err = newDrivePath(ctx, drive.root(), strings.Join(shared[:driveSharedFolderDepth-1], "/"))
+		if err != nil {
+			return err
+		}
+		_, err = drive.ensureFolders(ctx, shared)
+		return err
+	})
+}
+
+// Recheck a missing path after taking its scoped lock. Folders includes this host's
+// recent creations even while Google omits them from the listing.
+func (b gdriveBackupStorage) ensureFolders(ctx context.Context, segments []string) (driveFile, error) {
+	if len(segments) < driveSharedFolderDepth {
+		return driveFile{}, ErrBackupInvalid
+	}
+	if _, err := b.tree.folders(ctx, strings.Join(segments[:driveSharedFolderDepth], "/")); errors.Is(err, os.ErrNotExist) {
+		if err := b.waitSharedFolders(ctx, segments[:driveSharedFolderDepth]); err != nil {
+			return driveFile{}, err
+		}
+	}
 	parent := driveFile{ID: b.tree.root.id}
-	for i, segment := range segments[:len(segments)-1] {
+	for i, segment := range segments {
 		dir := strings.Join(segments[:i+1], "/")
 		folders, err := b.tree.folders(ctx, dir)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -897,9 +999,41 @@ func (b gdriveBackupStorage) makePointFolder(ctx context.Context, pointPath, dig
 		}
 		if err == nil {
 			parent = folders[0]
-		} else if parent, err = b.makeFolder(ctx, parent, segment, nil); err != nil {
+			continue
+		}
+		release, err := b.client.recent.lockFolder(ctx, b.tree.root.id, dir)
+		if err != nil {
 			return driveFile{}, err
 		}
+		parent, err = b.ensureMissingFolder(ctx, parent, segments, i, dir)
+		release()
+		if err != nil {
+			return driveFile{}, err
+		}
+	}
+	return parent, nil
+}
+
+func (b gdriveBackupStorage) ensureMissingFolder(ctx context.Context, parent driveFile, segments []string, i int, dir string) (driveFile, error) {
+	if err := b.tree.refreshFolders(ctx, segments[i:]); err != nil {
+		return driveFile{}, err
+	}
+	folders, err := b.tree.folders(ctx, dir)
+	if err == nil {
+		return folders[0], nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return driveFile{}, err
+	}
+	return b.makeFolder(ctx, parent, segments[i], nil)
+}
+
+// A merged base goes only into a published point. Each point has its own decision ID.
+func (b gdriveBackupStorage) makePointFolder(ctx context.Context, pointPath, digest string) (driveFile, error) {
+	segments := strings.Split(pointPath, "/")
+	parent, err := b.ensureFolders(ctx, segments[:len(segments)-1])
+	if err != nil {
+		return driveFile{}, err
 	}
 	state, err := b.newID(ctx)
 	if err != nil {

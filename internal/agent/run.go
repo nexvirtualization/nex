@@ -1042,6 +1042,11 @@ func reportStorage(ctx context.Context, s *Store, m *Monitor, storage *vmhost.St
 	}
 	var clusterRequests []protocol.ClusterRequest
 	for _, request := range response.ClusterRequests {
+		if request.Action == protocol.BackupCancelAction {
+			transientClusterResults.append(s, []protocol.ClusterResult{executeBackupCancel(s, request)})
+			requestReport(cfg.reportSoon)
+			continue
+		}
 		if request.Action != "join-abandon" {
 			clusterRequests = append(clusterRequests, request)
 			continue

@@ -110,7 +110,17 @@ func TestBackupWorkloadsFailureRules(t *testing.T) {
 	skipped := run("b6", BackupKindScheduled, "d", "skipped_overlap", h(-1))
 	missed := run("b7", BackupKindScheduled, "l", "missed", h(-1))
 	missed.OccurrenceAt = h(-4)
-	src.Runs = append(src.Runs, attention, skipped, missed)
+	cancelled := run("b8", BackupKindScheduled, "k", "failed", h(-1))
+	cancelled.Stage, cancelled.Error = "cancelled", BackupCancelledMessage
+	src.Runs = append(src.Runs, attention, skipped, missed, cancelled)
+	desk := BackupWorkloads(src, mustQuery(t, "q=desk", false)).Items[0]
+	if desk.LastRun == nil || desk.LastRun.Status != "cancelled" {
+		t.Fatalf("stopped run = %+v", desk.LastRun)
+	}
+	stopped := BackupActivityFor(src, mustQuery(t, "from=2026-12-19T06:00:00Z&to=2026-12-19T12:00:00Z&slots=6&q=desk", true), workloadNow)
+	if len(stopped.Slots) != 0 {
+		t.Fatalf("cancelled run plotted as a failure: %+v", stopped.Slots)
+	}
 	page := BackupWorkloads(src, mustQuery(t, "filter=failed", false))
 	if got := fmt.Sprint(names(page)); got != "[db lone web]" || page.Counts.Failed != 3 {
 		t.Fatalf("failed = %s counts %+v", got, page.Counts)

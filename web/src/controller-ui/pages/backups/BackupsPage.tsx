@@ -52,12 +52,13 @@ import { heldFor, sendHeld } from "../../../backup-held";
 import {
   appRunNotes,
   backupOpID,
-  backupPhaseLabels,
+  backupOutcome,
+  backupPhaseTimes,
   backupProgressByOperation,
+  backupProgressLabel,
   backupReadElsewhereNote,
   backupRunKinds,
   backupSnapshotNotes,
-  backupStageLabels,
   loadRecoveryPoints,
   pageURL,
   pointEditable,
@@ -180,14 +181,6 @@ const filterChips: [BackupWorkloadFilter, string, boolean][] = [
 
 const SECONDARY_PAGE = 20;
 
-function progressPhaseText(sample: BackupProgress): string {
-  return (
-    (sample.stage && backupStageLabels[sample.stage]) ||
-    backupPhaseLabels[sample.phase] ||
-    sample.phase
-  );
-}
-
 type ForgetRepositoryBody = {
   request_id: string;
   confirmation: string;
@@ -304,7 +297,8 @@ function ScopedBackupsPage({
   const [repos, setRepos] = useState<BackupRepository[] | null>(null);
   const [policies, setPolicies] = useState<BackupPolicy[] | null>(null);
   const [snapshotPolicies, setSnapshotPolicies] = useState<SnapshotPolicy[] | null>(null);
-  const [runs, setRuns] = useState<BackupRun[] | null>(null);
+  const [rawRuns, setRuns] = useState<BackupRun[] | null>(null);
+  const runs = useMemo(() => rawRuns?.map(backupOutcome) ?? null, [rawRuns]);
   const [liveProgress, setLiveProgress] = useState<Record<string, BackupProgress>>({});
   const [answeredBy, setAnsweredBy] = useState<string>();
   const [loading, setLoading] = useState(false);
@@ -410,7 +404,7 @@ function ScopedBackupsPage({
   }, [paramFlow, canConfigure, canRunBackup]);
 
   const runsRef = useRef<BackupRun[] | null>(null);
-  runsRef.current = runs;
+  runsRef.current = rawRuns;
   const abortRef = useRef<AbortController | null>(null);
   const forgetRead = useRef<AbortController | null>(null);
   const mounted = useRef(false);
@@ -607,7 +601,7 @@ function ScopedBackupsPage({
       );
     }
     get<BackupRunPage>(`clusters/${enc}/backup-runs?${idParam}&limit=5`, controller.signal).then(
-      (page) => !controller.signal.aborted && setDetail((d) => ({ ...d, runs: page.items, runsTotal: page.total, runsError: undefined })),
+      (page) => !controller.signal.aborted && setDetail((d) => ({ ...d, runs: page.items.map(backupOutcome), runsTotal: page.total, runsError: undefined })),
       (err) => !controller.signal.aborted && setDetail((d) => ({ ...d, runsError: errorMessage(err) })),
     );
     return () => controller.abort();
@@ -1460,6 +1454,7 @@ function ScopedBackupsPage({
             <Stack gap="sm" mt="sm">
               {pendingRuns.map((run) => {
                 const sample = unavailable ? undefined : liveProgress[run.operation_id];
+                const times = sample && backupPhaseTimes(sample);
                 const pct = sample && progressPercent(sample);
                 const rate = sample && freshRate(sample.bytes_per_second, sample.observed_at, Date.now());
                 const measuredPercent = sample?.percent !== undefined && Number.isFinite(sample.percent) && sample.percent > 0;
@@ -1481,11 +1476,12 @@ function ScopedBackupsPage({
                       : <Progress value={pct} size="sm" radius="xl" color="nexBlue" animated />}
                     <Group justify="space-between" mt={4}>
                       <Text size="11px" c="dimmed">
-                        {sample ? progressPhaseText(sample) + (sample.total_bytes ? ` · ${formatBytes(sample.done_bytes)} of ${formatBytes(sample.total_bytes)}` : sample.done_bytes > 0 ? ` · ${formatBytes(sample.done_bytes)} done` : "")
+                        {sample ? backupProgressLabel(sample) + (sample.total_bytes ? ` · ${formatBytes(sample.done_bytes)} of ${formatBytes(sample.total_bytes)}` : sample.done_bytes > 0 ? ` · ${formatBytes(sample.done_bytes)} done` : "")
                           : `Stage: ${run.stage || "preparing"} (waiting for the host's first progress report)`}
                       </Text>
                       <Text size="11px" c="dimmed">{eta || `Updated ${relativeTime(run.updated_at)}`}</Text>
                     </Group>
+                    {times && <Text size="xs">{times}</Text>}
                   </Box>
                 );
               })}
@@ -1525,7 +1521,7 @@ function ScopedBackupsPage({
                           <td><b>{targetName(run.new_vm_id || run.vm_id, run.app_id)}</b>{run.policy_id && <span className="bk-muted"> · {policies?.find((p) => p.id === run.policy_id)?.name || run.policy_id.slice(0, 8)}</span>}</td>
                           <td>{runLabel(run)}</td>
                           <td>{repoName(run.repository_id)}</td>
-                          <td className="bk-muted" title={runNote(run)}>{run.status === "pending" && sample ? `${progressPhaseText(sample)} ${pct !== undefined ? `${pct}%` : "in progress"}` : runNote(run) || run.stage || "—"}</td>
+                          <td className="bk-muted" title={runNote(run)}>{run.status === "pending" && sample ? `${backupProgressLabel(sample)} ${pct !== undefined ? `${pct}%` : "in progress"}` : runNote(run) || run.stage || "—"}</td>
                           <td>{run.status === "failed" && run.stage === "stalled" ? statusDot("bad", "Stalled") : runResult(run)}</td>
                           <td title={formatDate(run.updated_at)}>{relativeTime(run.updated_at)}</td>
                           <td className="bk-actions">
@@ -1770,7 +1766,7 @@ function ScopedBackupsPage({
             </SimpleGrid>
 
             <RestoreAdvisories items={inspectRun.advisories} />
-            {inspectRun.error && (
+            {inspectRun.error && inspectRun.status !== "cancelled" && (
               <InlineAlert
                 tone={inspectRun.status === "succeeded" ? "warn" : inspectRun.status === "pending" ? "info" : "error"}
                 title={inspectRun.status === "succeeded" ? "Warning" : inspectRun.status === "pending" ? "Waiting" : "Error"}

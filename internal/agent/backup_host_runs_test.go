@@ -319,7 +319,9 @@ func TestMemberOwnBackupHoldsAMoveStep(t *testing.T) {
 
 // A member's fullest progress report, every sample at its longest, fits the advertise limit.
 func TestFullBackupProgressReportFitsTheAdvertiseLimit(t *testing.T) {
-	sample := protocol.BackupProgress{OperationID: strings.Repeat("a", 64), Phase: protocol.BackupProgressDownload, Stage: protocol.BackupProgressS3Finalize,
+	sample := protocol.BackupProgress{OperationID: strings.Repeat("a", 64), Phase: protocol.BackupProgressUpload, Percent: 99,
+		CancelHostID: strings.Repeat("h", 64), Cancelling: true,
+		CaptureSeconds: 1 << 62, VerifySeconds: 1 << 62, UploadSeconds: 1 << 62, Verifying: true,
 		DoneBytes: 1 << 50, TotalBytes: 1 << 50, BytesPerSecond: 1 << 50, ObservedAt: time.Date(2026, 12, 11, 10, 46, 22, 123456789, time.FixedZone("", -(13*3600+59*60)))}
 	body, err := json.Marshal(map[string]any{"backup_progress": slices.Repeat([]protocol.BackupProgress{sample}, protocol.MaxBackupRunPageProgress)})
 	if err != nil {

@@ -211,6 +211,22 @@ class APIContractTests(unittest.TestCase):
         self.assertIn('400', operation['responses'])
         self.assertIn('409', operation['responses'])
 
+    def test_backup_cancel_targets_the_executing_host(self):
+        if self.contract_file != 'openapi.json':
+            return
+        schemas = self.api['components']['schemas']
+        operation = self.api['paths']['/api/v1/hosts/{id}/backup-runs/{operation_id}/cancel']['post']
+        self.assertEqual(operation['x-permissions'], ['backup.cancel'])
+        self.assertEqual(operation['security'], [{'AdminSession': []}, {'BearerToken': []}])
+        self.assertFalse(operation['requestBody']['content']['application/json']['schema']['additionalProperties'])
+        response = operation['responses']['202']['content']['application/json']['schema']
+        self.assertEqual(response['required'], ['operation_id'])
+        self.assertIn('backup-cancel', schemas['ClusterRequest']['properties']['action']['enum'])
+        self.assertIn('backup_operation_id', schemas['ClusterRequest']['properties'])
+        peer = json.loads((ROOT / 'docs/api/peer-openapi.json').read_text())['components']['schemas']
+        for field in ('cancel_host_id', 'cancelling'):
+            self.assertEqual(schemas['BackupProgress']['properties'][field], peer['BackupProgress']['properties'][field])
+
     def test_backup_history_page_contract(self):
         if self.contract_file != 'openapi.json':
             return

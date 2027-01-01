@@ -22838,13 +22838,15 @@
             "description": "Set on a backup-scheduled run that an operator's run of the whole job started, not the schedule; omitted otherwise."
           },
           "stage": {
-            "type": "string"
+            "type": "string",
+            "description": "A clean operator cancellation has stage cancelled and status failed."
           },
           "status": {
             "type": "string"
           },
           "error": {
-            "type": "string"
+            "type": "string",
+            "description": "A clean cancellation reports “Backup cancelled by operator.”"
           },
           "full_reason": {
             "type": "string",

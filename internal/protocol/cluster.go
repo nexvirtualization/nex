@@ -1671,6 +1671,12 @@ func (m ClusterMembership) Valid() error {
 	return nil
 }
 
+const (
+	BackupCancelAction     = "backup-cancel"
+	BackupCancelUnknown    = "Backup run not found."
+	BackupCancelledMessage = "Backup cancelled by operator."
+)
+
 // ClusterRequest and ClusterResult are a transient Controller/Core envelope carried by one
 // report round trip. Core owns each decision: the master owns invitations and preflights,
 // while a joining host durably fences its own command for join-abandon.
@@ -1690,8 +1696,9 @@ type ClusterRequest struct {
 	// Recovery is the body of the recovery-discover and recovery-preflight actions.
 	Recovery *RecoveryPlan `json:"recovery,omitempty"`
 	// Apps is the body of the apps-* actions.
-	Apps           *AppsQuery           `json:"apps,omitempty"`
-	RestorePreview *RestorePreviewQuery `json:"restore_preview,omitempty"`
+	Apps              *AppsQuery           `json:"apps,omitempty"`
+	RestorePreview    *RestorePreviewQuery `json:"restore_preview,omitempty"`
+	BackupOperationID string               `json:"backup_operation_id,omitempty"`
 	// BackupSignIn is the body of the backup-sign-in-* actions.
 	BackupSignIn *BackupSignInCall `json:"backup_sign_in,omitempty"`
 }
@@ -1699,6 +1706,13 @@ type ClusterRequest struct {
 func (r ClusterRequest) Valid() error {
 	if r.RequestID == "" || len(r.RequestID) > 128 || r.ClusterID == "" || r.HostID == "" {
 		return errors.New("cluster request does not address a host")
+	}
+	if r.BackupOperationID != "" || r.Action == BackupCancelAction {
+		only := ClusterRequest{RequestID: r.RequestID, ClusterID: r.ClusterID, HostID: r.HostID, Action: BackupCancelAction, BackupOperationID: r.BackupOperationID}
+		if r != only || !ValidSnapshotOperationID(r.BackupOperationID) {
+			return errors.New("invalid backup cancellation request")
+		}
+		return nil
 	}
 	if r.BackupSignIn != nil || strings.HasPrefix(r.Action, "backup-sign-in-") {
 		only := ClusterRequest{RequestID: r.RequestID, ClusterID: r.ClusterID, HostID: r.HostID, Action: r.Action, BackupSignIn: r.BackupSignIn}

@@ -64,6 +64,56 @@ func uploadDriveTestFile(t *testing.T, c *driveClient, r *driveRoot, content []b
 	return f
 }
 
+func TestDriveUploadChunkBounds(t *testing.T) {
+	for elapsed, want := range map[time.Duration]int64{
+		0:                256 << 20,
+		3 * time.Second:  42*driveMiB + 512<<10,
+		10 * time.Minute: 256 << 10,
+	} {
+		if got := nextDriveUploadChunk(32*driveMiB, elapsed); got != want {
+			t.Errorf("32 MiB in %s: next chunk is %d bytes, want %d", elapsed, got, want)
+		}
+	}
+}
+
+func TestDriveUploadAdjustsToLink(t *testing.T) {
+	fake := newFakeDrive(t)
+	c, r := fake.newRepository(t)
+	// Make the first PUT slow and the second fast, independent of the test runner.
+	start := fake.now()
+	var elapsed atomic.Int64
+	c.env.now = func() time.Time { return start.Add(time.Duration(elapsed.Load())) }
+	fake.inject(
+		&fakeDriveFault{on: "chunk", times: 1, before: func() { elapsed.Add(int64(32 * time.Second)) }},
+		&fakeDriveFault{on: "chunk", times: 1, before: func() { elapsed.Add(int64(400 * time.Millisecond)) }})
+	content := driveTestContent(76 * driveMiB)
+	var acked []int64
+	f, err := r.Upload(t.Context(), newDriveUpload(t, c, r, content), bytes.NewReader(content), func(n int64) { acked = append(acked, n) })
+	if err != nil || f.SHA256 != sha256Hex(content) {
+		t.Fatalf("upload: %+v %v", f, err)
+	}
+	if want := []int64{32 * driveMiB, 4 * driveMiB, 40 * driveMiB}; !slices.Equal(acked, want) {
+		t.Fatalf("acknowledged %v, want %v", acked, want)
+	}
+}
+
+func TestDriveUploadResumesAfterPartialAndLostReply(t *testing.T) {
+	fake := newFakeDrive(t)
+	c, r := fake.newRepository(t)
+	fake.inject(
+		&fakeDriveFault{on: "chunk", times: 1, keep: 256 << 10},
+		&fakeDriveFault{on: "chunk", times: 1, keep: 512 << 10, lostReply: true})
+	content := driveTestContent(driveMiB + 1)
+	var acked []int64
+	f, err := r.Upload(t.Context(), newDriveUpload(t, c, r, content), bytes.NewReader(content), func(n int64) { acked = append(acked, n) })
+	if err != nil || f.SHA256 != sha256Hex(content) || fake.count("status") != 1 {
+		t.Fatalf("upload: %+v %v, %d probes", f, err, fake.count("status"))
+	}
+	if want := []int64{256 << 10, 512 << 10, 256<<10 + 1}; !slices.Equal(acked, want) {
+		t.Fatalf("acknowledged %v, want %v", acked, want)
+	}
+}
+
 func TestDriveUploadResumesAfterDrop(t *testing.T) {
 	fake := newFakeDrive(t)
 	c, r := fake.newRepository(t)
@@ -80,8 +130,12 @@ func TestDriveUploadResumesAfterDrop(t *testing.T) {
 	if fake.received > 132*driveMiB || fake.count("start") != 1 {
 		t.Fatalf("sent %d MiB in %d uploads", fake.received/driveMiB, fake.count("start"))
 	}
-	if want := []int64{32 * driveMiB, 32 * driveMiB, 32 * driveMiB, 4 * driveMiB}; !slices.Equal(acked, want) {
-		t.Fatalf("acknowledged %v, want %v", acked, want)
+	var total int64
+	for _, n := range acked {
+		total += n
+	}
+	if total != int64(len(content)) || fake.count("status") != 1 || acked[0] != 32*driveMiB {
+		t.Fatalf("acknowledged %v after %d probes", acked, fake.count("status"))
 	}
 }
 
@@ -108,9 +162,10 @@ func TestDriveUploadLostReplyKeepsOneFile(t *testing.T) {
 			fake.forgetful = forgetful
 			content := []byte("a small disk")
 			fake.inject(&fakeDriveFault{on: "chunk", times: 1, lostReply: true})
-			f, err := r.Upload(t.Context(), newDriveUpload(t, c, r, content), bytes.NewReader(content), nil)
-			if err != nil || f.SHA256 != sha256Hex(content) || fake.received != int64(len(content)) {
-				t.Fatalf("upload: %+v %v, %d bytes sent", f, err, fake.received)
+			var acked int64
+			f, err := r.Upload(t.Context(), newDriveUpload(t, c, r, content), bytes.NewReader(content), func(n int64) { acked += n })
+			if err != nil || f.SHA256 != sha256Hex(content) || fake.received != int64(len(content)) || acked != fake.received {
+				t.Fatalf("upload: %+v %v, %d bytes sent, %d acknowledged", f, err, fake.received, acked)
 			}
 			if files, err := r.List(t.Context(), ""); err != nil || len(files) != 1 {
 				t.Fatalf("listed: %+v %v", files, err)
@@ -450,7 +505,9 @@ func TestDriveProgressRenewsPatience(t *testing.T) {
 	busy := func(skip int) *fakeDriveFault {
 		return &fakeDriveFault{on: "chunk", skip: skip, times: 12, status: 503}
 	}
-	fake.inject(busy(0), busy(1), busy(2)) // twelve refusals before each of three chunks
+	// Twelve refusals before each of the first three chunks. Keep each PUT
+	// at least four seconds long so all three are needed.
+	fake.inject(busy(0), busy(1), busy(2), &fakeDriveFault{on: "chunk", before: func() { fake.advance(4 * time.Second) }})
 	uploadDriveTestFile(t, c, r, driveTestContent(65*driveMiB))
 	total := time.Duration(0)
 	for _, wait := range fake.waits {

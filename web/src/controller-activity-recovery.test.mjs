@@ -4,7 +4,7 @@ import { useState } from "react";
 import { bundleTestModule, fullAccess } from "./test-helpers.mjs";
 import { mountUI, uiNodes } from "./ui-state-test-helpers.mjs";
 
-globalThis.document = { documentElement: {} };
+globalThis.document = { documentElement: {}, addEventListener() {}, removeEventListener() {} };
 globalThis.window = { setInterval: () => 0, clearInterval() {} };
 const { ActivityPage } = await import(bundleTestModule(
   new URL("./controller-ui/pages/activity/ActivityPage.tsx", import.meta.url), "controller-activity-recovery", true,

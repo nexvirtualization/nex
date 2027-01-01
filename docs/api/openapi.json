@@ -12328,6 +12328,180 @@
         ]
       }
     },
+    "/api/v1/hosts/{id}/backup-runs/{operation_id}/cancel": {
+      "post": {
+        "operationId": "cancelBackupRun",
+        "summary": "Stop a running backup",
+        "description": "Asks the executing host to stop one backup and returns the run ID when accepted. Check backup runs for the final outcome.",
+        "tags": [
+          "Client → Controller"
+        ],
+        "security": [
+          {
+            "AdminSession": []
+          },
+          {
+            "BearerToken": []
+          }
+        ],
+        "x-introduced-version": "development",
+        "x-audience": "client",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "The cancel_host_id from live backup progress. Omitted from progress when the caller cannot stop the run."
+          },
+          {
+            "name": "operation_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+            },
+            "description": "The operation_id from the same progress sample."
+          }
+        ],
+        "x-permissions": [
+          "backup.cancel"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Core accepted the stop request. A backup already committed can still finish successfully.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "operation_id": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+                    }
+                  },
+                  "required": [
+                    "operation_id"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid operation ID or request body.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The account cannot stop backups here.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown host or backup run, or host outside the account’s scope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The host cannot stop this run.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "499": {
+            "description": "The client disconnected before the answer arrived. Check the run before retrying.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The Controller could not process the request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The host is offline, revoked or no longer reporting.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "The host did not answer in time. Accounts without configuration access receive a masked error. Check the run before retrying.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ClusterResult"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/clusters/{id}/backup-restore/preview": {
       "post": {
         "operationId": "previewBackupRestore",
@@ -24857,7 +25031,7 @@
       "get": {
         "operationId": "protectionSummary",
         "summary": "Read cluster workload protection",
-        "description": "Returns the latest recorded backup outcome per VM and application. An absent workload or time has no known value.",
+        "description": "Returns the latest backup outcome per VM and application, skipping pending and cancelled runs. An absent workload or time has no known value.",
         "tags": [
           "Client → Controller"
         ],
@@ -34163,7 +34337,8 @@
               "backup-restore-preview",
               "backup-sign-in-start",
               "backup-sign-in-complete",
-              "backup-sign-in-cancel"
+              "backup-sign-in-cancel",
+              "backup-cancel"
             ]
           },
           "member_host_id": {
@@ -34247,6 +34422,11 @@
               }
             ],
             "description": "Body of the backup-sign-in-* actions, which carry nothing else. They go to the cluster master, and the Controller stores nothing about them."
+          },
+          "backup_operation_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$",
+            "description": "Required only for backup-cancel. The executing host receives the backup run ID as the only action payload."
           }
         },
         "required": [
@@ -34440,7 +34620,7 @@
           "observed_at"
         ],
         "x-go-type": "protocol.ClusterResult",
-        "description": "The master's answer to one ClusterRequest, on its next report. A result whose cluster, host or request_id does not match the pending request, or which succeeded without an unexpired invitation, is discarded as if it had not arrived."
+        "description": "The cluster, host and request_id must match the pending ClusterRequest. A successful invite carries an unexpired invitation. For backup-cancel, succeeded means the host accepted the request. The backup run carries the final outcome."
       },
       "ClusterJoinStatus": {
         "type": "object",
@@ -42363,13 +42543,15 @@
             "description": "Set on a backup-scheduled run that an operator's run of the whole job started, not the schedule; omitted otherwise."
           },
           "stage": {
-            "type": "string"
+            "type": "string",
+            "description": "A clean operator cancellation has stage cancelled and status failed."
           },
           "status": {
             "type": "string"
           },
           "error": {
-            "type": "string"
+            "type": "string",
+            "description": "A clean cancellation reports “Backup cancelled by operator.”"
           },
           "full_reason": {
             "type": "string",
@@ -45641,7 +45823,7 @@
       "BackupRunSummary": {
         "type": "object",
         "x-go-type": "protocol.BackupRunSummary",
-        "description": "Latest backup run over the unfiltered retained history.",
+        "description": "Latest backup run over the unfiltered retained history. An operator cancellation has status cancelled.",
         "properties": {
           "status": {
             "type": "string"
@@ -45690,7 +45872,7 @@
           "attention_count": {
             "type": "integer",
             "minimum": 0,
-            "description": "Failed, missed or needs-attention runs in the unfiltered retained history."
+            "description": "Failed, missed or needs-attention runs in the unfiltered retained history, excluding clean operator cancellations."
           },
           "last_backup_run": {
             "anyOf": [
@@ -45776,6 +45958,34 @@
             "minimum": 0,
             "maximum": 1125899906842624,
             "description": "Smoothed rate; omitted (zero) before the first measurement or when the last sample is older than max(10 s, three sample intervals)."
+          },
+          "capture_seconds": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Elapsed whole seconds in capture across this run. Verification and upload can overlap."
+          },
+          "verify_seconds": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Elapsed whole seconds in verify across this run. Verification and upload can overlap."
+          },
+          "upload_seconds": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Elapsed whole seconds in upload across this run. Verification and upload can overlap."
+          },
+          "verifying": {
+            "type": "boolean",
+            "description": "True while Core verifies a staged disk alongside its upload. The byte counters and rate describe the upload."
+          },
+          "cancel_host_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$",
+            "description": "The host that can stop this backup. Use with operation_id when present and cancelling is false or absent."
+          },
+          "cancelling": {
+            "type": "boolean",
+            "description": "True while the host processes an accepted stop request. Check the backup run for the final outcome."
           },
           "observed_at": {
             "type": "string",
@@ -50670,7 +50880,8 @@
             "type": "string"
           },
           "stage": {
-            "type": "string"
+            "type": "string",
+            "description": "A clean operator cancellation has stage cancelled and status failed."
           },
           "status": {
             "type": "string"
@@ -50711,7 +50922,7 @@
           "attention_count": {
             "type": "integer",
             "minimum": 0,
-            "description": "Failed, missed or needs-attention runs in the unfiltered retained history."
+            "description": "Failed, missed or needs-attention runs in the unfiltered retained history, excluding clean operator cancellations."
           },
           "items": {
             "type": "array",
@@ -50726,7 +50937,7 @@
             "items": {
               "$ref": "#/components/schemas/BackupProgress"
             },
-            "description": "Available live samples for the cluster’s pending runs, independent of this page’s items."
+            "description": "Live samples for all pending runs in the cluster. Only accounts allowed to stop backups on the executing host receive cancel_host_id."
           }
         },
         "additionalProperties": false,
@@ -56620,7 +56831,7 @@
       "BackupWorkloadRun": {
         "type": "object",
         "x-go-type": "protocol.BackupWorkloadRun",
-        "description": "A workload's latest finished backup run.",
+        "description": "A workload's latest finished backup run. An operator cancellation has status cancelled.",
         "properties": {
           "status": {
             "type": "string"

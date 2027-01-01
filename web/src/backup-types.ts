@@ -270,12 +270,18 @@ export type BackupRunPage = BackupPage<BackupRun> & {
 // It is an observation, never part of the run record.
 export type BackupProgress = {
   operation_id: string;
+  cancel_host_id?: string;
+  cancelling?: boolean;
   phase: "capture" | "verify" | "upload" | "download" | "restore";
   stage?: "s3-finalize-multipart" | "s3-readback";
   percent?: number;
   done_bytes: number;
   total_bytes?: number;
   bytes_per_second?: number;
+  capture_seconds?: number;
+  verify_seconds?: number;
+  upload_seconds?: number;
+  verifying?: boolean;
   observed_at: string;
 };
 // Core measures the percentage of a whole backup; a restore shows how far its current step is.
@@ -288,18 +294,42 @@ export function progressPercent({ percent, done_bytes, total_bytes }: Pick<Backu
   }
   return Math.floor(Math.max(0, Math.min(100, (100 * done_bytes) / total_bytes)));
 }
-export const backupPhaseLabels: Record<BackupProgress["phase"], string> = {
+const backupPhaseLabels: Record<BackupProgress["phase"], string> = {
   capture: "Capturing disks", verify: "Verifying", upload: "Uploading", download: "Downloading", restore: "Writing disks",
 };
-export const backupStageLabels: Record<NonNullable<BackupProgress["stage"]>, string> = {
+const backupStageLabels: Record<NonNullable<BackupProgress["stage"]>, string> = {
   "s3-finalize-multipart": "Finalizing multipart upload",
   "s3-readback": "Reading back from S3",
 };
+export function backupProgressLabel({ phase, stage, verifying, cancelling }: BackupProgress): string {
+  if (cancelling) return "Stopping";
+  if (phase === "upload" && verifying) return "Uploading and verifying";
+  return (stage && backupStageLabels[stage]) || backupPhaseLabels[phase] || phase;
+}
+
+// Verification and upload may overlap, so their elapsed times are shown separately.
+export function backupPhaseTimes(sample: BackupProgress): string {
+  return [
+    sample.capture_seconds && `Capture ${duration(sample.capture_seconds)}`,
+    sample.verify_seconds && `Verify ${duration(sample.verify_seconds)}`,
+    sample.upload_seconds && `Upload ${duration(sample.upload_seconds)}`,
+  ].filter(Boolean).join(" · ");
+}
+
 // The Controller operations whose ID is also the Core run's operation_id, so their tasks join samples.
 export const backupRunKinds: Record<string, true> = {
   "backup-now": true, "backup-policy-run-now": true, "backup-restore-as-new": true, "backup-restore-replace": true,
   "app-backup-now": true, "app-restore-replace": true, "app-restore-recreate": true,
 };
+
+export const backupCreationKinds = new Set(["backup-now", "app-backup-now", "backup-policy-run-now", "backup-scheduled"]);
+
+// Core records an unsuccessful run. Controller tasks carry its reason but not the stage.
+export function backupOutcome<T extends { status: string; kind?: string; stage?: string; error?: string }>(item: T): T {
+  if (item.status !== "failed" || !backupCreationKinds.has(item.kind ?? "")) return item;
+  return item.stage === "cancelled" || (!item.stage && item.error === "Backup cancelled by operator.")
+    ? { ...item, status: "cancelled" } : item;
+}
 
 // backupProgressByOperation keys every live sample of the given first pages by run; a page that
 // could not be read contributes nothing, so its runs show no meter rather than an old one.
@@ -496,6 +526,7 @@ export function appRunNotes(run: BackupRun, label?: (variable: string) => string
 }
 // A restore Core reports as succeeded can still carry an error ("restored but cannot start"): a warning, never a clean success.
 export function appRunResult(run: Pick<BackupRun, "kind" | "status" | "error">): { tone: "ok" | "warn" | "bad" | "info" | "neutral"; label: string } {
+  if (run.status === "cancelled") return { tone: "neutral", label: "Cancelled" };
   if (run.status === "succeeded") return run.error ? { tone: "warn", label: run.kind.startsWith("app-restore") ? "Restored with a problem" : "Succeeded with a warning" } : { tone: "ok", label: "Succeeded" };
   if (run.status === "failed") return { tone: "bad", label: "Failed" };
   if (run.status === "needs_attention") return { tone: "warn", label: "Needs attention" };

@@ -46,6 +46,7 @@ import {
   IconSettings,
   IconShow,
   IconSite,
+  IconStop,
   IconUpload,
   IconWarning,
 } from "../../../icons";
@@ -60,9 +61,11 @@ import {
 } from "../..";
 import { allows, clusterPlace, refusal } from "../../../access";
 import {
-  backupPhaseLabels,
+  backupCreationKinds,
+  backupOutcome,
+  backupPhaseTimes,
+  backupProgressLabel,
   backupRunKinds,
-  backupStageLabels,
   progressPercent,
   type BackupProgress,
 } from "../../../backup-types";
@@ -76,7 +79,7 @@ import {
   formatTimeLeft,
 } from "../../format";
 import { diskMigrationCards, freshRate } from "../../task-notifications-model";
-import { ADOPTED_OUTCOME_PREFIX, useLiveBackupProgress } from "../../useLiveBackupProgress";
+import { ADOPTED_OUTCOME_PREFIX, scheduledBackupClusters, useLiveBackupProgress } from "../../useLiveBackupProgress";
 import { readPaginationMeta } from "../../../inventory-data";
 import { draftCluster, reopenDraft } from "../../../vm-draft";
 import {
@@ -115,6 +118,8 @@ import type {
 import { emptyRecord, recoveryStorage, usableRecord, usableStorageIDs } from "./recovery-model";
 
 type ActivityTab = "tasks" | "audit" | "recovery";
+
+const noClusters: string[] = [];
 type TaskFilter = "All" | "Active" | "Succeeded" | "Failed";
 type RecoveryStep = "storage" | "vms" | "review" | "progress";
 
@@ -222,10 +227,6 @@ function auditTarget(entry: Audit, data: Data): { target: string; check?: string
     data.sites.find((s) => s.id === entry.resource_id)?.name ||
     entry.resource_id;
   return { target, check };
-}
-
-function backupProgressLabel(progress: BackupProgress): string {
-  return (progress.stage && backupStageLabels[progress.stage]) || backupPhaseLabels[progress.phase] || progress.phase;
 }
 
 function normalizeTab(raw: string | null): ActivityTab {
@@ -1415,6 +1416,48 @@ function GuidedRecoveryPanel({
   );
 }
 
+function StopBackup({ api, host, runID, title }: { api: API; host: Host; runID: string; title: string }) {
+  const [opened, setOpened] = useState(false);
+  const [error, setError] = useState("");
+  const [accepted, setAccepted] = useState(false);
+
+  async function stop() {
+    setError("");
+    try {
+      await api(`hosts/${encodeURIComponent(host.id)}/backup-runs/${encodeURIComponent(runID)}/cancel`, "POST", {});
+      setAccepted(true);
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  }
+
+  if (accepted) return <Text size="sm" role="status">Stopping…</Text>;
+  return (
+    <>
+      <Button size="xs" variant="white" c="red.9" leftSection={<IconStop size={14} aria-hidden />}
+        aria-label={`Stop backup · ${title}`} onClick={() => { setError(""); setOpened(true); }}>
+        Stop
+      </Button>
+      <ConfirmModal
+        opened={opened}
+        onClose={() => setOpened(false)}
+        onConfirm={stop}
+        title="Stop this backup?"
+        targetName={runID}
+        requireTypedConfirmation={false}
+        confirmLabel="Stop backup"
+        cancelLabel="Keep running"
+        error={error}
+        description={<>
+          <strong>{title}</strong> on {host.hostname || host.id}
+          <Text size="xs" mb="sm" style={{ overflowWrap: "anywhere" }}>Run {runID}</Text>
+          Only this run will stop. Other backups, completed recovery points and future schedules stay unchanged.
+        </>}
+      />
+    </>
+  );
+}
+
 export function ActivityPage({
   ctx,
   clusterID,
@@ -1471,8 +1514,8 @@ export function ActivityPage({
           ...olderOps.filter((o) => !data.operations.some((cur) => cur.id === o.id)),
         ]
       : data.operations;
-    if (!clusterID || clusterID === "*") return merged;
-    return merged.filter((o) => scopedHostIDs.has(o.host_id));
+    const scoped = !clusterID || clusterID === "*" ? merged : merged.filter((o) => scopedHostIDs.has(o.host_id));
+    return scoped.map(backupOutcome);
   }, [data.operations, olderOps, clusterID, scopedHostIDs]);
 
   // Open detail modal automatically when navigating to a specific highlighted task item.
@@ -1509,7 +1552,7 @@ export function ActivityPage({
 
   // Keep open modal in sync with live operation updates.
   const liveSelectedOp = useMemo(
-    () => (selectedOp ? allOperations.find((o) => o.id === selectedOp.id) ?? selectedOp : null),
+    () => (selectedOp ? allOperations.find((o) => o.id === selectedOp.id) ?? backupOutcome(selectedOp) : null),
     [selectedOp, allOperations],
   );
   const retryDraftCluster = liveSelectedOp?.kind === "vm-create" && liveSelectedOp.status === "failed"
@@ -1574,7 +1617,14 @@ export function ActivityPage({
     [convergences, unavailable],
   );
 
-  const { forOperation: backupProgressFor } = useLiveBackupProgress(ctx.api, allOperations, data.hosts);
+  const scheduledClusters = useMemo(
+    () => (activeTab === "tasks" ? scheduledBackupClusters(ctx, scopedHosts) : noClusters),
+    [activeTab, ctx, scopedHosts],
+  );
+
+  const { forOperation: backupProgressFor, clusterForOperation: backupClusterFor, scheduled, unlisted } = useLiveBackupProgress(
+    ctx.api, allOperations, scopedHosts, scheduledClusters,
+  );
 
   // An unfinished task a host has taken on is only last known while that host is not reporting.
   const lastKnown = (op: Operation) => {
@@ -1582,15 +1632,38 @@ export function ActivityPage({
     return unfinished.has(op.status) && op.status !== "queued" && !(host && convergenceLive(host, unavailable));
   };
 
+  function backupCard(id: string, hostID: string, title: string, progress: BackupProgress, kind?: string, sampleClusterID?: string) {
+    const targetHostID = progress.cancel_host_id || hostID;
+    const host = targetHostID
+      ? scopedHosts.find(h => h.id === targetHostID && (!sampleClusterID || h.cluster_id === sampleClusterID))
+      : undefined;
+    const live = targetHostID
+      ? !!host && convergenceLive(host, unavailable)
+      : !unavailable && !!sampleClusterID && scopedHosts.some(h => h.cluster_id === sampleClusterID && convergenceLive(h, unavailable));
+    const canStop = live && !!progress.cancel_host_id && !!host && !progress.cancelling && (!kind || backupCreationKinds.has(kind))
+      && allows(ctx.access, "backup.cancel", clusterPlace(data, host.cluster_id));
+    return {
+      id, hostID: host?.id || hostID, title, live, stopHost: canStop ? host : undefined,
+      phaseText: backupProgressLabel(progress),
+      progress: { ...progress, bytes_per_second: freshRate(progress.bytes_per_second, progress.observed_at, Date.now()) },
+    };
+  }
+
   const activeTransfers = [
     ...allOperations.flatMap(op => {
       const progress = backupProgressFor(op);
-      return progress ? [{
-        id: op.id, hostID: op.host_id, title: taskLabel(op, data.vms), live: !lastKnown(op),
-        phaseText: backupProgressLabel(progress),
-        progress: { ...progress, bytes_per_second: freshRate(progress.bytes_per_second, progress.observed_at, Date.now()) },
-      }] : [];
+      const opClusterID = scopedHosts.find(h => h.id === op.host_id)?.cluster_id
+        || data.hosts.find(h => h.id === op.host_id)?.cluster_id
+        || backupClusterFor(op);
+      return progress ? [backupCard(op.id, op.host_id, taskLabel(op, data.vms), progress, op.kind, opClusterID)] : [];
     }),
+    ...scheduled.map(({ run, progress, clusterID: sampleClusterID }) => {
+      const name = data.vms.find(vm => vm.id === run.vm_id)?.name || run.vm_id || run.app_id || run.operation_id;
+      const runClusterID = sampleClusterID || (run as { cluster_id?: string }).cluster_id;
+      return backupCard(run.operation_id, run.host_id || "", `Scheduled backup · ${name}`, progress, undefined, runClusterID);
+    }),
+    ...unlisted.map(({ clusterID: sampleClusterID, progress }) =>
+      backupCard(progress.operation_id, "", `Backup · ${progress.operation_id}`, progress, undefined, sampleClusterID)),
     ...diskMigrationCards(scopedHosts, allOperations, data.vms, unavailable, Date.now()),
   ];
 
@@ -2253,9 +2326,12 @@ export function ActivityPage({
                   );
                 })}
 
-                {activeTransfers.map(({ id, hostID, title, live, phaseText, progress }) => {
+                {activeTransfers.map(transfer => {
+                  const { id, hostID, title, live, phaseText, progress } = transfer;
+                  const stopHost = "stopHost" in transfer && transfer.stopHost;
                   const pct = progressPercent(progress);
                   const disk = "vm_id" in progress;
+                  const times = live && !disk && backupPhaseTimes(progress);
                   const rate = live ? formatRate(progress.bytes_per_second) : "";
                   const network = progress.phase === "download" || progress.phase === "upload";
                   return (
@@ -2278,7 +2354,7 @@ export function ActivityPage({
                                 {title}
                               </Text>
                               <Text size="sm" style={{ overflowWrap: "anywhere" }}>
-                                {phaseText} · {hostName(hostID)}
+                                {phaseText} · <span style={{ display: "inline-block", maxWidth: "100%" }}>{hostID ? hostName(hostID) : "Host unknown"}</span>
                               </Text>
                             </Box>
                           </Group>
@@ -2307,6 +2383,12 @@ export function ActivityPage({
                           )}
                           {!live && <StatusBadge status="unknown" label="State unknown" size="xs" />}
                         </Group>
+                        {(times || stopHost) && (
+                          <Group gap="xs" justify="flex-end">
+                            {times && <Text size="xs" flex={1}>{times}</Text>}
+                            {stopHost && <StopBackup key={progress.operation_id} api={ctx.api} host={stopHost} runID={progress.operation_id} title={title} />}
+                          </Group>
+                        )}
                         {!live && (
                           <Text size="xs" c="orange">
                             {LAST_KNOWN_TEXT}

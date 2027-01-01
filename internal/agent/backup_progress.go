@@ -3,10 +3,13 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nexvirtualization/nex/internal/protocol"
@@ -19,8 +22,59 @@ import (
 var backupProgressSources sync.Map // operation ID → *backupProgressSource
 
 type backupProgressSource struct {
+	transfer atomic.Pointer[backupTransfer]
 	sample   func() (protocol.BackupProgress, bool)
 	received time.Time // when this host received a member's sample; zero for its own work
+}
+
+var errBackupCancelled = errors.New(protocol.BackupCancelledMessage)
+
+type backupTransfer struct {
+	hostID, clusterID string
+	ctx               context.Context
+	cancel            context.CancelCauseFunc
+}
+
+// Only the local capture and publication can be interrupted. Snapshot cleanup,
+// application holds and reconciliation continue on the worker's parent context.
+func registerBackupTransfer(s *Store, id string, ctx context.Context, cancel context.CancelCauseFunc) func() {
+	value, ok := backupProgressSources.Load(id)
+	if !ok || !value.(*backupProgressSource).received.IsZero() {
+		return func() {}
+	}
+	source := value.(*backupProgressSource)
+	transfer := &backupTransfer{s.State.HostID, s.State.ClusterID, ctx, cancel}
+	source.transfer.Store(transfer)
+	return func() { source.transfer.CompareAndSwap(transfer, nil) }
+}
+
+func executeBackupCancel(s *Store, r protocol.ClusterRequest) protocol.ClusterResult {
+	result := protocol.ClusterResult{RequestID: r.RequestID, HostID: r.HostID, ClusterID: r.ClusterID, ObservedAt: time.Now().UTC(), Status: "failed"}
+	if r.Action != protocol.BackupCancelAction || r.Valid() != nil || r.ClusterID != s.State.ClusterID || r.HostID != s.State.HostID {
+		result.Error = "Invalid backup cancellation target."
+		return result
+	}
+	if source, ok := backupProgressSources.Load(r.BackupOperationID); ok {
+		if transfer := source.(*backupProgressSource).transfer.Load(); transfer != nil && transfer.hostID == r.HostID && transfer.clusterID == r.ClusterID {
+			transfer.cancel(errBackupCancelled)
+			if context.Cause(transfer.ctx) == errBackupCancelled {
+				result.Status = "succeeded"
+				return result
+			}
+		}
+	}
+	run, err := loadClusterBackupRun(s, r.BackupOperationID)
+	switch {
+	case errors.Is(err, os.ErrNotExist), err == nil && (run.ClusterID != r.ClusterID || run.HostID != "" && run.HostID != r.HostID):
+		result.Error = protocol.BackupCancelUnknown
+	case err != nil:
+		result.Error = "Could not read the backup run."
+	case run.Status == "failed" && run.Stage == "cancelled":
+		result.Status = "succeeded"
+	default:
+		result.Error = "This run is no longer transferring a backup."
+	}
+	return result
 }
 
 // backupProgressNow is the clock relayed samples age by.
@@ -129,7 +183,16 @@ func backupProgressOf(id string) (protocol.BackupProgress, bool) {
 	if !ok {
 		return protocol.BackupProgress{}, false
 	}
-	return source.(*backupProgressSource).sample()
+	live := source.(*backupProgressSource)
+	sample, ok := live.sample()
+	if transfer := live.transfer.Load(); ok && transfer != nil {
+		cause := context.Cause(transfer.ctx)
+		if cause == nil || cause == errBackupCancelled {
+			sample.CancelHostID = transfer.hostID
+			sample.Cancelling = cause == errBackupCancelled
+		}
+	}
+	return sample, ok
 }
 
 // relayPeerBackupProgress keeps the member's sample of id from its latest pending reply, or
@@ -172,6 +235,7 @@ func keepRelayedBackupProgress(current any, sample protocol.BackupProgress) {
 		progress := sample
 		if age > stale {
 			progress.BytesPerSecond = 0
+			progress.CancelHostID, progress.Cancelling = "", false
 		}
 		return progress, true
 	}
@@ -183,6 +247,9 @@ func backupRunPageProgress(runs []protocol.BackupRun) []protocol.BackupProgress 
 	var progress []protocol.BackupProgress
 	for _, run := range runs {
 		if sample, ok := backupProgressOf(run.OperationID); ok && sample.Valid() == nil {
+			if sample.CancelHostID != "" && (!backupRunPublishes(run) || run.HostID != "" && run.HostID != sample.CancelHostID) {
+				sample.CancelHostID, sample.Cancelling = "", false
+			}
 			progress = append(progress, sample)
 		}
 	}

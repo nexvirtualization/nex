@@ -1477,9 +1477,15 @@ func isTransientAuthorityPushError(err error) bool {
 // required, waiting briefly when a background push is already in flight or another writer
 // updates unrelated cluster state (such as applications) mid-push.
 func pushRequiredClusterAuthorityReplicas(ctx context.Context, s *Store, timeout time.Duration) error {
+	return retryAuthorityPush(ctx, func() error {
+		return pushClusterAuthorityReplicas(ctx, s, timeout, true)
+	})
+}
+
+func retryAuthorityPush(ctx context.Context, push func() error) error {
 	deadline := time.Now().Add(clusterPushBusyWait)
 	for {
-		err := pushClusterAuthorityReplicas(ctx, s, timeout, true)
+		err := push()
 		if !isTransientAuthorityPushError(err) || time.Now().After(deadline) {
 			return err
 		}

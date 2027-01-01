@@ -422,8 +422,11 @@ func accessString(value any, key string) string {
 
 func safeAccessOperation(value any) map[string]any {
 	out := selectAccessFields(value, "id host_id kind request_id status created_at updated_at vm_id action detached_id")
-	if accessString(value, "error") != "" {
+	if message := accessString(value, "error"); message != "" {
 		out["error"] = "Operation needs administrator attention."
+		if message == protocol.BackupCancelledMessage && out["status"] == "failed" && protocol.IsBackupCaptureKind(accessString(value, "kind")) {
+			out["error"] = message
+		}
 	}
 	return out
 }
@@ -488,7 +491,7 @@ func stripFields(value any, fields []string, foreign func(string) bool) any {
 
 // ownOutputPermissions return what the caller created or asked about (a site, an enrollment token,
 // a probed host, Controller update state), not cluster configuration, so their responses pass as is.
-var ownOutputPermissions = []string{"site.manage", "host.enroll", "controller.update", "controller.appliance"}
+var ownOutputPermissions = []string{"site.manage", "host.enroll", "controller.update", "controller.appliance", "backup.cancel"}
 
 func (response *accessResponse) replay(w http.ResponseWriter) {
 	maps.Copy(w.Header(), response.header)
@@ -584,8 +587,13 @@ func (c *Controller) scopedResponse(w http.ResponseWriter, r *http.Request, acce
 		write(w, response.status, stripFields(value, fields, func(string) bool { return false }))
 		return
 	}
-	if strings.HasSuffix(r.Pattern, "/backup-runs") && !access.allows("restore.new", site, cluster) {
-		fields = append(slices.Clone(fields), "advisories")
+	if strings.HasSuffix(r.Pattern, "/backup-runs") {
+		if !access.allows("restore.new", site, cluster) {
+			fields = append(slices.Clone(fields), "advisories")
+		}
+		if !access.allows("backup.cancel", site, cluster) {
+			fields = append(slices.Clone(fields), "cancel_host_id")
+		}
 	}
 	if strings.HasSuffix(r.Pattern, "/backup-workloads") || strings.HasSuffix(r.Pattern, "/backup-activity") {
 		// Workload names, times and results; error text and the repository are configuration, and
@@ -641,6 +649,11 @@ func (c *Controller) scopedResponse(w http.ResponseWriter, r *http.Request, acce
 			// Every run on the master's page belongs to this cluster, so its validated samples are in scope.
 			var page protocol.BackupRunPage
 			if json.Unmarshal(response.body.Bytes(), &page) == nil && len(page.Progress) > 0 {
+				for i, progress := range page.Progress {
+					if places[progress.CancelHostID][1] != cluster || !access.allows("backup.cancel", site, cluster) {
+						page.Progress[i].CancelHostID = ""
+					}
+				}
 				out["progress"] = page.Progress
 			}
 		}
@@ -789,7 +802,7 @@ func (c *Controller) scopedResponse(w http.ResponseWriter, r *http.Request, acce
 
 func scopedAuditAction(action string) bool {
 	switch action {
-	case "vm-create", "vm-update", "vm-delete", "vm-power", "console.open", "snapshot-create", "snapshot-delete", "snapshot-revert", "backup-now":
+	case "vm-create", "vm-update", "vm-delete", "vm-power", "console.open", "snapshot-create", "snapshot-delete", "snapshot-revert", "backup-now", "backup.cancel.request":
 		return true
 	}
 	return false

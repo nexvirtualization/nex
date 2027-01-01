@@ -121,6 +121,10 @@ func clusterResultValid(action string, v protocol.ClusterResult) bool {
 	if (v.Status != "succeeded" && v.Status != "failed") || len(v.Error) > 4096 || v.ObservedAt.IsZero() {
 		return false
 	}
+	if action == protocol.BackupCancelAction {
+		only := protocol.ClusterResult{RequestID: v.RequestID, ClusterID: v.ClusterID, HostID: v.HostID, Status: v.Status, Error: v.Error, ObservedAt: v.ObservedAt}
+		return v == only && (v.Status == "succeeded") == (v.Error == "")
+	}
 	if strings.HasPrefix(action, "backup-sign-in-") || v.BackupSignIn != nil {
 		only := protocol.ClusterResult{RequestID: v.RequestID, ClusterID: v.ClusterID, HostID: v.HostID, Status: v.Status, Error: v.Error, ObservedAt: v.ObservedAt, BackupSignIn: v.BackupSignIn}
 		return strings.HasPrefix(action, "backup-sign-in-") && v == only && (v.Status == "succeeded") == (v.BackupSignIn != nil)
@@ -422,6 +426,10 @@ var clusterRequestCopyByAction = map[string]clusterRequestCopy{
 	protocol.RestorePreviewAction: {
 		abandoned: "The client disconnected before the host answered. Preview the restore again.",
 		deadline:  "The host did not answer in time. Preview the restore again.",
+	},
+	protocol.BackupCancelAction: {
+		abandoned: "The client disconnected before the host answered. Check the backup run before retrying.",
+		deadline:  "The host did not answer in time. Check the backup run before retrying.",
 	},
 	protocol.BackupSignInStartAction: {
 		abandoned: "The client disconnected before the cluster master answered. Send the same request again.",

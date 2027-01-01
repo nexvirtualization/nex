@@ -511,18 +511,9 @@ func pushReplicasWaitingForBusy(ctx context.Context, s *Store) error {
 
 // pushReplicasWaitingForBusyWithin is pushReplicasWaitingForBusy with the given per-member timeout.
 func pushReplicasWaitingForBusyWithin(ctx context.Context, s *Store, timeout time.Duration) error {
-	deadline := time.Now().Add(clusterPushBusyWait)
-	for {
-		err := PushClusterAuthorityReplicas(ctx, s, timeout)
-		if !isTransientAuthorityPushError(err) || time.Now().After(deadline) {
-			return err
-		}
-		select {
-		case <-ctx.Done():
-			return err
-		case <-time.After(250 * time.Millisecond):
-		}
-	}
+	return retryAuthorityPush(ctx, func() error {
+		return PushClusterAuthorityReplicas(ctx, s, timeout)
+	})
 }
 
 // confirmClusterVMSnapshotReplica proves every member not recorded behind has the exact pending
@@ -533,7 +524,22 @@ func confirmClusterVMSnapshotReplica(ctx context.Context, s *Store, request *clu
 	if (request == nil) == (evidence == nil) || request != nil && (request.Action != "snapshot-reserve" || request.SnapshotReservation == nil || request.Snapshot == nil) {
 		return errors.New("snapshot replica acknowledgement requires one exact transition")
 	}
-	if err := pushReplicasWaitingForBusy(ctx, s); err != nil {
+	// A concurrent backup can change the authority after the push returns.
+	// Retry the push and its proof together, within the same wait budget.
+	if err := retryAuthorityPush(ctx, func() error {
+		return pushAndVerifySnapshotReplica(ctx, s, request, evidence)
+	}); err != nil {
+		return err
+	}
+	// A reservation's intent is on the LUN before any native effect, as a settlement's result.
+	if evidence != nil {
+		return confirmClusterStorageManifest(ctx, s, evidence.Reservation.VMID, false)
+	}
+	return confirmClusterStorageManifest(ctx, s, request.VMID, false)
+}
+
+func pushAndVerifySnapshotReplica(ctx context.Context, s *Store, request *clusterVMRequest, evidence *protocol.ClusterVMRecoveryEvidence) error {
+	if err := PushClusterAuthorityReplicas(ctx, s, 20*time.Second); err != nil {
 		return fmt.Errorf("snapshot authority replica is not acknowledged by every reachable member: %w", err)
 	}
 	replica, digest, err := buildClusterAuthorityReplica(s)
@@ -544,8 +550,11 @@ func confirmClusterVMSnapshotReplica(ctx context.Context, s *Store, request *clu
 	peer, err := loadClusterPeer(s)
 	clusterPeerMu.Unlock()
 	if err != nil || peer.Membership.Valid() != nil || peer.Membership.MasterHostID != s.State.HostID ||
-		peer.Membership.ClusterID != s.State.ClusterID || peer.AuthorityGeneration == 0 || peer.AuthorityDigest != digest || clusterAuthorityWritable(peer) != nil {
+		peer.Membership.ClusterID != s.State.ClusterID || peer.AuthorityGeneration == 0 || clusterAuthorityWritable(peer) != nil {
 		return errors.New("snapshot authority changed before member acknowledgement")
+	}
+	if peer.AuthorityDigest != digest {
+		return errClusterAuthorityChangedDuringPush
 	}
 	replica.Generation = peer.AuthorityGeneration
 
@@ -554,8 +563,9 @@ func confirmClusterVMSnapshotReplica(ctx context.Context, s *Store, request *clu
 	currentPeer, peerErr := loadClusterPeer(s)
 	state, stateErr := loadClusterVMs(s)
 	vmBytes, marshalErr := json.Marshal(state.VMs)
+	sameVMs := bytes.Equal(vmBytes, replica.VMs)
 	validRecord := false
-	if stateErr == nil && marshalErr == nil && string(vmBytes) == string(replica.VMs) {
+	if stateErr == nil && marshalErr == nil && sameVMs {
 		var record clusterVMRecord
 		var ok bool
 		if request != nil {
@@ -591,23 +601,21 @@ func confirmClusterVMSnapshotReplica(ctx context.Context, s *Store, request *clu
 	}
 	// Checked under clusterVMMu: a confirmed powered-off host that has answered since is required.
 	acked := stateErr == nil && clusterReplicaAckedByRequiredMembers(s, peer.Membership, state.PoweredOff, replica.Generation, digest)
-	valid := peerErr == nil && stateErr == nil && marshalErr == nil && validRecord &&
+	valid := peerErr == nil && stateErr == nil && marshalErr == nil &&
 		currentPeer.Membership.Valid() == nil && currentPeer.Membership.MasterHostID == s.State.HostID &&
-		reflect.DeepEqual(currentPeer.Membership, peer.Membership) && currentPeer.AuthorityGeneration == replica.Generation &&
-		currentPeer.AuthorityDigest == digest && clusterAuthorityWritable(currentPeer) == nil
+		reflect.DeepEqual(currentPeer.Membership, peer.Membership) && clusterAuthorityWritable(currentPeer) == nil
 	clusterPeerMu.Unlock()
 	clusterVMMu.Unlock()
+	if valid && (!sameVMs || currentPeer.AuthorityGeneration != replica.Generation || currentPeer.AuthorityDigest != digest) {
+		return errClusterAuthorityChangedDuringPush
+	}
 	if !acked {
 		return errors.New("every reachable cluster member must acknowledge snapshot state before native work or settlement")
 	}
-	if !valid {
+	if !valid || !validRecord {
 		return errors.New("snapshot authority changed after member acknowledgement")
 	}
-	// A reservation's intent is on the LUN before any native effect, as a settlement's result.
-	if evidence != nil {
-		return confirmClusterStorageManifest(ctx, s, evidence.Reservation.VMID, false)
-	}
-	return confirmClusterStorageManifest(ctx, s, request.VMID, false)
+	return nil
 }
 
 // confirmClusterVMSnapshotCancelReplica confirms the replicated cancellation of an unconfirmed

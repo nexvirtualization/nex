@@ -36,6 +36,7 @@ export function runResult({ status, error, advisories }: Pick<BackupRun, "status
     case "succeeded":
       if (error) return statusDot("warn", "Needs attention");
       return <>{statusDot("ok", "Succeeded")} {advisories?.length ? statusDot("warn", `${advisories.length} ${advisories.length === 1 ? "heads-up" : "heads-ups"}`) : null}</>;
+    case "cancelled": return statusDot("muted", "Cancelled");
     case "failed": return statusDot("bad", "Failed");
     case "missed": return statusDot("bad", "Missed");
     case "pending": return statusDot("muted", error ? "Waiting" : "Running"); // its error is why it has not started

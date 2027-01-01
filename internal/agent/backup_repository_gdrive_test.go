@@ -676,6 +676,324 @@ func TestDriveUploadsAreNotDuplicated(t *testing.T) {
 	}
 }
 
+func TestDrivePreparesOnlyNewEmptyRepositories(t *testing.T) {
+	for _, mode := range []string{"new", "interrupted", "reconnect", "recover", "adopt"} {
+		t.Run(mode, func(t *testing.T) {
+			r := newDriveTestRepository(t, seedBackupMaster(t), "site")
+			credentials, err := ResolveBackupCredential(r.s, r.repo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			request := r.repo
+			if mode != "reconnect" {
+				backupSaveRepos(t, r.s)
+			}
+			if mode == "recover" {
+				r.folder("previous/cluster/vms")
+			}
+			if mode == "interrupted" {
+				r.folder("site/cluster-1/vms")
+			}
+			if mode == "adopt" {
+				_, err = prepareGDriveBackupRepository(t.Context(), r.s, request, credentials)
+			} else {
+				request.RemoteIdentity = nil
+				request.CredentialRef = backupTestCredHandoff(t, r.s, "credential-new", "backup-credential:gdrive:register-new", request.ID, credentials)
+				replace := ""
+				if mode == "reconnect" {
+					replace = request.ID
+				}
+				_, err = prepareBackupRepositoryForRegistration(t.Context(), r.s, request, "register-new", replace, nil)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := 0
+			if mode == "new" || mode == "interrupted" {
+				want = 1
+			}
+			for _, name := range []string{"site", "site/cluster-1", "site/cluster-1/vms", "site/cluster-1/apps"} {
+				if n := r.stored(name); n != want {
+					t.Errorf("%s has %d folders, want %d", name, n, want)
+				}
+			}
+		})
+	}
+}
+
+func TestDriveWaitingForFoldersCanCancel(t *testing.T) {
+	r := newDriveTest(t)
+	b, err := r.backend.fresh(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	release, err := b.client.recent.lockFolder(t.Context(), r.root(), "site")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		cancel()
+	}()
+	if _, err := b.makePointFolder(ctx, driveTestPoint, ""); !errors.Is(err, context.Canceled) || r.stored("site") != 0 {
+		release()
+		t.Fatalf("cancelled creation: %v", err)
+	}
+	release()
+	b.client.recent.mu.Lock()
+	leaked := len(b.client.recent.folders)
+	b.client.recent.mu.Unlock()
+	if leaked != 0 {
+		t.Fatalf("%d folder locks remained after release", leaked)
+	}
+}
+
+func TestDriveEnsureFoldersGuardsShortPath(t *testing.T) {
+	r := newDriveTest(t)
+	b, err := r.backend.fresh(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, segments := range [][]string{nil, {}, {"site"}, {"site", "cluster-1"}} {
+		if _, err := b.ensureFolders(t.Context(), segments); !errors.Is(err, ErrBackupInvalid) {
+			t.Errorf("ensureFolders(%q) = %v, want ErrBackupInvalid", segments, err)
+		}
+	}
+	for _, point := range []string{"", "site", "site/cluster-1", "site//vms/workload-1/point-1"} {
+		if err := r.backend.prepareSharedFolders(t.Context(), point); !errors.Is(err, ErrBackupInvalid) {
+			t.Errorf("prepareSharedFolders(%q) = %v, want ErrBackupInvalid", point, err)
+		}
+	}
+}
+
+func TestDrivePrepareSharedFoldersCachesCoalescesAndInvalidates(t *testing.T) {
+	r := newDriveTest(t)
+	ctx := t.Context()
+	requests := func() int {
+		defer r.lock()()
+		return len(r.fake.requests)
+	}
+
+	if err := r.backend.prepareSharedFolders(ctx, "site/cluster-1/vms/workload-1/point-1"); err != nil {
+		t.Fatal(err)
+	}
+	if r.stored("site/cluster-1/vms") != 1 {
+		t.Fatal("shared folders were not created")
+	}
+	afterFirst := requests()
+	if afterFirst == 0 {
+		t.Fatal("expected metadata RPCs on initial prepareSharedFolders")
+	}
+	// Repeated preflight for the same shared path avoids repeating Drive RPCs.
+	if err := r.backend.prepareSharedFolders(ctx, "site/cluster-1/vms/workload-2/point-2"); err != nil {
+		t.Fatal(err)
+	}
+	if got := requests(); got != afterFirst {
+		t.Fatalf("cached prepareSharedFolders fired %d RPCs, want 0", got-afterFirst)
+	}
+	// A different shared path under the same root is verified separately.
+	if err := r.backend.prepareSharedFolders(ctx, "site/cluster-1/apps/app-1/point-1"); err != nil {
+		t.Fatal(err)
+	}
+	if r.stored("site/cluster-1/apps") != 1 || requests() <= afterFirst {
+		t.Fatal("distinct shared path was not verified")
+	}
+
+	// TTL expiry triggers re-verification.
+	r.fake.advance(driveSharedFolderTTL)
+	beforeExpiry := requests()
+	if err := r.backend.prepareSharedFolders(ctx, "site/cluster-1/vms/workload-3/point-3"); err != nil {
+		t.Fatal(err)
+	}
+	if requests() <= beforeExpiry {
+		t.Fatal("expired shared-folder cache entry was not re-verified")
+	}
+
+	// errDriveFolderGone invalidates cached shared folders for that root.
+	unlock := r.lock()
+	rootFile := r.fake.files[r.root()]
+	rootFile.Trashed = true
+	unlock()
+	if _, err := r.backend.root().Root(ctx); !errors.Is(err, errDriveFolderGone) {
+		t.Fatalf("trashed root: %v", err)
+	}
+	unlock = r.lock()
+	rootFile.Trashed = false
+	unlock()
+	beforeGone := requests()
+	if err := r.backend.prepareSharedFolders(ctx, "site/cluster-1/vms/workload-4/point-4"); err != nil {
+		t.Fatal(err)
+	}
+	if requests() <= beforeGone {
+		t.Fatal("errDriveFolderGone did not invalidate shared-folder cache")
+	}
+
+	// Credential retirement invalidates cached shared folders for that credential reference.
+	forgetDriveClient(r.repo.CredentialRef)
+	beforeForget := requests()
+	if err := r.backend.prepareSharedFolders(ctx, "site/cluster-1/vms/workload-5/point-5"); err != nil {
+		t.Fatal(err)
+	}
+	if requests() <= beforeForget {
+		t.Fatal("credential retirement did not invalidate shared-folder cache")
+	}
+
+	// Concurrent preflight checks for the same shared path coalesce into one verification pass,
+	// and cancelling one waiter does not fail the others.
+	r.fake.advance(driveSharedFolderTTL)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	r.fake.inject(&fakeDriveFault{on: "list", times: 1, before: func() {
+		close(entered)
+		<-release
+	}})
+	listsBefore := r.fake.count("list")
+	var wg sync.WaitGroup
+	errs := make([]error, 4)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		errs[0] = r.backend.prepareSharedFolders(ctx, "site/cluster-1/vms/workload-a/point-1")
+	}()
+	<-entered
+	for i := 1; i < len(errs); i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			errs[idx] = r.backend.prepareSharedFolders(ctx, fmt.Sprintf("site/cluster-1/vms/workload-%d/point-1", idx))
+		}(i)
+	}
+	waitCtx, cancelWait := context.WithCancel(ctx)
+	waitErr := make(chan error, 1)
+	go func() {
+		waitErr <- r.backend.prepareSharedFolders(waitCtx, "site/cluster-1/vms/workload-cancel/point-1")
+	}()
+	time.Sleep(10 * time.Millisecond)
+	cancelWait()
+	if err := <-waitErr; !errors.Is(err, context.Canceled) {
+		close(release)
+		t.Fatalf("cancelled waiter = %v, want context.Canceled", err)
+	}
+	close(release)
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Errorf("concurrent preflight %d = %v", i, err)
+		}
+	}
+	if lists := r.fake.count("list") - listsBefore; lists != 2 {
+		t.Fatalf("coalesced concurrent preflight issued %d list RPCs, want 2", lists)
+	}
+}
+
+func TestDriveConcurrentDisjointFolderCreationDoesNotBlock(t *testing.T) {
+	r := newDriveTest(t)
+	ctx := t.Context()
+	unlock := r.lock()
+	r.folder("site/cluster-1/vms")
+	unlock()
+
+	blocked := make(chan struct{})
+	unblock := make(chan struct{})
+	r.fake.inject(&fakeDriveFault{on: "create", times: 1, before: func() {
+		close(blocked)
+		<-unblock
+	}})
+
+	b1, err := r.backend.fresh(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, err := r.backend.fresh(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done1 := make(chan error, 1)
+	go func() {
+		_, err := b1.makePointFolder(ctx, "site/cluster-1/vms/workload-0/point-0", "")
+		done1 <- err
+	}()
+	<-blocked
+
+	// Disjoint workload folder creation must proceed without waiting on workload-0.
+	if _, err := b2.makePointFolder(ctx, "site/cluster-1/vms/workload-1/point-1", ""); err != nil {
+		close(unblock)
+		t.Fatalf("disjoint workload folder creation failed while sibling was blocked: %v", err)
+	}
+	close(unblock)
+	if err := <-done1; err != nil {
+		t.Fatalf("blocked workload folder creation failed: %v", err)
+	}
+	for _, name := range []string{"site/cluster-1/vms/workload-0/point-0", "site/cluster-1/vms/workload-1/point-1"} {
+		if n := r.stored(name); n != 1 {
+			t.Errorf("%s has %d folders, want 1", name, n)
+		}
+	}
+	b1.client.recent.mu.Lock()
+	leaked := len(b1.client.recent.folders)
+	b1.client.recent.mu.Unlock()
+	if leaked != 0 {
+		t.Fatalf("%d folder locks remained after completion", leaked)
+	}
+}
+
+func TestDriveConcurrentFirstFolders(t *testing.T) {
+	r := newDriveTest(t)
+	r.fake.listDelay = driveListingDelay - time.Second
+	// Both runs listed an empty repository before either started creating folders.
+	var runs []gdriveBackupStorage
+	for range 2 {
+		b, err := r.backend.fresh(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		runs = append(runs, b)
+	}
+	var both sync.WaitGroup
+	for i, b := range runs {
+		both.Go(func() {
+			if _, err := b.makePointFolder(t.Context(), fmt.Sprintf("site/cluster-1/vms/workload-%d/point", i), ""); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	both.Wait()
+	for _, name := range []string{"site", "site/cluster-1", "site/cluster-1/vms", "site/cluster-1/vms/workload-0/point", "site/cluster-1/vms/workload-1/point"} {
+		if n := r.stored(name); n != 1 {
+			t.Errorf("%s has %d folders", name, n)
+		}
+	}
+}
+
+func TestDriveMemberWaitsForSharedFolders(t *testing.T) {
+	lab, _, _, r, work := memberUploadsToDrive(t, 1)
+	shared := path.Dir(path.Dir(work.run.PointPath))
+	if r.stored(shared) != 1 || r.stored(path.Dir(work.run.PointPath)) != 0 {
+		t.Fatalf("the master did not prepare just the common folders for %s", work.run.PointPath)
+	}
+	unlock := r.lock()
+	for _, f := range r.fake.files {
+		if f.ID != r.root() && f.MimeType == driveFolderType {
+			f.listAt = r.fake.now().Add(5 * time.Second)
+			f.listed = nil
+		}
+	}
+	unlock()
+	member := r.otherHost()
+	member.s = lab.host("member-1")
+	b, err := member.fresh(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.makePointFolder(t.Context(), work.run.PointPath, ""); err != nil {
+		t.Fatal(err)
+	}
+	if r.stored(shared) != 1 || r.stored(work.run.PointPath) != 1 {
+		t.Fatal("the member did not reuse the master's folders")
+	}
+}
+
 func TestDriveDuplicateFolders(t *testing.T) {
 	r := newDriveTest(t)
 	ctx := t.Context()

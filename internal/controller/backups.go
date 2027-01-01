@@ -121,6 +121,63 @@ func (c *Controller) listBackupRuns(w http.ResponseWriter, r *http.Request, user
 
 var backupPageGenerationValid = regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString
 
+func (c *Controller) cancelBackupRun(w http.ResponseWriter, r *http.Request, user, csrf string) {
+	var body *struct{}
+	if !decode(w, r, &body) {
+		return
+	}
+	host, id := r.PathValue("id"), r.PathValue("operation_id")
+	if body == nil || !protocol.ValidSnapshotOperationID(id) {
+		fail(w, 400, "a valid backup operation ID and an empty JSON object are required")
+		return
+	}
+
+	// Scheduled runs need no Controller operation. Bind the request to the executing
+	// host's current cluster and let that Core check the exact operation and stage.
+	tx, err := c.db.Begin()
+	if err != nil {
+		fail(w, 500, "the Controller database is unavailable")
+		return
+	}
+	defer tx.Rollback()
+	var cluster string
+	var revoked bool
+	err = tx.QueryRow("SELECT cluster_id,revoked FROM active_cluster_hosts WHERE id=?", host).Scan(&cluster, &revoked)
+	if errors.Is(err, sql.ErrNoRows) {
+		fail(w, 404, "host not found")
+		return
+	}
+	if err != nil {
+		fail(w, 500, "host lookup failed")
+		return
+	}
+	if !c.requireAccessTx(w, tx, user, cluster, "backup.cancel") {
+		return
+	}
+	if !c.hostFresh(host, revoked) {
+		fail(w, 503, "backup host is offline or not reporting")
+		return
+	}
+	if c.auditWithDetail(tx, user, requestCredential(r), "backup.cancel.request", host, id) != nil || tx.Commit() != nil {
+		fail(w, 500, "could not record the request to stop the backup")
+		return
+	}
+	result, ok := c.relayClusterRequest(w, r, protocol.ClusterRequest{
+		RequestID: random(), ClusterID: cluster, HostID: host, Action: protocol.BackupCancelAction, BackupOperationID: id,
+	})
+	if !ok {
+		return
+	}
+	switch {
+	case result.Status == "succeeded":
+		write(w, 202, map[string]string{"operation_id": id})
+	case result.Error == protocol.BackupCancelUnknown:
+		fail(w, 404, result.Error)
+	default:
+		fail(w, 409, result.Error)
+	}
+}
+
 // freshBackupMaster returns the cluster's master host once it is freshly connected, or answers the
 // failure. Only the master answers reads that feed a delete.
 func (c *Controller) freshBackupMaster(w http.ResponseWriter, cluster string) (string, bool) {
@@ -282,9 +339,64 @@ func (c *Controller) relayBackupInventoryPage(w http.ResponseWriter, r *http.Req
 		fail(w, 502, "the host returned an invalid backup history page")
 		return
 	}
+	if !catalog {
+		var err error
+		if body, err = c.clearForeignCancelHosts(body, cluster); err != nil {
+			fail(w, 500, "the Controller database is unavailable")
+			return
+		}
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(200)
 	_, _ = w.Write(body)
+}
+
+// clearForeignCancelHosts clears any live cancellation target that is not an active member of
+// cluster, leaving the rest of the sample intact and re-marshaling only when modified.
+func (c *Controller) clearForeignCancelHosts(body []byte, cluster string) ([]byte, error) {
+	var page protocol.BackupRunPage
+	if err := json.Unmarshal(body, &page); err != nil {
+		return nil, err
+	}
+	hasTarget := false
+	for _, progress := range page.Progress {
+		if progress.CancelHostID != "" {
+			hasTarget = true
+			break
+		}
+	}
+	if !hasTarget {
+		return body, nil
+	}
+	rows, err := c.readDB.Query("SELECT id FROM active_cluster_hosts WHERE cluster_id=?", cluster)
+	if err != nil {
+		return nil, err
+	}
+	members := map[string]bool{}
+	for rows.Next() {
+		var id string
+		if err = rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		members[id] = true
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	modified := false
+	for i := range page.Progress {
+		if id := page.Progress[i].CancelHostID; id != "" && !members[id] {
+			page.Progress[i].CancelHostID = ""
+			modified = true
+		}
+	}
+	if !modified {
+		return body, nil
+	}
+	return json.Marshal(page)
 }
 
 const backupRelayPageBytes = 2 << 20

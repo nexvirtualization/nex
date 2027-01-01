@@ -7146,13 +7146,15 @@
             "description": "Set on a backup-scheduled run that an operator's run of the whole job started, not the schedule; omitted otherwise."
           },
           "stage": {
-            "type": "string"
+            "type": "string",
+            "description": "A clean operator cancellation has stage cancelled and status failed."
           },
           "status": {
             "type": "string"
           },
           "error": {
-            "type": "string"
+            "type": "string",
+            "description": "A clean cancellation reports “Backup cancelled by operator.”"
           },
           "full_reason": {
             "type": "string",
@@ -9137,6 +9139,34 @@
             "minimum": 0,
             "maximum": 1125899906842624,
             "description": "Smoothed rate; omitted (zero) before the first measurement or when the last sample is older than max(10 s, three sample intervals)."
+          },
+          "capture_seconds": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Elapsed whole seconds in capture across this run. Verification and upload can overlap."
+          },
+          "verify_seconds": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Elapsed whole seconds in verify across this run. Verification and upload can overlap."
+          },
+          "upload_seconds": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Elapsed whole seconds in upload across this run. Verification and upload can overlap."
+          },
+          "verifying": {
+            "type": "boolean",
+            "description": "True while Core verifies a staged disk alongside its upload. The byte counters and rate describe the upload."
+          },
+          "cancel_host_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$",
+            "description": "The host that can stop this backup. Use with operation_id when present and cancelling is false or absent."
+          },
+          "cancelling": {
+            "type": "boolean",
+            "description": "True while the host processes an accepted stop request. Check the backup run for the final outcome."
           },
           "observed_at": {
             "type": "string",

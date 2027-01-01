@@ -13,6 +13,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path"
 	"reflect"
 	"slices"
 	"strings"
@@ -622,6 +623,17 @@ func preflightPeerRemoteRepository(ctx context.Context, work pendingPeerBackup) 
 	if reply.CredentialRef != work.repo.CredentialRef || work.localRepo.RemoteIdentity == nil ||
 		reply.Fingerprint != work.localRepo.RemoteIdentity.Fingerprint {
 		return peerCapabilityChanged(name)
+	}
+	if work.repo.Kind == protocol.BackupRepoKindGDrive && backupRunPublishes(work.run) {
+		point := work.run.PointPath
+		if !protocol.ValidBackupPointPath(point, path.Base(point)) || requireOwnBackupPath(work.store, work.localRepo, point) != nil {
+			return permanentPeerBackupError{ErrBackupInvalid}
+		}
+		backend, err := newGDriveBackupStorage(work.store, work.localRepo)
+		if err != nil {
+			return err
+		}
+		return backend.(gdriveBackupStorage).prepareSharedFolders(ctx, point)
 	}
 	return nil
 }

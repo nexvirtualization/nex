@@ -373,6 +373,11 @@ func prepareGDriveBackupRepository(ctx context.Context, s *Store, repo protocol.
 	repo.GDriveSource = &source
 	if err == nil {
 		err = drive.proveWrite(ctx)
+		if err == nil {
+			if _, existing := GetClusterBackupRepository(s, repo.ID); errors.Is(existing, ErrBackupRepoNotFound) {
+				err = drive.prepareEmptyRoot(ctx)
+			}
+		}
 	}
 	setBackupRepositoryAccess(&repo, protocol.StorageAccess{}, err)
 	if repo.Health.Status != "online" {
@@ -1753,6 +1758,9 @@ func commitClusterBackupRun(ctx context.Context, s *Store, run protocol.BackupRu
 		return nil, err
 	}
 	run.Error = resultError(run.Error)
+	if run.Status == "failed" && run.Error == protocol.BackupCancelledMessage && protocol.IsBackupCaptureKind(run.Kind) {
+		run.Stage = "cancelled"
+	}
 	if _, stalled := backupStalledRuns.Load(run.OperationID); stalled && run.Status != "succeeded" && run.Status != "pending" {
 		if run.Status == "failed" {
 			run.Stage = backupStalledStage

@@ -28,6 +28,7 @@ import {
   type TelemetryPoint,
 } from "..";
 import { allows, clusterPlace, pageAllowed } from "../../access";
+import { backupOutcome } from "../../backup-types";
 import { unfinished } from "../../dock";
 import { clusterState, hostHealth } from "../../host-model";
 import { relativeTime, statusLabel, taskLabel, taskTarget } from "../../labels";
@@ -153,7 +154,7 @@ export function OverviewPage({
     const ops = isAllClusters
       ? data.operations
       : data.operations.filter((o) => scopedHostIDs.has(o.host_id));
-    return [...ops].sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at));
+    return ops.map(backupOutcome).sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at));
   }, [data.operations, isAllClusters, scopedHostIDs]);
 
   const scopedApps = useMemo(() => {

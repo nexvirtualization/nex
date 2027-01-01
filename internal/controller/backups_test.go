@@ -16,6 +16,181 @@ import (
 	"github.com/nexvirtualization/nex/internal/protocol"
 )
 
+func TestBackupCancelRelaysToExecutingMember(t *testing.T) {
+	l := newEvacuationLab(t)
+	path := "/api/v1/hosts/" + l.member.id + "/backup-runs/run-1/cancel"
+	operator := scopedAccessClient(t, l.a, "stopper", false, accessEntry{
+		Scope: accessScope{ClusterID: l.master.cluster}, Permissions: withRequirements("backup.cancel"),
+	})
+	seen := map[string]bool{}
+	for _, test := range []struct {
+		message string
+		status  int
+	}{{"", 202}, {"", 202}, {protocol.BackupCancelUnknown, 404}, {"The backup has already finished.", 409}} {
+		response := l.broker(operator, &l.member, "POST", path, struct{}{}, func(request protocol.ClusterRequest) protocol.ClusterResult {
+			if request.Valid() != nil || request.Action != protocol.BackupCancelAction || request.HostID != l.member.id ||
+				request.ClusterID != l.master.cluster || request.BackupOperationID != "run-1" || seen[request.RequestID] || request.RequestID == "run-1" {
+				t.Fatalf("bad cancellation request %+v", request)
+			}
+			seen[request.RequestID] = true
+			reply := protocol.ClusterResult{RequestID: request.RequestID, ClusterID: request.ClusterID, HostID: request.HostID,
+				Status: "failed", Error: "forged refusal", ObservedAt: time.Now().UTC()}
+			// A different sender, a different cluster and a response to another action cannot settle the request.
+			l.a.c.completeClusterResults(l.master.id, []protocol.ClusterResult{reply})
+			foreign := reply
+			foreign.ClusterID = "another-cluster"
+			l.a.c.completeClusterResults(l.member.id, []protocol.ClusterResult{foreign, labInvitation(request)})
+			reply.Error = test.message
+			if reply.Error == "" {
+				reply.Status = "succeeded"
+			}
+			return reply
+		})
+		if response.Code != test.status {
+			t.Fatalf("cancel got %d %s, want %d", response.Code, response.Body, test.status)
+		}
+		if response.Code == 202 {
+			var accepted map[string]string
+			read(t, response, &accepted)
+			if len(accepted) != 1 || accepted["operation_id"] != "run-1" {
+				t.Fatalf("cancel receipt: %+v", accepted)
+			}
+		}
+	}
+	var count int
+	if err := l.a.c.db.QueryRow("SELECT count(*) FROM audit WHERE actor='stopper' AND action='backup.cancel.request' AND resource_id=? AND detail='run-1'", l.member.id).Scan(&count); err != nil || count != 4 {
+		t.Fatalf("cancellation audit count %d: %v", count, err)
+	}
+}
+
+func TestBackupCancelRefusalsBeforeDispatch(t *testing.T) {
+	l := newJoinLab(t)
+	path := "/api/v1/hosts/" + l.member.id + "/backup-runs/run-1/cancel"
+	l.a.call("POST", strings.Replace(path, "run-1", "invalid.id", 1), "{}", nil, 400)
+	for _, body := range []string{"", "null", `{"operation_id":"other"}`, "{} {}"} {
+		l.a.call("POST", path, body, nil, 400)
+	}
+	runner := scopedAccessClient(t, l.a, "runner", false,
+		accessEntry{Scope: accessScope{ClusterID: l.member.cluster}, Permissions: withRequirements("backup.run")})
+	runner.call("POST", path, "{}", nil, 403)
+	stopper := scopedAccessClient(t, l.a, "stopper", false,
+		accessEntry{Scope: accessScope{ClusterID: l.master.cluster}, Permissions: withRequirements("backup.cancel")})
+	stopper.call("POST", path, "{}", nil, 404)
+	l.a.call("POST", strings.Replace(path, l.member.id, "missing", 1), "{}", nil, 404)
+	execSQL(t, l.a, "UPDATE hosts SET revoked=1 WHERE id=?", l.member.id)
+	l.a.call("POST", path, "{}", nil, 503)
+	execSQL(t, l.a, "UPDATE hosts SET revoked=0 WHERE id=?", l.member.id)
+	l.forget(&l.member)
+	l.a.call("POST", path, "{}", nil, 503)
+}
+
+func TestBackupCancelTimeoutReleasesRequest(t *testing.T) {
+	l := newJoinLab(t)
+	previous := clusterJoinWait
+	clusterJoinWait = 100 * time.Millisecond
+	t.Cleanup(func() { clusterJoinWait = previous })
+	path := "/api/v1/hosts/" + l.member.id + "/backup-runs/run-1/cancel"
+	var timeout protocol.ClusterResult
+	read(t, l.a.call("POST", path, "{}", nil, 504), &timeout)
+	if timeout.Status != "failed" || timeout.HostID != l.member.id || !strings.Contains(timeout.Error, "backup") {
+		t.Fatalf("timeout: %+v", timeout)
+	}
+	if requests := l.send(&l.member, nil).ClusterRequests; len(requests) != 0 {
+		t.Fatalf("delivered cancelled request after timeout: %+v", requests)
+	}
+}
+
+func TestBackupCancelScopedProgressAndOutcome(t *testing.T) {
+	l := newEnforcementLab(t)
+	path := "/api/v1/clusters/" + l.cluster + "/backup-runs"
+	for i, test := range []struct {
+		permission, host, wantHost string
+	}{
+		{"backup.cancel", l.host.HostID, l.host.HostID},
+		{"backup.cancel", l.otherHost, ""},
+		{"backup.run", l.host.HostID, ""},
+		{"config.read", l.host.HostID, ""},
+	} {
+		client := scopedAccessClient(t, l.a, fmt.Sprintf("observer-%d", i), false, accessEntry{
+			Scope: accessScope{ClusterID: l.cluster}, Permissions: withRequirements(test.permission),
+		})
+		response := stubbed(client, "GET /api/v1/clusters/{id}/backup-runs", path, "", func(w http.ResponseWriter) {
+			write(w, 200, protocol.BackupRunPage{Progress: []protocol.BackupProgress{{OperationID: "run-1",
+				Phase: protocol.BackupProgressCapture, CancelHostID: test.host, Cancelling: true, ObservedAt: time.Now().UTC()}}})
+		})
+		var page protocol.BackupRunPage
+		read(t, response, &page)
+		if len(page.Progress) != 1 || page.Progress[0].CancelHostID != test.wantHost || !page.Progress[0].Cancelling {
+			t.Fatalf("%s cancellation progress %+v, want target %q", test.permission, page.Progress, test.wantHost)
+		}
+	}
+	op := map[string]any{"kind": "backup-now", "status": "failed", "error": protocol.BackupCancelledMessage}
+	if safeAccessOperation(op)["error"] != protocol.BackupCancelledMessage {
+		t.Fatal("operator cancellation was hidden as a failure")
+	}
+	op["error"] = protocol.BackupCancelledMessage + " private details"
+	if safeAccessOperation(op)["error"] == op["error"] {
+		t.Fatal("exposed host error text")
+	}
+}
+
+func TestBackupRunsRelayClearsForeignCancelHost(t *testing.T) {
+	l := newEnforcementLab(t)
+	l.report()
+	path := "/api/v1/clusters/" + l.cluster + "/backup-runs"
+	multiCluster := scopedAccessClient(t, l.a, "multi-cluster-cancel", false,
+		accessEntry{Scope: accessScope{ClusterID: l.cluster}, Permissions: withRequirements("config.read", "backup.cancel")},
+		accessEntry{Scope: accessScope{ClusterID: l.otherCluster}, Permissions: withRequirements("config.read", "backup.cancel")},
+	)
+	now := time.Now().UTC().Truncate(time.Second)
+	mixed := protocol.BackupRunPage{
+		Generation: strings.Repeat("a", 64),
+		Items:      []protocol.BackupRun{},
+		Progress: []protocol.BackupProgress{
+			{OperationID: "run-own", Phase: protocol.BackupProgressCapture, DoneBytes: 128, CancelHostID: l.host.HostID, Cancelling: true, ObservedAt: now},
+			{OperationID: "run-foreign", Phase: protocol.BackupProgressUpload, DoneBytes: 256, CancelHostID: l.otherHost, Cancelling: true, ObservedAt: now},
+			{OperationID: "run-unknown", Phase: protocol.BackupProgressVerify, DoneBytes: 512, CancelHostID: "unregistered-host", Cancelling: true, ObservedAt: now},
+		},
+	}
+	ownOnly := protocol.BackupRunPage{
+		Generation: strings.Repeat("b", 64),
+		Items:      []protocol.BackupRun{},
+		Progress: []protocol.BackupProgress{
+			{OperationID: "run-own", Phase: protocol.BackupProgressCapture, DoneBytes: 64, CancelHostID: l.host.HostID, ObservedAt: now},
+		},
+	}
+	relay, done := startStatsRelay(t, l.a, l.host.HostID, func() protocol.ReportResponse { return l.report() }, path)
+	for i, tc := range []struct {
+		name   string
+		client *testClient
+	}{
+		{"full-access", l.a},
+		{"multi-cluster-config-read", multiCluster},
+	} {
+		relay.a = tc.client
+		if i > 0 {
+			done = relay.query(path)
+		}
+		relay.answerJSON(200, mixed)
+		var got protocol.BackupRunPage
+		read(t, relay.result(done, 200), &got)
+		if len(got.Progress) != 3 ||
+			got.Progress[0].CancelHostID != l.host.HostID || got.Progress[0].DoneBytes != 128 || !got.Progress[0].Cancelling ||
+			got.Progress[1].CancelHostID != "" || got.Progress[1].DoneBytes != 256 || !got.Progress[1].Cancelling ||
+			got.Progress[2].CancelHostID != "" || got.Progress[2].DoneBytes != 512 || !got.Progress[2].Cancelling {
+			t.Fatalf("%s mixed progress = %+v", tc.name, got.Progress)
+		}
+
+		done = relay.query(path)
+		relay.answerJSON(200, ownOnly)
+		var clean protocol.BackupRunPage
+		read(t, relay.result(done, 200), &clean)
+		if len(clean.Progress) != 1 || clean.Progress[0].CancelHostID != l.host.HostID || clean.Progress[0].DoneBytes != 64 {
+			t.Fatalf("%s own-only progress = %+v", tc.name, clean.Progress)
+		}
+	}
+}
+
 func TestScopedBackupRunsKeepValidatedProgress(t *testing.T) {
 	l := newEnforcementLab(t)
 	l.report()
@@ -31,7 +206,7 @@ func TestScopedBackupRunsKeepValidatedProgress(t *testing.T) {
 	page := func(finalizeTotal int) string {
 		return fmt.Sprintf(`{"generation":"%s","total":2,"next_cursor":"1",
 		"items":[{"operation_id":"run-1","kind":"backup-now","cluster_id":"%s","vm_id":"%s","repository_id":"repository-private","stage":"publication","status":"pending","created_at":"%s"}],
-		"progress":[{"operation_id":"older-run","phase":"verify","stage":"s3-readback","done_bytes":1,"total_bytes":2,"observed_at":"%s"},
+		"progress":[{"operation_id":"older-run","capture_seconds":19,"verify_seconds":4,"phase":"verify","stage":"s3-readback","done_bytes":1,"total_bytes":2,"observed_at":"%s"},
 		{"operation_id":"run-1","phase":"upload","stage":"private","STAGE":"s3-finalize-multipart","done_bytes":0,"total_bytes":%d,"observed_at":"%s"}]}`,
 			strings.Repeat("a", 64), l.cluster, l.vm, now, now, finalizeTotal, now)
 	}
@@ -39,13 +214,16 @@ func TestScopedBackupRunsKeepValidatedProgress(t *testing.T) {
 	response := relay.result(done, 200)
 	var result protocol.BackupRunPage
 	read(t, response, &result)
-	if len(result.Progress) != 2 || result.Progress[0].Stage != protocol.BackupProgressS3Readback ||
+	if len(result.Progress) != 2 || result.Progress[0].CaptureSeconds != 19 || result.Progress[0].VerifySeconds != 4 || result.Progress[0].Stage != protocol.BackupProgressS3Readback ||
 		result.Progress[1].OperationID != "run-1" || result.Progress[1].Stage != protocol.BackupProgressS3Finalize {
 		t.Fatalf("scoped progress = %+v", result.Progress)
 	}
 	if strings.Contains(response.Body.String(), "private") {
 		t.Fatalf("scope exposed unvalidated data: %s", response.Body.String())
 	}
+	done = relay.query(path)
+	relay.answer(200, strings.Replace(page(0), `"stage":"s3-readback","done_bytes":1`, `"verifying":true,"done_bytes":1`, 1))
+	relay.result(done, 502) // Only an upload can carry concurrent verification.
 	done = relay.query(path)
 	relay.answer(200, page(5)) // multipart finalization reports no byte counts
 	relay.result(done, 502)

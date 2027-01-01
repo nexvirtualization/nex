@@ -36,16 +36,17 @@ const (
 	driveRepositoryProperty = "nexRepo"    // the root folder's ID, on everything inside it
 	driveStateProperty      = "nexStateID" // on a point folder: the ID its .nex-state file must have
 
-	driveFileFields   = "id,name,mimeType,parents,properties,size,sha256Checksum,createdTime,modifiedTime,ownedByMe,trashed"
-	driveUploadChunk  = 32 << 20
-	driveDownloads    = 8 // connections for one large file: Google limits the speed of each
-	driveReadTimeout  = 2 * time.Minute
-	driveRetryLimit   = 10 * time.Minute // of waiting without progress
-	driveLimitMemory  = time.Hour
-	driveIDLife       = 7 * 24 * time.Hour // as long as Google keeps an upload
-	driveReplyLimit   = 32 << 20
-	driveMaxDepth     = 100 // Google allows no deeper folders
-	driveUploadStarts = 3
+	driveFileFields      = "id,name,mimeType,parents,properties,size,sha256Checksum,createdTime,modifiedTime,ownedByMe,trashed"
+	driveUploadChunk     = 32 << 20
+	driveDownloads       = 8 // connections for one large file: Google limits the speed of each
+	driveReadTimeout     = 2 * time.Minute
+	driveRetryLimit      = 10 * time.Minute // of waiting without progress
+	driveLimitMemory     = time.Hour
+	driveSharedFolderTTL = 5 * time.Minute
+	driveIDLife          = 7 * 24 * time.Hour // as long as Google keeps an upload
+	driveReplyLimit      = 32 << 20
+	driveMaxDepth        = 100 // Google allows no deeper folders
+	driveUploadStarts    = 3
 )
 
 // New files took up to 6.7 seconds to appear in measured listings.
@@ -185,10 +186,161 @@ type driveClient struct {
 	recent     *driveChanges
 }
 
+type driveFolderKey struct {
+	root string
+	path string
+}
+
+type driveFolderLock struct {
+	ch   chan struct{}
+	refs int
+}
+
+type driveSharedFolder struct {
+	reference string
+	expires   time.Time
+}
+
+type driveSharedFlight struct {
+	done chan struct{}
+	err  error
+}
+
 // driveChanges is what this process did in an account that a listing may not show yet.
 type driveChanges struct {
-	mu     sync.Mutex
-	byFile map[string]driveChange // by file ID
+	mu        sync.Mutex
+	folders   map[driveFolderKey]*driveFolderLock // serialize creation of missing folders per (root, path)
+	shared    map[driveFolderKey]driveSharedFolder
+	flights   map[driveFolderKey]*driveSharedFlight
+	sharedGen uint64
+	byFile    map[string]driveChange // by file ID
+}
+
+func newDriveChanges() *driveChanges {
+	return &driveChanges{
+		folders: map[driveFolderKey]*driveFolderLock{},
+		shared:  map[driveFolderKey]driveSharedFolder{},
+		flights: map[driveFolderKey]*driveSharedFlight{},
+		byFile:  map[string]driveChange{},
+	}
+}
+
+func (c *driveChanges) lockFolder(ctx context.Context, rootID, dir string) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	key := driveFolderKey{root: rootID, path: dir}
+	c.mu.Lock()
+	if c.folders == nil {
+		c.folders = map[driveFolderKey]*driveFolderLock{}
+	}
+	lock := c.folders[key]
+	if lock == nil {
+		lock = &driveFolderLock{ch: make(chan struct{}, 1)}
+		c.folders[key] = lock
+	}
+	lock.refs++
+	c.mu.Unlock()
+
+	dropRef := func() {
+		c.mu.Lock()
+		lock.refs--
+		if lock.refs == 0 && c.folders[key] == lock {
+			delete(c.folders, key)
+		}
+		c.mu.Unlock()
+	}
+
+	select {
+	case lock.ch <- struct{}{}:
+		return func() {
+			<-lock.ch
+			dropRef()
+		}, nil
+	case <-ctx.Done():
+		dropRef()
+		return nil, ctx.Err()
+	}
+}
+
+func (c *driveChanges) ensureShared(ctx context.Context, rootID, dir, reference string, now func() time.Time, verify func(context.Context) error) error {
+	key := driveFolderKey{root: rootID, path: dir}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		c.mu.Lock()
+		ts := now()
+		maps.DeleteFunc(c.shared, func(_ driveFolderKey, entry driveSharedFolder) bool {
+			return !ts.Before(entry.expires)
+		})
+		if entry, ok := c.shared[key]; ok && entry.reference == reference && ts.Before(entry.expires) {
+			c.mu.Unlock()
+			return nil
+		}
+		if flight := c.flights[key]; flight != nil {
+			c.mu.Unlock()
+			select {
+			case <-flight.done:
+				if flight.err == nil {
+					continue
+				}
+				if (errors.Is(flight.err, context.Canceled) || errors.Is(flight.err, context.DeadlineExceeded)) && ctx.Err() == nil {
+					continue
+				}
+				return flight.err
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		if c.flights == nil {
+			c.flights = map[driveFolderKey]*driveSharedFlight{}
+		}
+		gen := c.sharedGen
+		flight := &driveSharedFlight{done: make(chan struct{})}
+		c.flights[key] = flight
+		c.mu.Unlock()
+
+		return c.runSharedFlight(ctx, key, reference, gen, flight, now, verify)
+	}
+}
+
+func (c *driveChanges) runSharedFlight(ctx context.Context, key driveFolderKey, reference string, gen uint64, flight *driveSharedFlight, now func() time.Time, verify func(context.Context) error) (err error) {
+	completed := false
+	defer func() {
+		c.mu.Lock()
+		if !completed {
+			flight.err = errors.New("shared folder verification interrupted")
+		} else {
+			if err == nil && c.sharedGen == gen {
+				if c.shared == nil {
+					c.shared = map[driveFolderKey]driveSharedFolder{}
+				}
+				c.shared[key] = driveSharedFolder{reference: reference, expires: now().Add(driveSharedFolderTTL)}
+			}
+			flight.err = err
+		}
+		delete(c.flights, key)
+		close(flight.done)
+		c.mu.Unlock()
+	}()
+	err = verify(ctx)
+	completed = true
+	return err
+}
+
+func (c *driveChanges) forgetSharedRoot(rootID string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.sharedGen++
+	maps.DeleteFunc(c.shared, func(key driveFolderKey, _ driveSharedFolder) bool { return key.root == rootID })
+}
+
+func (c *driveChanges) forgetSharedReference(reference string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.sharedGen++
+	maps.DeleteFunc(c.shared, func(_ driveFolderKey, entry driveSharedFolder) bool { return entry.reference == reference })
 }
 
 type driveChange struct {
@@ -213,6 +365,10 @@ var (
 // Retiring a receipt must release its tokens without evicting a replacement on the same account.
 func forgetDriveClient(reference string) {
 	driveContents.forget(reference)
+	driveRecent.Range(func(_, value any) bool {
+		value.(*driveChanges).forgetSharedReference(reference)
+		return true
+	})
 	driveClientsMu.Lock()
 	defer driveClientsMu.Unlock()
 	maps.DeleteFunc(driveClients, func(_ string, c *driveClient) bool { return c.credential.reference == reference })
@@ -238,7 +394,7 @@ func getDriveClient(accountID string, credential driveCredential, remember bool)
 		return c
 	}
 	c := &driveClient{accountID: accountID, credential: credential, env: driveEnv,
-		generated: map[string]time.Time{}, recent: &driveChanges{byFile: map[string]driveChange{}}}
+		generated: map[string]time.Time{}, recent: newDriveChanges()}
 	c.http = c.newHTTPClient(false)
 	if accountID != "" {
 		recent, _ := driveRecent.LoadOrStore(accountID, c.recent)
@@ -781,6 +937,9 @@ func (r *driveRoot) Root(ctx context.Context) (driveFile, error) {
 		err = errDriveFolderGone
 	}
 	if err != nil {
+		if errors.Is(err, errDriveFolderGone) {
+			r.c.recent.forgetSharedRoot(r.id)
+		}
 		return driveFile{}, err
 	}
 	r.mu.Lock()
@@ -1039,6 +1198,7 @@ func (r *driveRoot) prepare(ctx context.Context, f driveFile) (driveFile, error)
 
 func (r *driveRoot) createError(f driveFile, err error) error {
 	if errors.Is(err, os.ErrNotExist) && f.Parents[0] == r.id {
+		r.c.recent.forgetSharedRoot(r.id)
 		return errDriveFolderGone
 	}
 	return err
@@ -1100,8 +1260,11 @@ func (u *driveUpload) run(ctx context.Context) (driveFile, error) {
 		}
 		// Google may have finished the file and lost only the answer.
 		stored, err = u.r.Get(ctx, u.file)
-		if err == nil && stored.Size != u.file.Size {
-			err = errDriveExists
+		if err == nil {
+			if stored.Size != u.file.Size {
+				return driveFile{}, errDriveExists
+			}
+			u.report(stored.Size)
 		}
 		if !errors.Is(err, os.ErrNotExist) {
 			return stored, err
@@ -1129,17 +1292,28 @@ func (u *driveUpload) start(ctx context.Context) (string, error) {
 	return session, nil
 }
 
+// Aim for a confirmation every four seconds. Drive requires aligned non-final
+// chunks. Limit how much a lost connection can make us send again.
+func nextDriveUploadChunk(sent int64, elapsed time.Duration) int64 {
+	const unit = 256 << 10
+	const limit = 256 << 20
+	n := sent * int64(4*time.Second) / max(1, int64(elapsed))
+	return min(limit, max(unit, n/unit*unit))
+}
+
 func (u *driveUpload) send(ctx context.Context, session string) (driveFile, error) {
 	// highest is per session, because a new one starts from nothing; driveUploadStarts bounds those.
 	size, offset, highest, ask := u.file.Size, int64(0), int64(0), false
+	chunk := int64(driveUploadChunk)
 	for {
 		q := driveRequest{method: http.MethodPut, url: session, upload: true, header: map[string]string{}}
 		if ask || size > 0 && offset == size {
 			q.header["Content-Range"] = fmt.Sprintf("bytes */%d", size)
 		} else if size > 0 {
-			q.content, q.offset, q.length = u.body, offset, min(driveUploadChunk, size-offset)
+			q.content, q.offset, q.length = u.body, offset, min(chunk, size-offset)
 			q.header["Content-Range"] = fmt.Sprintf("bytes %d-%d/%d", offset, offset+q.length-1, size)
 		}
+		start := u.r.c.env.now()
 		response, raw, err := u.r.c.exchange(ctx, q)
 		var failure driveFailure
 		switch {
@@ -1152,6 +1326,12 @@ func (u *driveUpload) send(ctx context.Context, session string) (driveFile, erro
 			}
 			offset = kept
 			if kept > highest {
+				// A status probe or a partial reply cannot measure a full chunk.
+				if q.length > 0 && kept == q.offset+q.length {
+					chunk = nextDriveUploadChunk(q.length, u.r.c.env.now().Sub(start))
+				} else {
+					chunk = min(chunk, driveUploadChunk)
+				}
 				highest = kept
 				u.report(kept)
 				u.patience.progress()
@@ -1169,6 +1349,7 @@ func (u *driveUpload) send(ctx context.Context, session string) (driveFile, erro
 		if err := u.patience.next(ctx, err); err != nil {
 			return driveFile{}, err
 		}
+		chunk = min(chunk, driveUploadChunk)
 		ask = true
 	}
 }

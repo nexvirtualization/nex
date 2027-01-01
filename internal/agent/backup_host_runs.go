@@ -235,6 +235,7 @@ func relayHostBackupProgress(s *Store, hostID string, runs []protocol.BackupRun,
 		run, err := loadClusterBackupRun(s, sample.OperationID)
 		current, found := backupProgressSources.Load(sample.OperationID)
 		if err != nil || !hostBackupRun(run, run.ClusterID, hostID) || run.Status != "pending" || sample.Valid() != nil ||
+			sample.CancelHostID != "" && sample.CancelHostID != hostID ||
 			found && current.(*backupProgressSource).received.IsZero() {
 			continue
 		}

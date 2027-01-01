@@ -246,6 +246,19 @@ func (t *driveTree) add(f driveFile) {
 	}
 }
 
+func (t *driveTree) refreshFolders(ctx context.Context, names []string) error {
+	folders, err := t.root.Folders(ctx, names)
+	if err != nil {
+		return err
+	}
+	for _, f := range folders {
+		if _, known := t.seen[f.ID]; !known {
+			t.add(f)
+		}
+	}
+	return nil
+}
+
 func (t *driveTree) remove(ctx context.Context, f driveFile) error {
 	if err := t.root.Delete(ctx, f); err != nil {
 		return err

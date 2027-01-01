@@ -5,6 +5,18 @@ Notable changes to Nex, newest first. Versions follow [Semantic Versioning](http
 
 ## [Unreleased]
 
+## [0.11.9-pre1] - 2027-01-02
+
+### Minor Feature
+
+- **Backups.** Stop a running VM or application backup from **Activity & settings** without interrupting other backups or changing the schedule.
+- **Backups.** Core reads VM disks in parallel. Google Drive uploads adapt to connection speed and run alongside verification. Live tasks and backup runs show how long each step takes.
+
+### Bug Fixes
+
+- **Google Drive.** Concurrent first backups share the cluster folder in a new repository. Nex still lists backups across existing folders with the same name.
+- **Backups.** When several backups start together, Core retries snapshot confirmation if another task updates the cluster record, avoiding a premature **Needs attention** alert.
+
 ## [0.11.8-pre2] - 2027-01-01
 
 ### Minor Feature

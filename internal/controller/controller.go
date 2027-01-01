@@ -450,6 +450,7 @@ func (c *Controller) Handler() http.Handler {
 	m.HandleFunc("GET /api/v1/clusters/{id}/backup-catalog", c.admin(c.listBackupCatalog))
 	m.HandleFunc("GET /api/v1/clusters/{id}/protection-summary", c.admin(c.protectionSummary))
 	m.HandleFunc("GET /api/v1/clusters/{id}/backup-runs", c.admin(c.listBackupRuns))
+	m.HandleFunc("POST /api/v1/hosts/{id}/backup-runs/{operation_id}/cancel", c.admin(c.cancelBackupRun))
 	m.HandleFunc("GET /api/v1/clusters/{id}/backup-workloads", c.admin(c.listBackupWorkloads))
 	m.HandleFunc("GET /api/v1/clusters/{id}/backup-activity", c.admin(c.listBackupActivity))
 	m.HandleFunc("GET /api/v1/clusters/{id}/backup-policies", c.admin(c.listBackupPolicies))

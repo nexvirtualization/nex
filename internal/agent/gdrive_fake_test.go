@@ -77,6 +77,7 @@ type fakeDriveFault struct {
 	lostReply bool              // do the work, then close the connection
 	drop      bool              // close the connection after dropAfter bytes of a chunk or download
 	dropAfter int64
+	keep      int // acknowledge only this prefix of a chunk
 	before    func()
 }
 
@@ -422,6 +423,9 @@ func (f *fakeDrive) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	if operation == "chunk" {
 		f.received += int64(len(body))
+		if fault.keep > 0 {
+			body = body[:min(fault.keep, len(body))]
+		}
 	}
 	if fault.status != 0 {
 		for name, value := range fault.header {

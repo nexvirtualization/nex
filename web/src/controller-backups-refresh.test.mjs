@@ -669,6 +669,18 @@ const mountView = (tab, api, extra = {}) => mountUI(innerPage(BackupsPage), {
   view.unmount();
 }
 
+// A cancelled run keeps a neutral status, even if the run list redacts the reason.
+{
+  const run = { operation_id: "op-stopped", kind: "backup-scheduled", status: "failed", stage: "cancelled",
+    vm_id: vm.id, repository_id: repo.id, updated_at: "2026-12-09T00:00:00Z" };
+  const listed = listingAPI([], []);
+  const view = mountView("runs", async (path, ...rest) => path.includes("/backup-runs")
+    ? { items: [run], total: 1, generation: "g".repeat(64), attention_count: 0 } : listed(path, ...rest));
+  await view.settle();
+  assert.ok(view.nodes().some(n => text(n) === "Cancelled" && n.props.className === "bk-st bk-muted"));
+  view.unmount();
+}
+
 // A workload's own restore points carry the same label as the restore points list.
 {
   const label = "unrestorable: parent missing";
@@ -747,7 +759,10 @@ const mountView = (tab, api, extra = {}) => mountUI(innerPage(BackupsPage), {
     const freshAt = new Date(Date.now() - 2_000).toISOString();
     const mountRate = async (observed_at, extra = {}) => {
       const view = mountView("runs", async (path, ...rest) => path.includes("/backup-runs")
-        ? { items: [run], total: 1, generation: "g".repeat(64), attention_count: 0, progress: [{ operation_id: run.operation_id, phase: "upload", done_bytes: 500, total_bytes: 1000, bytes_per_second: 10 * 1024 * 1024, observed_at }] }
+        ? { items: [run], total: 1, generation: "g".repeat(64), attention_count: 0, progress: [{
+          operation_id: run.operation_id, phase: "upload", done_bytes: 500, total_bytes: 1000, bytes_per_second: 10 * 1024 * 1024,
+          verifying: true, capture_seconds: 72, verify_seconds: 8, upload_seconds: 8, observed_at,
+        }] }
         : base(path, ...rest), extra);
       await view.settle();
       const texts = view.nodes().map(text);
@@ -758,7 +773,10 @@ const mountView = (tab, api, extra = {}) => mountUI(innerPage(BackupsPage), {
     assert.equal(staleTexts.some((t) => t.includes("/s")), false, "stale rate is suppressed");
     const freshTexts = await mountRate(freshAt);
     assert.equal(freshTexts.some((t) => t.includes("/s")), true, "fresh rate is shown");
+    assert.ok(freshTexts.some(t => t.startsWith("Uploading and verifying · 500 B")));
+    assert.ok(freshTexts.includes("Capture 1 min 12 s · Verify 8 s · Upload 8 s"));
     const unavailableTexts = await mountRate(freshAt, { unavailable: true });
+    assert.equal(unavailableTexts.some(t => t.includes("Capture 1 min")), false);
     assert.equal(unavailableTexts.some((t) => t.includes("/s") || t === "50%"), false, "unavailable suppresses live progress");
   }
 }

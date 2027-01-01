@@ -460,14 +460,14 @@ func (w *appFolderWalk) file(dir int, entry, name string) error {
 	if err != nil {
 		return err
 	}
-	n, err := io.CopyN(w.tw, f, header.Size)
+	n, err := io.CopyN(w.tw, &managedContextReader{w.ctx, f}, header.Size)
 	changed := false
 	if err == io.EOF {
 		if !w.live {
 			return fmt.Errorf("%s shrank while it was read", name)
 		}
 		changed = true
-		_, err = io.CopyN(w.tw, zeros{}, header.Size-n)
+		_, err = io.CopyN(w.tw, &managedContextReader{w.ctx, zeros{}}, header.Size-n)
 	}
 	if err != nil {
 		return err

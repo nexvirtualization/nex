@@ -420,3 +420,38 @@ func TestReturningFormerMasterCannotUseRejoinMetadataToSkipReplica(t *testing.T)
 		t.Fatal("rejoin metadata excused a returning former master that refused the current replica")
 	}
 }
+
+// Another VM can change after the last digest check in the push but before
+// the master confirms the snapshot. The member must receive both changes.
+func TestSnapshotReservationRepushesAfterConcurrentWrite(t *testing.T) {
+	lab := promotionLab(t, 1)
+	master, member := lab.host("master-1"), lab.host("member-1")
+	spec := labSpec(labVMA, master.State.HostID)
+	writeClusterVMSnapshotTestStorage(t, master)
+	keepNoFileRecoveryRecords(t)
+	writeClusterVMRecord(t, master, labOwnedVM(labVMA, master.State.HostID))
+	writeAppliedClusterVMSpec(t, master, spec)
+
+	hold := holdClusterStorageAuthorityLease
+	changed := false
+	setAgentSeam(t, &holdClusterStorageAuthorityLease, func(ctx context.Context, s *Store) error {
+		if s == master && !changed {
+			changed = true
+			writeClusterVMRecord(t, master, labOwnedVM(labVMB, master.State.HostID))
+		}
+		return hold(ctx, s)
+	})
+	cmd := protocol.Command{OperationID: "snapshot-overlap", Kind: "snapshot-create", VM: &spec, Snapshot: &protocol.VMSnapshotRequest{Name: "overlap"}}
+	reservation, err := ReserveClusterVMSnapshot(context.Background(), master, cmd, 1, strings.Repeat("a", 64), time.Now().UTC(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replica := storedReplica(t, member)
+	var records map[string]clusterVMRecord
+	if replica == nil || !replica.Verified || json.Unmarshal(replica.Replica.VMs, &records) != nil {
+		t.Fatal("member has no verified VM records")
+	}
+	if !changed || records[labVMB].VMID != labVMB || !reflect.DeepEqual(records[labVMA].PendingRecovery, &reservation) {
+		t.Fatal("reservation returned without the member acknowledging both changes")
+	}
+}

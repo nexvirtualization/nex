@@ -277,12 +277,21 @@ func backupRestoredWorkload(run BackupRun) string {
 	return backupWorkloadKey(BackupWorkloadApp, run.AppID)
 }
 
-func backupCaptureKind(kind string) bool {
+// IsBackupCaptureKind reports whether kind creates a backup rather than restoring one.
+func IsBackupCaptureKind(kind string) bool {
 	switch kind {
 	case BackupKindBackupNow, BackupKindScheduled, BackupKindPolicyRunNow, BackupKindAppBackupNow:
 		return true
 	}
 	return false
+}
+
+// SummaryStatus preserves the outcome in views that omit the detailed run stage.
+func (r BackupRun) SummaryStatus() string {
+	if r.Status == "failed" && r.Stage == "cancelled" && IsBackupCaptureKind(r.Kind) {
+		return "cancelled"
+	}
+	return r.Status
 }
 
 func backupRunFailed(status string) bool {
@@ -429,7 +438,7 @@ func (src BackupWorkloadSource) rows() []*backupWorkloadRow {
 	}
 	for _, run := range src.Runs {
 		// A run skipped because the previous one was still going says nothing about the workload.
-		if !backupCaptureKind(run.Kind) || run.Status == "pending" || run.Status == "skipped_overlap" {
+		if !IsBackupCaptureKind(run.Kind) || run.Status == "pending" || run.Status == "skipped_overlap" {
 			continue
 		}
 		key := backupWorkloadKey(BackupWorkloadVM, run.VMID)
@@ -440,10 +449,11 @@ func (src BackupWorkloadSource) rows() []*backupWorkloadRow {
 		if row == nil {
 			continue
 		}
+		status := run.SummaryStatus()
 		if row.LastRun == nil || run.UpdatedAt.After(row.LastRun.At) {
-			row.LastRun = &BackupWorkloadRun{Status: run.Status, At: run.UpdatedAt, Error: run.Error}
+			row.LastRun = &BackupWorkloadRun{Status: status, At: run.UpdatedAt, Error: run.Error}
 		}
-		if backupRunFailed(run.Status) {
+		if backupRunFailed(status) {
 			// A missed run is recorded when the scheduler catches up; plot it at the slot it missed.
 			at := run.CreatedAt
 			if !run.OccurrenceAt.IsZero() {
