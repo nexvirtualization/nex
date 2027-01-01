@@ -730,7 +730,9 @@
   font-size: 12.5px;
   font-weight: 500;
   white-space: nowrap;
-  flex-shrink: 0;
+  max-width: 50%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .wl-status-text[data-tone="yellow"] {
@@ -805,9 +807,8 @@
 }
 
 .wl-no-address {
-  font-size: 12.5px;
+  line-height: 16px;
   color: var(--nex-text-muted);
-  white-space: nowrap;
 }
 
 .wl-copy-btn {

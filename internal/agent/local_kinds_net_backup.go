@@ -50,7 +50,7 @@ func validateLocalNetworkRegister(s *Store, cmd protocol.Command) bool {
 	}
 	switch n.Kind {
 	case "vlan":
-		if n.Private != nil || protocol.ValidateVLAN(*n) != nil {
+		if n.Private != nil || n.Bridges != nil || protocol.ValidateVLAN(*n) != nil {
 			return false
 		}
 		seen := map[string]bool{}
@@ -62,7 +62,7 @@ func validateLocalNetworkRegister(s *Store, cmd protocol.Command) bool {
 		}
 		return true
 	case "private":
-		if n.Private == nil || n.Uplink != "" || n.VLAN != 0 || n.MTU != 0 || len(n.HostUplinks) != 0 {
+		if n.Private == nil || n.Uplink != "" || n.VLAN != 0 || n.MTU != 0 || len(n.HostUplinks) != 0 || n.Bridges != nil {
 			return false
 		}
 		p := *n.Private
@@ -70,8 +70,10 @@ func validateLocalNetworkRegister(s *Store, cmd protocol.Command) bool {
 			p.VNI = 1
 		}
 		return protocol.ValidatePrivateNetwork(p) == nil
+	case "shared":
+		return protocol.ValidateSharedNetwork(*n) == nil
 	case "bridge", "network":
-		return n.Private == nil && n.Uplink == "" && n.VLAN == 0 && n.MTU == 0 && len(n.HostUplinks) == 0 && localNetworkSourceRe.MatchString(n.Source)
+		return n.Private == nil && n.Bridges == nil && n.Uplink == "" && n.VLAN == 0 && n.MTU == 0 && len(n.HostUplinks) == 0 && localNetworkSourceRe.MatchString(n.Source)
 	default:
 		return false
 	}

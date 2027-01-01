@@ -3,6 +3,7 @@
 // account/management modals, full-screen console, and domain pages.
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { readPreference, writePreference } from "../dock";
+import { sharedAccessExpiry } from "../shared-network";
 import type { ShellContext } from "../shell-types";
 import type { Permission, Session } from "../types";
 import { AppShellLayout } from "./AppShellLayout";
@@ -84,8 +85,36 @@ export type ControllerConsoleProps = {
   openVMConsole: (vmID: string) => Promise<string>;
 };
 
+// Invalidate memoized network lists and open placement forms when a check ages out between reports.
+function useNetworkChecks(ctx: ShellContext) {
+  const { networks } = ctx.data;
+  const [revision, setRevision] = useState(0);
+  const current = useMemo(() => {
+    const now = Date.now();
+    let next = Infinity;
+    const rows = networks.map(n => {
+      if (n.kind !== "shared" || !n.member_access) return n;
+      const access = n.member_access.filter(a => {
+        const expiry = sharedAccessExpiry(a, now);
+        if (!expiry) return false;
+        next = Math.min(next, expiry);
+        return true;
+      });
+      return access.length === n.member_access.length ? n : { ...n, member_access: access };
+    });
+    return { rows, next };
+  }, [networks, revision]);
+  useEffect(() => {
+    if (!Number.isFinite(current.next)) return;
+    const timer = setTimeout(() => setRevision(r => r + 1), current.next - Date.now() + 1);
+    return () => clearTimeout(timer);
+  }, [current]);
+  const data = useMemo(() => ({ ...ctx.data, networks: current.rows }), [ctx.data, current.rows]);
+  return { ...ctx, data };
+}
+
 export function ControllerConsole({
-  ctx,
+  ctx: rawContext,
   session,
   hash,
   permissions,
@@ -111,6 +140,7 @@ export function ControllerConsole({
   onCloseManagement,
   openVMConsole,
 }: ControllerConsoleProps) {
+  const ctx = useNetworkChecks(rawContext);
   const [searchQuery, setSearchQuery] = useState("");
   const [accountOpen, setAccountOpen] = useState(false);
 

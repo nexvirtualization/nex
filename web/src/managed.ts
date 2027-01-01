@@ -69,6 +69,7 @@ export type Storage = Registration & {
   import_found?: { record: "found" | "none" | "unusable"; vms: number } | null;
 };
 export type HostUplink = { host_id: string; uplink: string; method?: "detected" | "manual" };
+export type HostBridge = { host_id: string; bridge: string };
 export type PrivateBinding = { host_id: string; interface: string; address: string; bond_id?: string };
 export type PrivateTransport = { interface: string; address: string; mtu: number; max_guest_mtu: number; bond_id?: string; eligible: boolean; reason?: string };
 export type Network = Registration & {
@@ -80,6 +81,7 @@ export type Network = Registration & {
   generation?: number;
   private?: { vni: number; mtu: number; bindings: PrivateBinding[] };
   host_uplinks?: HostUplink[] | null;
+  bridges?: HostBridge[] | null;
   member_access?: { network_id: string; host_id: string; generation: number; bridge?: string; uplink_present: boolean; observed_at?: string; expires_at?: string; state?: string; membership_generation?: number; endpoint_digest?: string; effective_mtu?: number; policy_verified?: boolean; error?: string }[];
 };
 export type Media = Registration & {

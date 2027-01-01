@@ -455,6 +455,8 @@ type registrationRequest struct {
 	Private   *protocol.PrivateNetwork `json:"private,omitempty"`
 	// HostUplinks is a new cluster VLAN's NIC on each member host; the master's own is Uplink.
 	HostUplinks []protocol.HostUplink `json:"host_uplinks,omitempty"`
+	// Bridges is a shared network's whole host list, the master included.
+	Bridges []protocol.HostBridge `json:"bridges,omitempty"`
 }
 
 var networkSource = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$`)
@@ -481,14 +483,21 @@ func networkRegistrationValid(n protocol.NetworkRegistration) bool {
 	if n.Kind == "vlan" {
 		return n.Private == nil && protocol.ValidateVLAN(n) == nil
 	}
+	if n.Kind == "shared" {
+		return protocol.ValidateSharedNetwork(n) == nil
+	}
 	return n.Private == nil && n.MTU == 0 && networkShapeValid(n.Kind, n.Source, n.Uplink, n.VLAN)
 }
 
 // networkKey names the host resource a registration claims; VLAN and plain bridge
-// registrations share the bridge namespace.
-func networkKey(kind, source string) string {
-	if kind == "network" {
+// registrations share the bridge namespace. A shared network claims only its own ID: its bridge
+// may also carry the host's own network, and its source is empty on a host it leaves out.
+func networkKey(id, kind, source string) string {
+	switch kind {
+	case "network":
 		return "network:" + source
+	case "shared":
+		return "shared:" + id
 	}
 	return "bridge:" + source
 }
@@ -532,6 +541,10 @@ func (c *Controller) registerResource(w http.ResponseWriter, r *http.Request, us
 	}
 	if !nameValid(v.Name) || !nameValid(v.RequestID) || !nameValid(v.HostID) || !nameValid(v.ClusterID) {
 		fail(w, 400, "name, cluster_id, host_id and stable request_id required")
+		return
+	}
+	if v.Bridges != nil && v.Kind != "shared" {
+		fail(w, 400, "host bridges apply only to a shared network")
 		return
 	}
 	if v.Bond != nil {
@@ -581,6 +594,15 @@ func (c *Controller) registerResource(w http.ResponseWriter, r *http.Request, us
 			fail(w, 400, err.Error())
 			return
 		}
+	} else if v.Kind == "shared" {
+		if v.Path != "" || v.Source != "" {
+			fail(w, 400, "a shared network carries only a name and its host bridges")
+			return
+		}
+		if err := protocol.ValidateSharedNetwork(protocol.NetworkRegistration{Kind: v.Kind, Uplink: v.Uplink, VLAN: v.VLAN, MTU: v.MTU, Bridges: v.Bridges}); err != nil {
+			fail(w, 400, err.Error())
+			return
+		}
 	} else if v.Path != "" || v.Uplink != "" || v.VLAN != 0 || v.MTU != 0 || (v.Kind != "bridge" && v.Kind != "network") || !networkSource.MatchString(v.Source) {
 		fail(w, 400, "existing bridge or libvirt network source required")
 		return
@@ -599,13 +621,14 @@ func (c *Controller) registerResource(w http.ResponseWriter, r *http.Request, us
 		fail(w, 409, err.Error())
 		return
 	}
-	if v.Kind == "vlan" || v.Kind == "private" {
+	clusterWide := protocol.IsClusterSharedNetwork(protocol.NetworkRegistration{Kind: v.Kind})
+	if clusterWide {
 		var master string
 		if err = tx.QueryRow("SELECT master_host_id FROM clusters WHERE id=?", v.ClusterID).Scan(&master); err != nil || master == "" {
 			fail(w, 409, "cluster master is unavailable")
 			return
 		}
-		// Cluster VLANs are master-owned desired state. Members pull and materialize them.
+		// Cluster networks are master-owned desired state. Members pull and materialize them.
 		v.HostID = master
 		inv, err := hostInventory(tx, v.HostID)
 		if err != nil {
@@ -637,6 +660,16 @@ func (c *Controller) registerResource(w http.ResponseWriter, r *http.Request, us
 					return
 				}
 			}
+		} else if v.Kind == "shared" {
+			if err = c.managedHost(tx, v.ClusterID, master); err != nil {
+				fail(w, 409, "the cluster master must be online")
+				return
+			}
+			if err = c.sharedBridgesUsable(tx, v.ClusterID, "", v.Bridges); err != nil {
+				fail(w, 409, err.Error())
+				return
+			}
+			v.Source = protocol.LocalBridge(protocol.NetworkRegistration{Bridges: v.Bridges}, master)
 		} else if err = c.privateNetworkHostsManaged(tx, v.ClusterID, master, v.Private.Bindings); err != nil {
 			fail(w, 409, err.Error())
 			return
@@ -647,8 +680,8 @@ func (c *Controller) registerResource(w http.ResponseWriter, r *http.Request, us
 	if kind == "storage-register" {
 		cmd.Storage = &protocol.StorageRegistration{ID: id, ClusterID: v.ClusterID, HostID: v.HostID, Name: v.Name, Path: v.Path, OperationID: opID, Status: "queued"}
 	} else {
-		cmd.Network = &protocol.NetworkRegistration{ID: id, ClusterID: v.ClusterID, HostID: v.HostID, Name: v.Name, Kind: v.Kind, Source: v.Source, Uplink: v.Uplink, VLAN: v.VLAN, MTU: v.MTU, Private: v.Private, HostUplinks: v.HostUplinks, OperationID: opID, Status: "queued"}
-		if v.Kind == "vlan" || v.Kind == "private" {
+		cmd.Network = &protocol.NetworkRegistration{ID: id, ClusterID: v.ClusterID, HostID: v.HostID, Name: v.Name, Kind: v.Kind, Source: v.Source, Uplink: v.Uplink, VLAN: v.VLAN, MTU: v.MTU, Private: v.Private, HostUplinks: v.HostUplinks, Bridges: v.Bridges, OperationID: opID, Status: "queued"}
+		if clusterWide {
 			cmd.Network.Generation = 1
 		}
 	}
@@ -676,6 +709,8 @@ type resourceLifecycleAPIRequest struct {
 	MTU                *int                     `json:"mtu,omitempty"`
 	// Uplink is the member's new NIC or bond; map only, empty clears the row.
 	Uplink string `json:"uplink,omitempty"`
+	// Bridges replaces a shared network's whole host list; absent leaves it alone.
+	Bridges []protocol.HostBridge `json:"bridges,omitempty"`
 }
 
 func (c *Controller) removeNetwork(w http.ResponseWriter, r *http.Request, user, csrf string) {
@@ -692,7 +727,7 @@ func (c *Controller) mapNetworkHostTransport(w http.ResponseWriter, r *http.Requ
 	c.networkLifecycle(w, r, user, "map-private")
 }
 
-// networkLifecycle relays a cluster VLAN removal, rename or member uplink map to the cluster
+// networkLifecycle relays a cluster network's removal, edit or member uplink map to the cluster
 // master's Core, which does the work, journals the tombstone or the new generation, and
 // propagates it to members. The Controller keeps nothing: the mirror row changes only when
 // the master reports it, and a fresh Controller rebuilds the same picture from that report.
@@ -716,6 +751,13 @@ func (c *Controller) networkLifecycle(w http.ResponseWriter, r *http.Request, us
 	if !identifierValid(id) || !nameValid(body.RequestID) || !nameValid(body.ClusterID) {
 		fail(w, http.StatusBadRequest, "network, cluster_id and stable request_id required")
 		return
+	}
+	// Checked before the replay: a stored body cannot tell an empty list from an absent one.
+	if body.Bridges != nil {
+		if err := protocol.ValidateHostBridges(body.Bridges); err != nil {
+			fail(w, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 	// A manual row is the operator's choice; an empty uplink clears the row so the member
 	// detects its uplink again.
@@ -770,7 +812,7 @@ func (c *Controller) networkLifecycle(w http.ResponseWriter, r *http.Request, us
 	if c.replayResource(w, tx, body.RequestID, "network-"+action, body, replayTarget...) {
 		return
 	}
-	// The cluster master owns cluster VLANs; a client-named host is never trusted.
+	// The cluster master owns cluster networks; a client-named host is never trusted.
 	var master string
 	if err = tx.QueryRow("SELECT master_host_id FROM clusters WHERE id=?", body.ClusterID).Scan(&master); err != nil || master == "" {
 		fail(w, http.StatusConflict, "cluster master is unavailable")
@@ -798,11 +840,19 @@ func (c *Controller) networkLifecycle(w http.ResponseWriter, r *http.Request, us
 		fail(w, http.StatusConflict, "only Core-managed cluster networks support this operation")
 		return
 	}
+	if action == "map" && registered.Network.Kind == "shared" {
+		fail(w, http.StatusBadRequest, "a shared network has no uplinks or transports; edit the network to change its bridges")
+		return
+	}
+	if body.Bridges != nil && registered.Network.Kind != "shared" {
+		fail(w, http.StatusBadRequest, "host bridges apply only to a shared network")
+		return
+	}
 	if (transport != nil && registered.Network.Kind != "private") || (mapped != nil && registered.Network.Kind == "private") {
 		fail(w, http.StatusBadRequest, "private networks use typed transport mappings; VLAN networks use uplink mappings")
 		return
 	}
-	if action == "update" && registered.Network.Kind == "private" && body.MTU != nil {
+	if action == "update" && registered.Network.Kind != "vlan" && body.MTU != nil {
 		fail(w, http.StatusBadRequest, "MTU updates apply only to cluster VLAN networks")
 		return
 	}
@@ -814,6 +864,14 @@ func (c *Controller) networkLifecycle(w http.ResponseWriter, r *http.Request, us
 	}
 	if protocol.NetworkGeneration(*registered.Network) != body.ExpectedGeneration {
 		fail(w, http.StatusConflict, "the network changed since it was loaded; refresh and try again")
+		return
+	}
+	// Only what the operator changed is checked, so a host that is down does not block editing the rest.
+	changed := slices.DeleteFunc(slices.Clone(body.Bridges), func(row protocol.HostBridge) bool {
+		return protocol.LocalBridge(*registered.Network, row.HostID) == row.Bridge
+	})
+	if err = c.sharedBridgesUsable(tx, body.ClusterID, id, changed); err != nil {
+		fail(w, http.StatusConflict, err.Error())
 		return
 	}
 	if mapped != nil {
@@ -842,7 +900,7 @@ func (c *Controller) networkLifecycle(w http.ResponseWriter, r *http.Request, us
 			}
 		}
 	}
-	v := protocol.ResourceLifecycleRequest{Resource: "network", Action: action, ResourceID: id, ClusterID: body.ClusterID, HostID: master, ExpectedGeneration: body.ExpectedGeneration, Name: body.Name, MTU: body.MTU, HostUplink: mapped, PrivateBinding: transport}
+	v := protocol.ResourceLifecycleRequest{Resource: "network", Action: action, ResourceID: id, ClusterID: body.ClusterID, HostID: master, ExpectedGeneration: body.ExpectedGeneration, Name: body.Name, MTU: body.MTU, HostUplink: mapped, PrivateBinding: transport, Bridges: body.Bridges}
 	if err = protocol.ValidateResourceLifecycle(v); err != nil {
 		fail(w, http.StatusBadRequest, err.Error())
 		return
@@ -884,13 +942,13 @@ func (c *Controller) adoptManagedWithSettled(tx *sql.Tx, host string, inv *proto
 	}
 	// A storage request still awaiting its repository ID holds no source: Core's report decides.
 	taken := map[string]bool{}
-	rows, err := tx.Query("SELECT r.kind,r.name,r.payload FROM active_cluster_resources r JOIN operations o ON o.id=r.operation_id WHERE (r.host_id=? AND r.kind IN ('storage-register','network-register') AND o.status!='failed' AND r.id NOT LIKE 'pending-storage-%') OR (r.cluster_id=? AND r.kind='vm-create' AND o.status!='failed')", host, cluster)
+	rows, err := tx.Query("SELECT r.id,r.kind,r.name,r.payload FROM active_cluster_resources r JOIN operations o ON o.id=r.operation_id WHERE (r.host_id=? AND r.kind IN ('storage-register','network-register') AND o.status!='failed' AND r.id NOT LIKE 'pending-storage-%') OR (r.cluster_id=? AND r.kind='vm-create' AND o.status!='failed')", host, cluster)
 	if err != nil {
 		return err
 	}
 	for rows.Next() {
-		var kind, name, raw string
-		if err = rows.Scan(&kind, &name, &raw); err != nil {
+		var id, kind, name, raw string
+		if err = rows.Scan(&id, &kind, &name, &raw); err != nil {
 			rows.Close()
 			return err
 		}
@@ -906,7 +964,7 @@ func (c *Controller) adoptManagedWithSettled(tx *sql.Tx, host string, inv *proto
 			}
 		case "network-register":
 			old = canonicalVLANRequest(old)
-			taken[networkKey(old.Kind, old.Source)] = true
+			taken[networkKey(id, old.Kind, old.Source)] = true
 		default:
 			taken["vm:"+name] = true
 		}
@@ -1071,6 +1129,8 @@ func (c *Controller) adoptManagedWithSettled(tx *sql.Tx, host string, inv *proto
 				continue
 			}
 		}
+		// The report is authenticated as this host's, whoever was master when the network was made.
+		n.HostID = host
 		// A removed network carries only its identity, so it is answered before any shape
 		// check. The mirror is dropped only for the reporting host's own row, which keeps a
 		// member's tombstone from deleting the master's cluster VLAN.
@@ -1104,7 +1164,7 @@ func (c *Controller) adoptManagedWithSettled(tx *sql.Tx, host string, inv *proto
 		reason := ""
 		if !nameValid(n.Name) || !networkRegistrationValid(n) {
 			reason = "invalid network name or shape"
-		} else if ok, err := free(n.ID, networkKey(n.Kind, n.Source)); err != nil {
+		} else if ok, err := free(n.ID, networkKey(n.ID, n.Kind, n.Source)); err != nil {
 			return err
 		} else if !ok {
 			reason = "network ID or source already registered"
@@ -1342,7 +1402,7 @@ func (c *Controller) adoptManagedWithSettled(tx *sql.Tx, host string, inv *proto
 		}
 		for _, n := range s.NICs {
 			network, e := registeredNetworkForHost(tx, n.NetworkID, cluster, host)
-			if e == nil && network.Network.Kind != "private" {
+			if e == nil && network.Network.Kind == "vlan" {
 				_, e = c.readyNetworkForHost(tx, n.NetworkID, cluster, host)
 			}
 			if e != nil && reason == "" {
@@ -1767,6 +1827,58 @@ func uplinkObserved(inv protocol.Inventory, uplink string) error {
 	}
 	return fmt.Errorf("uplink %s has not been observed on this host", uplink)
 }
+
+// sharedBridgesUsable checks shared network rows an operator added or changed against what each
+// host reports, so a mistake is refused here instead of as a queued host task. self is the network
+// being edited. Core decides again.
+func (c *Controller) sharedBridgesUsable(tx *sql.Tx, cluster, self string, bridges []protocol.HostBridge) error {
+	if len(bridges) == 0 {
+		return nil
+	}
+	rows, err := tx.Query("SELECT r.command FROM active_cluster_resources r JOIN operations o ON o.id=r.operation_id WHERE r.kind='network-register' AND r.cluster_id=? AND r.id<>? AND o.status NOT IN ('failed','needs_attention')", cluster, self)
+	if err != nil {
+		return fmt.Errorf("network lookup failed")
+	}
+	defer rows.Close()
+	var others []protocol.NetworkRegistration
+	for rows.Next() {
+		var raw string
+		var cmd protocol.Command
+		if rows.Scan(&raw) != nil || json.Unmarshal([]byte(raw), &cmd) != nil {
+			return fmt.Errorf("network lookup failed")
+		}
+		if cmd.Network != nil {
+			others = append(others, *cmd.Network)
+		}
+	}
+	if rows.Err() != nil {
+		return fmt.Errorf("network lookup failed")
+	}
+	rows.Close()
+	for _, row := range bridges {
+		refusal := c.managedHost(tx, cluster, row.HostID)
+		host, err := c.loadHostRow(tx, row.HostID)
+		if refusal != nil {
+			// Name only a host of this cluster; any other ID gets the plain refusal.
+			if err == nil && host.clusterID == cluster {
+				return fmt.Errorf("host %s is offline; leave it out or try again when it is online", host.hostname)
+			}
+			return refusal
+		}
+		if err != nil {
+			return fmt.Errorf("inventory unavailable")
+		}
+		if err = protocol.BridgeObserved(host.inventory.NICs, host.hostname, row.Bridge); err != nil {
+			return err
+		}
+		for _, other := range others {
+			if protocol.LocalBridge(other, row.HostID) == row.Bridge {
+				return fmt.Errorf("bridge %s on host %s is already in shared network %s; choose another bridge", row.Bridge, host.hostname, other.Name)
+			}
+		}
+	}
+	return nil
+}
 func readyResource(tx *sql.Tx, id, kind, cluster, host string) (protocol.Command, error) {
 	var raw, status string
 	var cmd protocol.Command
@@ -1858,7 +1970,7 @@ func registeredNetworkForHost(tx *sql.Tx, id, cluster, host string) (protocol.Co
 	return cmd, nil
 }
 
-// Readiness gates placement, while existing VM adoption needs only the private registration.
+// Readiness gates placement, while existing VM adoption needs only a private or shared registration.
 func (c *Controller) readyNetworkForHost(tx *sql.Tx, id, cluster, host string) (protocol.Command, error) {
 	cmd, err := registeredNetworkForHost(tx, id, cluster, host)
 	if err != nil {
@@ -1878,8 +1990,12 @@ func (c *Controller) readyNetworkForHost(tx *sql.Tx, id, cluster, host string) (
 		}
 		return cmd, fmt.Errorf("the private network is not verified on the selected host yet; wait for its check to finish")
 	}
-	if n.HostID == host {
+	// The master has an access row for a shared network too, and may be left out of it.
+	if n.HostID == host && n.Kind != "shared" {
 		return cmd, nil
+	}
+	if n.Kind == "shared" && protocol.LocalBridge(*n, host) == "" {
+		return cmd, fmt.Errorf("network %s does not include the selected host", n.Name)
 	}
 	generation := protocol.NetworkGeneration(*n)
 	now := time.Now()

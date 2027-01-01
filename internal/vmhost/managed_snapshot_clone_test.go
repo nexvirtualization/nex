@@ -370,6 +370,27 @@ func TestSnapshotCloneSpecRefusesMemoryTheHostCannotPromise(t *testing.T) {
 	}
 }
 
+func TestCloneDefinitionRefusesAReassignedBridge(t *testing.T) {
+	l := newRestoreLab(t)
+	n := sharedNet("shared-1", "Office", on(l.vm.HostID, "br8"))
+	n.ClusterID, n.HostID, n.Source = l.vm.ClusterID, l.vm.HostID, "br8"
+	if err := l.e.save(managedJournal{Command: registerNetwork("network-1", n), Result: protocol.Result{OperationID: "network-1", Status: "succeeded"}}); err != nil {
+		t.Fatal(err)
+	}
+	l.vm.NICs = []protocol.VMNIC{{NetworkID: n.ID, Model: "virtio", MAC: "52:54:00:12:34:56"}}
+	out, err := l.e.RestorePlan("clone-1", l.vm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out.CloneBridges = map[string]string{n.ID: "br7"}
+	if err = l.e.RestoreDefine(t.Context(), "clone-1", out, false); err == nil || !strings.Contains(err.Error(), "shared bridge changed") {
+		t.Fatalf("reassigned bridge at definition: %v", err)
+	}
+	if _, saved, err := l.e.RestoredOutputs("clone-1"); err != nil || saved {
+		t.Fatalf("saved a definition with another bridge: %v, %v", saved, err)
+	}
+}
+
 func cloneSpecJournals() []managedJournal {
 	register := func(kind string, c protocol.Command) managedJournal {
 		c.Kind = kind
@@ -380,6 +401,7 @@ func cloneSpecJournals() []managedJournal {
 		register("storage-register", protocol.Command{Storage: &protocol.StorageRegistration{ID: "lun", ClusterID: "c", HostID: "h", Name: "lun", Kind: protocol.StorageKindISCSI, Source: protocol.StorageSource{ISCSI: &protocol.ISCSIStorageSource{
 			Portal: "iscsi.example.test", TargetIQN: "iqn.2026-01.example:vm", WWID: "3600508b400105e210000900000490000", Mode: protocol.ISCSIModeSharedLVM, VolumeGroup: "nexvg"}}}}),
 		register("network-register", protocol.Command{Network: &protocol.NetworkRegistration{ID: "lan", ClusterID: "c", HostID: "h", Name: "lan"}}),
+		register("network-register", protocol.Command{Network: &protocol.NetworkRegistration{ID: "excluded", Name: "Office", ClusterID: "c", HostID: "h", Kind: "shared", Bridges: []protocol.HostBridge{{HostID: "other", Bridge: "br0"}}}}),
 		register("network-register", protocol.Command{Network: &protocol.NetworkRegistration{ID: "overlay", ClusterID: "c", HostID: "h", Name: "overlay", Kind: "private"}}),
 	}
 }
@@ -417,7 +439,10 @@ func TestShapeCloneSpecFitsProvisioningAndKeepsNetworksWithNewIdentity(t *testin
 		t.Fatal("an unregistered network was accepted")
 	}
 	// A copy on another host keeps only the source's networks that host has.
-	elsewhere := []protocol.VMNIC{{NetworkID: "source-host-only", Model: "virtio"}, source[0]}
+	if err := shapeCloneSpec(js, &spec, source, []string{"excluded"}); err == nil {
+		t.Fatal("an explicit mapping to a shared network without a local bridge was accepted")
+	}
+	elsewhere := []protocol.VMNIC{{NetworkID: "source-host-only", Model: "virtio"}, {NetworkID: "excluded", Model: "virtio"}, source[0]}
 	if err := shapeCloneSpec(js, &spec, elsewhere, nil); err != nil || len(spec.NICs) != 1 || spec.NICs[0].NetworkID != "lan" {
 		t.Fatalf("NICs = %+v, %v: want only the adapter on a network this host has", spec.NICs, err)
 	}

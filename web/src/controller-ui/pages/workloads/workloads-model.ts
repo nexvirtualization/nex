@@ -142,11 +142,13 @@ export function vmStatusInfo(
   const activeCross = crossSiteMovesOf(vm).find(
     (m) => !(m.committed && m.stage === "committed"),
   );
-  const abortingMove = vm.pending_migration?.stage === "abort-target";
+  const move = vm.pending_migration;
+  // A live move can still be activating the target during release-source.
+  const cleanup = move?.stage === "release-source" && !move.live && vm.host_id === move.target_host_id;
   const copyingDisk = diskMigrating(vm, host, operations);
   const migrating =
     copyingDisk ||
-    isPendingMoveActive(vm.pending_migration) ||
+    (!cleanup && isPendingMoveActive(move)) ||
     isCrossSiteMoveActive(vm) ||
     ["queued", "dispatched", "running"].includes(vm.migration?.status || "");
   const backingUp =
@@ -193,7 +195,7 @@ export function vmStatusInfo(
       : st === "shut off" || st === "stopped" || st === "pmsuspended"
         ? "stopped"
         : "unknown";
-  if (abortingMove) {
+  if (move?.stage === "abort-target") {
     return {
       tone: "yellow",
       text: "Undoing failed move",
@@ -215,8 +217,8 @@ export function vmStatusInfo(
 
   if (st === "running") {
     return {
-      tone: "green",
-      text: "",
+      tone: cleanup ? "yellow" : "green",
+      text: cleanup ? "Running · Cleanup pending" : "",
       filterBucket: "running",
       migrating: false,
       backingUp: false,
@@ -233,8 +235,8 @@ export function vmStatusInfo(
   }
   if (st === "shut off" || st === "stopped") {
     return {
-      tone: "grey",
-      text: "Stopped",
+      tone: cleanup ? "yellow" : "grey",
+      text: cleanup ? "Stopped · Cleanup pending" : "Stopped",
       filterBucket: "stopped",
       migrating: false,
       backingUp: false,

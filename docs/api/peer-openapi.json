@@ -692,8 +692,8 @@
     "/api/v1/cluster/networks": {
       "get": {
         "operationId": "peerListClusterNetworks",
-        "summary": "List cluster-shared VLAN networks",
-        "description": "Served by the cluster master. Returns non-local VLAN registrations for the authenticated member. Host-local bridges and libvirt networks are omitted. Members pull periodically after join.",
+        "summary": "List cluster networks",
+        "description": "Served by the cluster master. Returns its VLAN, private and shared networks for the authenticated member, each shared network with its whole host list. Host-local bridges and libvirt networks are omitted.",
         "security": [
           {
             "ClusterPeerMTLS": []
@@ -727,8 +727,8 @@
     "/api/v1/cluster/networks/{network_id}": {
       "get": {
         "operationId": "peerGetClusterNetwork",
-        "summary": "Get one cluster VLAN network",
-        "description": "Served by the cluster master. Returns one VLAN registration eligible for the authenticated member.",
+        "summary": "Get one cluster network",
+        "description": "Get the member’s network from the master. A restore can confirm its reservation and a clone can check the shared bridge before attaching an adapter.",
         "security": [
           {
             "ClusterPeerMTLS": []
@@ -744,11 +744,32 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "restore_operation_id",
+            "in": "query",
+            "description": "Check a member's active restore before attaching a shared adapter.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$"
+            }
+          },
+          {
+            "name": "for_clone",
+            "in": "query",
+            "description": "Check shared bridge readiness at admission. Before definition, also require this member’s network claim in current inventory. Omit restore_operation_id.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "admit",
+                "define"
+              ]
+            }
           }
         ],
         "responses": {
           "200": {
-            "description": "Desired VLAN network.",
+            "description": "Network with the member's own bridge in source.",
             "content": {
               "application/json": {
                 "schema": {
@@ -757,11 +778,17 @@
               }
             }
           },
+          "400": {
+            "description": "Invalid restore operation ID, clone check or combination of checks."
+          },
           "401": {
             "description": "Peer rejected."
           },
           "404": {
             "description": "Unknown or non-shareable network."
+          },
+          "409": {
+            "description": "The network is changing, the reservation is unconfirmed or the shared bridge is unavailable for cloning."
           },
           "503": {
             "description": "The serving host cannot read its managed journal whole (an unreadable entry, or the 10000-entry retention cap), so it refuses to serve a possibly short list. Fixed body: cluster resource list unavailable: managed journal is incomplete. A member treats any non-200 as \"remove nothing\" and tears nothing down."
@@ -824,7 +851,7 @@
       "post": {
         "operationId": "peerArmClusterNetworkUplinkProbe",
         "summary": "Arm uplink detection for one cluster VLAN",
-        "description": "Served by the cluster master. A member with no uplink row for this network asks the master to listen on its own guest port for the VLAN (<uplink>.<vlan>, or the uplink for VLAN 0) before it sends probe frames out each candidate NIC: broadcast, 802.1Q-tagged for the VLAN, EtherType 0x88B5, payload NEXUPLINK1 + the 16-byte token + a length byte + the candidate name. The listener is process-local, expires after 15 seconds, and at most four are armed at once. Nothing is journalled.",
+        "description": "Served by the cluster master. A member with no uplink row for this network asks the master to listen on its own guest port for the VLAN (<uplink>.<vlan>, or the uplink for VLAN 0) before it sends probe frames out each candidate NIC: broadcast, 802.1Q-tagged for the VLAN, EtherType 0x88B5, payload NEXUPLINK1 + the 16-byte token + a length byte + the candidate name. The listener is process-local, expires after 15 seconds, and at most sixteen are armed at once. Nothing is journalled. For a shared network the master listens on its own bridge and the member sends untagged frames from its bridge.",
         "security": [
           {
             "ClusterPeerMTLS": []
@@ -864,16 +891,19 @@
             }
           },
           "400": {
-            "description": "Invalid uplink probe: no candidates, more than eight, a duplicate, or a name an uplink cannot have."
+            "description": "Invalid uplink probe: no candidates, more than eight, a duplicate, or a name an uplink cannot have. Also a shared network that leaves out the master or the caller, or any candidate but the caller's listed bridge."
           },
           "401": {
             "description": "Peer rejected."
           },
           "404": {
-            "description": "No such live cluster VLAN on the master."
+            "description": "No such live cluster VLAN or shared network on the master."
           },
           "409": {
             "description": "Network generation changed or this host already has an uplink."
+          },
+          "424": {
+            "description": "The master's own bridge for this shared network is missing or has no link."
           },
           "503": {
             "description": "The master's managed journal is incomplete (fixed body: cluster resource list unavailable: managed journal is incomplete), too many uplink probes are in progress, or the master cannot listen on its guest port for this network."
@@ -885,7 +915,7 @@
       "post": {
         "operationId": "peerFinishClusterNetworkUplinkProbe",
         "summary": "Finish uplink detection and map the heard NIC",
-        "description": "Served by the cluster master; only the member that armed the probe may finish it. The master stops listening, picks the first candidate in the member's order whose frame it heard, and journals a network-map lifecycle (method detected, deterministic operation ID) through its managed engine behind the same authority-freeze and cluster checks a Controller-relayed map passes; the network generation advances by one. Detection never replaces an existing row. Nothing heard journals nothing. No request body.",
+        "description": "Served by the cluster master; only the member that armed the probe may finish it. The master stops listening, picks the first candidate in the member's order whose frame it heard, and journals a network-map lifecycle (method detected, deterministic operation ID) through its managed engine behind the same authority-freeze and cluster checks a Controller-relayed map passes; the network generation advances by one. Detection never replaces an existing row. Nothing heard journals nothing. No request body. A shared network's probe only answers what was heard.",
         "security": [
           {
             "ClusterPeerMTLS": []
@@ -931,8 +961,11 @@
           "409": {
             "description": "The heard uplink could not be journalled; the body is Core's refusal (for example the generation changed, the host already has an uplink, or the cluster authority is frozen)."
           },
+          "424": {
+            "description": "The master's own bridge for this shared network is missing or has no link."
+          },
           "503": {
-            "description": "The master's managed journal is incomplete (fixed body: cluster resource list unavailable: managed journal is incomplete)."
+            "description": "The master's managed journal is incomplete (fixed body: cluster resource list unavailable: managed journal is incomplete). Also the master stopped listening before a cluster VLAN probe finished; the test says nothing about the link."
           }
         }
       }
@@ -7693,12 +7726,13 @@
               "bridge",
               "network",
               "vlan",
-              "private"
+              "private",
+              "shared"
             ]
           },
           "source": {
             "type": "string",
-            "description": "Bridge name used by guest interfaces (derived <uplink>v<vlan> for kind vlan) or libvirt network name."
+            "description": "Bridge name used by guest interfaces (derived <uplink>v<vlan> for kind vlan) or libvirt network name. kind shared: this host's own bridge, empty on a host the network leaves out."
           },
           "operation_id": {
             "type": "string"
@@ -7723,7 +7757,7 @@
           "generation": {
             "type": "integer",
             "minimum": 0,
-            "description": "kind vlan: master-owned desired generation members reconcile against; 0 on host-local registrations."
+            "description": "kind vlan, private and shared: master-owned desired generation members reconcile against; 0 on host-local registrations."
           },
           "vlan": {
             "type": "integer",
@@ -7742,7 +7776,7 @@
               "array",
               "null"
             ],
-            "description": "kind vlan: the master's observations of each member's applied bridge; absent on host-local registrations.",
+            "description": "The master's checks per host; absent on host-local registrations. kind vlan: each member's applied bridge. kind shared: one row per host in bridges, the master included, and none for other hosts.",
             "items": {
               "$ref": "#/components/schemas/ClusterNetworkAccess"
             }
@@ -7757,9 +7791,19 @@
               "$ref": "#/components/schemas/HostUplink"
             }
           },
+          "bridges": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "description": "Every included host and its bridge on a shared network. The list can be empty after the last host is ejected.",
+            "items": {
+              "$ref": "#/components/schemas/HostBridge"
+            }
+          },
           "tombstone": {
             "type": "boolean",
-            "description": "The host durably removed this network. The row carries only id, cluster_id, host_id and the generation after the removal; name, kind, source and the rest are absent. A Controller deletes its mirror row for that host and never re-adopts the registration from an older report, and a peer list never carries one."
+            "description": "The host durably removed this network. Its ID, cluster ID, host ID and removal generation identify the deletion. Authority replicas retain kind shared for removed shared networks. The peer network list omits removed networks."
           },
           "private": {
             "anyOf": [
@@ -7811,6 +7855,29 @@
         "x-go-type": "protocol.HostUplink",
         "description": "One cluster host's uplink for a cluster VLAN."
       },
+      "HostBridge": {
+        "type": "object",
+        "properties": {
+          "host_id": {
+            "type": "string"
+          },
+          "bridge": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}$",
+            "description": "A bridge this host already has. Nex never creates, changes or removes it."
+          }
+        },
+        "required": [
+          "host_id",
+          "bridge"
+        ],
+        "x-go-type": "protocol.HostBridge",
+        "description": "One host in a shared network and the bridge it uses.",
+        "example": {
+          "host_id": "<node1-id>",
+          "bridge": "br0"
+        }
+      },
       "UplinkProbeRequest": {
         "type": "object",
         "properties": {
@@ -7825,9 +7892,9 @@
             "maxItems": 8,
             "items": {
               "type": "string",
-              "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,9}$"
+              "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}$"
             },
-            "description": "Up to eight distinct local NICs or bonds, in the member's preference order, that it will send probe frames out of."
+            "description": "Cluster VLAN: up to eight distinct local NICs or bonds (names of at most 10 characters, no dot), in the member's preference order. Shared network: only the bridge its list names for this member."
           }
         },
         "required": [
@@ -7876,7 +7943,7 @@
           "heard"
         ],
         "x-go-type": "agent.uplinkProbeResult",
-        "description": "Outcome of an uplink probe. A non-empty uplink is journalled on the master as a network-map row with method detected."
+        "description": "Outcome of an uplink probe. For a cluster VLAN a non-empty uplink is journalled on the master as a network-map row with method detected. A shared network's probe journals nothing."
       },
       "ControllerHandoverDelivery": {
         "type": "object",
@@ -8158,7 +8225,8 @@
             ],
             "items": {
               "$ref": "#/components/schemas/NetworkRegistration"
-            }
+            },
+            "description": "Includes removed shared networks with kind shared, tombstone true, id, cluster_id, host_id and generation so a master change or promotion preserves a deletion before the next member pull."
           },
           "media": {
             "type": [
@@ -11762,6 +11830,13 @@
               "type": "string"
             },
             "description": "New VMs of the clones this host is writing, which no record names yet. Null when it has not reported them; the master then deletes no VM files on shared storage."
+          },
+          "clone_networks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Network IDs used by this host’s unfinished clones. These hold the bridges against edits and removal until the VM is reported or the claim is released."
           }
         },
         "required": [
@@ -13596,7 +13671,7 @@
               "type": "string",
               "maxLength": 128
             },
-            "description": "One entry per network adapter of the source VM, in order, naming the network the copy's adapter joins; an empty string leaves it out. A private network is refused. Absent keeps every adapter's network the copy's host has, except private ones; those left off are named in the task result. Each adapter gets a new MAC address either way."
+            "description": "One network per source adapter in order. An empty string omits that adapter. If omitted, the copy inherits available networks. Private networks and unready shared bridges are skipped when inherited and refused when selected. Each adapter gets a new MAC address."
           },
           "host_id": {
             "type": "string",
@@ -17914,7 +17989,7 @@
               "update",
               "map"
             ],
-            "description": "update is a rename and map sets or clears one member's uplink row; both apply to a network only."
+            "description": "update changes a name, MTU or shared network host list, and map sets or clears one member's uplink row; both apply to a network only."
           },
           "resource_id": {
             "type": "string"
@@ -17968,6 +18043,16 @@
                 "type": "null"
               }
             ]
+          },
+          "bridges": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "description": "Shared network update only: replaces the whole host list. Absent leaves it alone.",
+            "items": {
+              "$ref": "#/components/schemas/HostBridge"
+            }
           }
         },
         "required": [
@@ -21769,7 +21854,7 @@
         "properties": {
           "network_id": {
             "type": "string",
-            "description": "NetworkID is a cluster VLAN or private network registration, or AppMainLAN (\"lan\")."
+            "description": "NetworkID is a cluster VLAN, private or shared network registration, or AppMainLAN (\"lan\")."
           },
           "service": {
             "type": "string"

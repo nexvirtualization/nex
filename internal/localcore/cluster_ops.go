@@ -875,7 +875,7 @@ func computeMemberAccess(
 		record("storage", st.ID, st.Name, found, observed, errText)
 	}
 	for _, n := range networks {
-		if n.Tombstone || !protocol.IsClusterSharedNetwork(n) {
+		if n.Tombstone || !protocol.IsClusterSharedNetwork(n) || n.Kind == "shared" && protocol.LocalBridge(n, hostID) == "" {
 			continue
 		}
 		var found bool

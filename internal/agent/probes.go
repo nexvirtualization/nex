@@ -298,13 +298,19 @@ func NativeProbes(version string, usage *usageSampler) map[string]Probe {
 			for _, id := range names {
 				// domstate/domname answer from the domain object only; dominfo can block on
 				// libvirt 11 (Debian 13) querying the security model, stalling the probe.
-				state, e := virsh(ctx, "domstate", id)
-				if e != nil {
-					return nil, e
+				var name string
+				state, err := virsh(ctx, "domstate", id)
+				if err == nil {
+					name, err = virsh(ctx, "domname", id)
 				}
-				name, e := virsh(ctx, "domname", id)
-				if e != nil {
-					return nil, e
+				if err != nil {
+					// A migration can remove a domain between list and lookup.
+					// Only a successful second list can confirm it is gone.
+					current, listErr := virsh(ctx, "list", "--all", "--uuid")
+					if listErr != nil || slices.Contains(strings.Fields(current), id) {
+						return nil, err
+					}
+					continue
 				}
 				vm := protocol.VM{ID: id, Name: strings.TrimSpace(name), State: strings.TrimSpace(state)}
 				if vm.State == "" {

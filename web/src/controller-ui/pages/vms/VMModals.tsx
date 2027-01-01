@@ -1156,7 +1156,7 @@ export type CloneSnapshotModalProps = {
   opened: boolean;
   onClose: () => void;
   vm: VM | null;
-  snap?: { id: string; name: string; created_at: string } | null;
+  snap?: ClusterSnapshot | null;
   ctx: ShellContext;
 };
 
@@ -1200,7 +1200,9 @@ export function CloneSnapshotModal({ opened, onClose, vm, snap, ctx }: CloneSnap
     : refusal("clone VMs");
   const hosts = data.hosts as unknown as ManagedHost[];
   const clusterHosts = hosts.filter((h) => h.cluster_id === vm.cluster_id && !h.revoked);
-  const sourceNICs = vm.spec?.nics ?? [];
+  // The snapshot catalogue has no ordered adapters. Never apply a later VM's choices by position.
+  const useSavedNetworks = snap && !(snap.spec_revision > 0 && snap.spec_revision === vm.spec?.revision);
+  const sourceNICs = useSavedNetworks ? [] : vm.spec?.nics ?? [];
   const usableNetworks = data.networks.filter(
     (n) => n.kind !== "private" && networkUsable(n, hostID, hosts),
   );
@@ -1208,15 +1210,19 @@ export function CloneSnapshotModal({ opened, onClose, vm, snap, ctx }: CloneSnap
   const keptNetwork = (i: number) =>
     usableNetworks.some((n) => n.id === sourceNICs[i].network_id) ? sourceNICs[i].network_id : "";
   const networkOf = (i: number) => pickedNets[i] ?? keptNetwork(i);
-  const changedNets = sourceNICs.some((_, i) => networkOf(i) !== keptNetwork(i));
-  const networkIDs = changedNets ? sourceNICs.map((_, i) => networkOf(i)) : undefined;
+  // Omitting the mapping lets Core inherit an adapter even when its shared bridge failed its check.
+  const mapNetworks = sourceNICs.some((nic, i) => pickedNets[i] !== undefined ||
+    data.networks.some(n => n.id === nic.network_id && n.kind === "shared"));
+  const networkIDs = mapNetworks ? sourceNICs.map((_, i) => networkOf(i)) : undefined;
+  const unavailableNetwork = networkIDs?.some(id => id && !usableNetworks.some(n => n.id === id));
   const networkName = (id: string) => data.networks.find((n) => n.id === id)?.name ?? id;
 
   const issue =
     permDenied ||
     vmNameIssue(name) ||
     (!hostID ? "Choose a host for the copy." : "") ||
-    (!storageID ? "Choose storage for the copy." : "");
+    (!storageID ? "Choose storage for the copy." : "") ||
+    (unavailableNetwork ? "A selected network is no longer available. Choose another network or No network." : "");
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -1316,6 +1322,12 @@ export function CloneSnapshotModal({ opened, onClose, vm, snap, ctx }: CloneSnap
             required
           />
 
+          {useSavedNetworks && (
+            <Text size="xs">
+              The snapshot may have different adapters. Core uses the snapshot's saved networks where
+              available. Check the copy's network settings before starting it.
+            </Text>
+          )}
           {sourceNICs.length > 0 && (
             <Stack gap="xs">
               <Text size="xs" fw={600}>
@@ -1336,7 +1348,7 @@ export function CloneSnapshotModal({ opened, onClose, vm, snap, ctx }: CloneSnap
                         value: "",
                         label:
                           nic.network_id && !keptNetwork(i)
-                            ? `No network (${networkName(nic.network_id)} is not on this host)`
+                            ? `No network (${networkName(nic.network_id)} is unavailable on this host)`
                             : "No network",
                       },
                       ...usableNetworks.map((n) => ({ value: n.id, label: n.name })),
@@ -1355,9 +1367,9 @@ export function CloneSnapshotModal({ opened, onClose, vm, snap, ctx }: CloneSnap
             </Text>
           </InlineAlert>
 
-          {error && (
+          {(error || unavailableNetwork) && (
             <InlineAlert tone="error" py="xs">
-              <Text size="xs">{error}</Text>
+              <Text size="xs">{error || issue}</Text>
             </InlineAlert>
           )}
 

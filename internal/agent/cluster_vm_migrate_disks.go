@@ -889,6 +889,9 @@ func previewClusterVMMove(ctx context.Context, s *Store, membership protocol.Clu
 	if err = clusterVMMigrationRefusal(record, membership, storage, request.TargetHostID, false); err != nil {
 		return blocked(err)
 	}
+	if err = sharedNetworkAdmission(s, membership, request.TargetHostID, protocol.VMCreateSpec{}, record.Spec); err != nil {
+		return blocked(err)
+	}
 	if !source.observed {
 		probe, stop := context.WithTimeout(ctx, clusterVMPreviewProbeWindow)
 		step := clusterVMMigrateStep{Step: "observe", OperationID: "preview-" + requestID, VMID: record.VMID}

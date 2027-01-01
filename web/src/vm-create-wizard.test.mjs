@@ -85,6 +85,7 @@ const resources = { hosts: [hostA], storage: [repo("repo-1")], networks: nets, m
 // Validation keeps the current wizard's rules and messages, on the question that owns each.
 {
   const checks = {
+    usableNetworks: nets,
     clusterID: "cluster-a", clusterName: "Alpha", vms: [{ name: "taken", host_id: "host-a", status: "succeeded" }],
     storage: [repo("repo-1"), repo("repo-thin", { capabilities: { vm_disk: true, thin: true } })], host: hostA, summaryHost: hostA,
     placement: { "host-a": { maintenance: false } }, placementLoading: false, inventory: { loading: false },
@@ -92,6 +93,7 @@ const resources = { hosts: [hostA], storage: [repo("repo-1")], networks: nets, m
   const ok = m.withHost({ ...m.blankDraft(), name: "web" }, "host-a", { ...resources, networks: [nets[0]] });
   const issues = (d, c = {}) => m.createIssues(d, { ...checks, ...c });
   assert.equal(issues(ok).first, "");
+  assert.match(issues(ok, { usableNetworks: [] }).network, /Interface 1/);
   assert.equal(issues({ ...ok, name: "" }).name, "Enter a VM name.");
   assert.equal(issues({ ...ok, name: "a/b" }).name, "VM names cannot contain slashes or control characters.");
   assert.match(issues({ ...ok, name: "taken" }).name, /already uses this name/);

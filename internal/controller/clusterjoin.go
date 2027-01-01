@@ -1008,8 +1008,8 @@ func (c *Controller) clusterMembers(w http.ResponseWriter, r *http.Request, user
 			view.Evacuation = reportedEvacuation(master, member.HostID)
 			view.Status, view.Error = member.Status, member.Error
 			view.Watchdog = member.Watchdog
-			// member_access is the master's observation of its members; it holds no rows
-			// about the master itself, which owns these resources.
+			// Counts cover members only: the master owns these resources. A shared network's row
+			// about the master itself is shown with the network.
 			if view.Role == "member" {
 				view.Access, view.Failures = memberAccess(resources, member.HostID, c.cfg.StaleAfter)
 			}
@@ -1098,7 +1098,7 @@ func memberReplica(authoritative bool, host hostRow, member protocol.ClusterMemb
 // reported observation of this cluster's members.
 type clusterResource struct {
 	kind, id, name string
-	// network is the cluster VLAN registration; nil for every other resource.
+	// network is the cluster network registration; nil for every other resource.
 	network *protocol.NetworkRegistration
 	// storage is the repository an ISO lives on; it is a member obligation only when that
 	// repository is cluster-shared.
@@ -1172,6 +1172,10 @@ func memberAccess(resources []clusterResource, host string, staleAfter time.Dura
 	counts, failures := clusterMemberAccessCounts{}, []clusterMemberFailure{}
 	now := time.Now()
 	for _, resource := range resources {
+		// A host left out of a shared network has nothing to converge.
+		if resource.network != nil && resource.network.Kind == "shared" && protocol.LocalBridge(*resource.network, host) == "" {
+			continue
+		}
 		access, ok := resource.access[host]
 		switch {
 		case !ok || (access.observed.IsZero() && access.err == "awaiting member reconciliation"):
@@ -1348,7 +1352,8 @@ func candidatePreview(tx *sql.Tx, host, master hostRow, resources []clusterResou
 		return nic.State == "up" && (nic.Kind == "" || nic.Kind == "physical" || nic.Kind == "bond")
 	})
 	for _, resource := range resources {
-		if resource.network == nil {
+		// A joining host is in no shared network until an operator adds it.
+		if resource.network == nil || resource.network.Kind == "shared" {
 			continue
 		}
 		subject := fmt.Sprintf("VLAN %d", resource.network.VLAN)

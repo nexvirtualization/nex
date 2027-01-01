@@ -664,10 +664,15 @@ func clusterStorageManifestNetworks(s *Store) ([]protocol.NetworkRegistration, e
 	if err != nil {
 		return nil, err
 	}
+	master := networks
 	for _, member := range membership.Members {
 		inv := state.Inventory[member.HostID]
 		if member.HostID != s.State.HostID && member.Status == "ready" && member.Generation == membership.Generation && inv.Generation == membership.Generation && !inv.ObservedAt.IsZero() && time.Since(inv.ObservedAt) <= clusterStorageManifestInterval {
-			networks = append(networks, inv.Networks...)
+			for _, n := range inv.Networks {
+				if n.Kind != "shared" || currentSharedNetwork(master, n) {
+					networks = append(networks, n)
+				}
+			}
 		}
 	}
 	return slices.DeleteFunc(networks, func(n protocol.NetworkRegistration) bool {
@@ -1865,6 +1870,10 @@ func (run *clusterStorageImport) admit(ctx context.Context, vm clusterStorageImp
 			refusal = errors.New("host " + target + " has not reported every mapped network of VM " + on.spec.ID)
 			continue
 		}
+		if err := sharedNetworkAdmission(run.s, run.membership, target, protocol.VMCreateSpec{}, on.spec); err != nil {
+			refusal = err
+			continue
+		}
 		reply, err := clusterVMMigrateCall(ctx, run.s, run.membership, target, clusterVMMigrateStep{
 			Step: "admit", OperationID: operationID, VMID: on.spec.ID, Spec: &on.spec, Layout: &on.layout, SnapshotDependencies: on.dependencies(), SnapshotMediaArtifactIDs: mediaArtifacts,
 		})
@@ -2192,10 +2201,27 @@ func fenceClusterStorageImport(s *Store, operationID string, spec protocol.VMCre
 	}
 	catchingUp := clusterMasterCatchingUp(s)
 	err = changeClusterStorageImport(s, spec.ID, func(record clusterVMRecord, exists bool) (*clusterVMRecord, error) {
+		// Recheck under clusterVMMu before reserving a new placement. Keep the
+		// networks already reserved by an interrupted import on its target.
+		if !slices.Equal(record.Spec.NICs, spec.NICs) {
+			if err := clusterResourceMutationRefusal(s, spec); err != nil {
+				return nil, err
+			}
+			if err := sharedNetworkAdmission(s, membership, spec.HostID, record.Spec, spec); err != nil {
+				return nil, err
+			}
+		}
 		switch {
 		case exists && clusterStorageImportFenced(record, operationID):
 			if record.HostID != spec.HostID {
 				return nil, errors.New("VM import target changed")
+			}
+			// Snapshot resolution or a new mapping can change the networks.
+			// Keep both definitions protected until the host confirms the import.
+			if !slices.Equal(record.PendingMigration.Next.NICs, spec.NICs) {
+				pending := *record.PendingMigration
+				pending.Next = spec
+				record.PendingMigration = &pending
 			}
 			epoch = max(epoch, record.Epoch)
 			record.Epoch = epoch

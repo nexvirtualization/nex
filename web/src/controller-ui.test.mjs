@@ -27,7 +27,23 @@ const vmStateURL = bundleTestModule(
 const { statusTone, statusColor } = await import(statusBadgeURL);
 const { nexTheme, nexCssVariablesResolver, nexBlue, pastelMint, pastelCoral } = await import(themeURL);
 const { vmActionBlocks, hostActionStates } = await import(objectActionsURL);
-const { powerActions } = await import(vmStateURL);
+const { powerActions, vmAddressReason } = await import(vmStateURL);
+
+{
+  const vm = { state: "running", guest: { agent: "disconnected" } };
+  assert.equal(vmAddressReason(vm, false), "Unknown");
+  assert.equal(vmAddressReason({ state: "running" }, true), "Unknown");
+  assert.equal(vmAddressReason({ ...vm, state: "shut off" }, true), "VM stopped");
+  assert.equal(vmAddressReason({ ...vm, state: "pmsuspended" }, true), "VM asleep");
+  for (const [agent, reason] of [
+    ["disconnected", "Guest agent disconnected"],
+    ["unresponsive", "Guest agent not responding"],
+    ["no-channel", "No guest agent channel"],
+    ["connected", "No IP reported"],
+  ]) {
+    assert.equal(vmAddressReason({ ...vm, guest: { agent } }, true), reason);
+  }
+}
 
 // Status badge colors by observed state
 {

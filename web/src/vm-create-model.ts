@@ -2,6 +2,7 @@
 // Pure VM creation validation, CPU baseline, topology, disk-space, payload, and Create VM wizard
 // draft helpers.
 import type { Host, Media, Network, Storage, VMCPU, VMDevice } from "./managed";
+import { sharedAccess } from "./shared-network";
 import { diskProvisioningSupported, normalizeNewDisk, storageUsable } from "./storage-model";
 import { duplicateNameIssue } from "./vm-draft";
 import { hostDownReason } from "./vm-state";
@@ -19,11 +20,13 @@ const formatSize = (value: number) => {
 export const describeNetwork = (n: Network) =>
   n.kind === "private"
     ? `Private network · MTU ${n.private?.mtu || "unknown"}`
-    : n.kind === "network"
-      ? `libvirt network ${n.source}`
-      : n.uplink
-        ? (n.vlan ? `VLAN ${n.vlan} on ${n.uplink}` : `Untagged on ${n.uplink}`)
-        : `Existing bridge ${n.source}`;
+    : n.kind === "shared"
+      ? "Shared network"
+      : n.kind === "network"
+        ? `libvirt network ${n.source}`
+        : n.uplink
+          ? (n.vlan ? `VLAN ${n.vlan} on ${n.uplink}` : `Untagged on ${n.uplink}`)
+          : `Existing bridge ${n.source}`;
 
 // A bridge and a VLAN-0 network on one uplink are the same wire; list it once, keeping the one already chosen.
 const networkWire = (n: Network) => n.uplink ? `${n.uplink}/${n.vlan || 0}` : n.id;
@@ -42,7 +45,8 @@ export function placementBlocker(h: Host, state?: PlacementState): string {
   return state.maintenance ? "This host is in maintenance and can't take new VMs." : "";
 }
 
-/** Cluster VLAN usable on a host when registered there, or when the master reported member apply. */
+/** Cluster VLAN usable on a host when registered there, or when the master reported member apply. A
+ * shared network needs the host to be included, with its bridge checked. */
 export const networkUsable = (n: Network, hostID: string, hosts: Host[] = []) => {
   if (n.status !== "succeeded") return false;
   if (n.kind === "private") {
@@ -51,6 +55,10 @@ export const networkUsable = (n: Network, hostID: string, hosts: Host[] = []) =>
     const membership = master?.inventory?.managed?.membership;
     if (!master || !target || !readyHost(master) || !readyHost(target) || membership?.master_host_id !== master.id || membership.cluster_id !== n.cluster_id) return false;
     return n.member_access?.some(a => a.host_id === hostID && a.network_id === n.id && a.generation === n.generation && a.membership_generation === membership.generation && (a.state === "ready" || a.state === "degraded") && a.policy_verified && Boolean(a.endpoint_digest) && a.effective_mtu === n.private?.mtu) === true;
+  }
+  if (n.kind === "shared") {
+    const access = sharedAccess(n, hostID, hosts);
+    return Boolean(access && !access.error);
   }
   if (n.kind !== "vlan") return n.host_id === hostID;
   if (n.host_id === hostID) return true;
@@ -566,6 +574,7 @@ export type CreateChecks = {
   clusterName: string;
   vms: { name: string; host_id?: string; status?: string }[];
   storage: Storage[];
+  usableNetworks: Network[];
   /** The selected host: its full inventory once reported, else the summary. */
   host?: Host;
   summaryHost?: Host;
@@ -602,7 +611,7 @@ export function createIssues(draft: VMDraft, c: CreateChecks) {
   const diskSetup = storage || sizes || provisioning || space.error;
 
   const macs = draft.nics.map(n => n.mac).filter(Boolean);
-  const missingNetwork = draft.nics.findIndex(n => !n.network_id);
+  const missingNetwork = draft.nics.findIndex(n => !c.usableNetworks.some(network => network.id === n.network_id));
   const network = missingNetwork >= 0 ? `Select a network for Interface ${missingNetwork + 1}, or remove it.`
     : macs.some(m => !MAC_PATTERN.test(m)) ? "Manual MAC must be six lower-case hex octets separated by colons (unicast)."
       : macs.includes("00:00:00:00:00:00") ? "00:00:00:00:00:00 is not a valid MAC address."

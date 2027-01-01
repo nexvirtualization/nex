@@ -82,6 +82,7 @@ type Store struct {
 	// storageMonitor is Run's live access observer, shared so a peer reply is as fresh as a report.
 	storageMonitor    atomic.Pointer[vmhost.StorageMonitor]
 	beforePublish     func() error // test-only deterministic pre-rename failure hook
+	memberInventoryMu sync.Mutex
 	convergenceMu     sync.Mutex
 	convergence       *clusterConvergenceRecord
 	convergenceLoaded bool

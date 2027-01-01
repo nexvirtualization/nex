@@ -833,7 +833,7 @@ const AppMaxNetworks = 4
 
 // AppNetwork gives one service its own address on a cluster network, as a VM NIC has.
 type AppNetwork struct {
-	// NetworkID is a cluster VLAN or private network registration, or AppMainLAN.
+	// NetworkID is a cluster VLAN, private or shared network registration, or AppMainLAN.
 	NetworkID string `json:"network_id"`
 	Service   string `json:"service"`
 	Mode      string `json:"mode"`
@@ -1851,7 +1851,7 @@ type AppServiceFolder struct {
 type AppFormNetwork struct {
 	ID   string `json:"id"` // a cluster network registration ID, or AppMainLAN
 	Name string `json:"name"`
-	Kind string `json:"kind"` // vlan, private or lan
+	Kind string `json:"kind"` // vlan, private, shared or lan
 	// Hosts are the hosts it reaches; an application attached to it runs only there.
 	Hosts []string `json:"hosts"`
 	// Prefix is the main network's IPv4 range, where its fixed addresses must lie.

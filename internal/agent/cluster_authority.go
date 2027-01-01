@@ -164,20 +164,12 @@ func clusterReplicaStorageProjection(storage []protocol.StorageRegistration) []p
 }
 
 func clusterReplicaNetworks(s *Store) ([]protocol.NetworkRegistration, error) {
-	networks, err := vmhost.NewManaged(filepath.Join(s.dir, vmhost.JournalDir)).AppliedNetworks()
+	networks, err := vmhost.NewManaged(filepath.Join(s.dir, vmhost.JournalDir)).ReplicaNetworks(s.State.ClusterID)
 	if err != nil {
 		return nil, err
 	}
-	out := []protocol.NetworkRegistration{}
-	for _, entry := range networks {
-		if entry.Tombstone || !protocol.IsClusterSharedNetwork(entry) {
-			continue
-		}
-		entry.MemberAccess = nil
-		out = append(out, entry)
-	}
-	slices.SortFunc(out, func(a, b protocol.NetworkRegistration) int { return strings.Compare(a.ID, b.ID) })
-	return out, nil
+	slices.SortFunc(networks, func(a, b protocol.NetworkRegistration) int { return strings.Compare(a.ID, b.ID) })
+	return networks, nil
 }
 
 // clusterReplicaVMs is the cluster/vms.json owner projection: ownership, epochs, specs and

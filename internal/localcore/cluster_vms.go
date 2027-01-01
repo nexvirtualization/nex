@@ -474,7 +474,8 @@ func (s *Service) buildPlacement(ctx context.Context, a *runningAgent, membershi
 
 	netByID := map[string]*vmPlacementNetwork{}
 	mergeNetwork := func(n protocol.NetworkRegistration, defaultHost string) {
-		if n.Tombstone || n.ID == "" {
+		// Only the master's copy has current access reports for a shared network.
+		if n.Tombstone || n.ID == "" || n.Kind == "shared" && defaultHost != a.store.State.HostID {
 			return
 		}
 		row, exists := netByID[n.ID]
@@ -492,7 +493,7 @@ func (s *Service) buildPlacement(ctx context.Context, a *runningAgent, membershi
 			}
 			netByID[n.ID] = row
 		}
-		if n.Status == "" || n.Status == "ready" || n.Status == "succeeded" {
+		if n.Kind != "shared" && (n.Status == "" || n.Status == "ready" || n.Status == "succeeded") {
 			owner := n.HostID
 			if owner == "" {
 				owner = defaultHost

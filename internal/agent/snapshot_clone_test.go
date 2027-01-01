@@ -188,13 +188,15 @@ func installCloneSteps(t *testing.T, source protocol.VMCreateSpec) *cloneSteps {
 		if len(src.Disks) != 0 || len(src.Images) != len(steps.disks) {
 			return vmhost.RestoreOutputs{}, errors.New("the clone is not written from the point's images")
 		}
-		steps.written[op], steps.sources[op] = spec, src
+		steps.sources[op] = src
 		return vmhost.RestoreOutputs{Spec: spec}, nil
 	}
 	restoreDefine = func(_ *vmhost.ManagedEngine, _ context.Context, op string, out vmhost.RestoreOutputs, replace bool) error {
 		steps.mu.Lock()
 		defer steps.mu.Unlock()
 		steps.log = append(steps.log, "define")
+		// RestoredOutputs sees a saved definition only once RestoreDefine begins.
+		steps.written[op] = out.Spec
 		if replace {
 			t.Error("a clone was defined as a replace")
 		}
@@ -432,6 +434,126 @@ func TestSnapshotCloneRedriveAfterPointDeleteObservesItsRegistration(t *testing.
 	steps.reset()
 	if got, err := drive("clone_gone2"); err != nil || got.Status != "failed" || got.Error != ErrSnapshotTargetNotFound.Error() || steps.ran() != "" {
 		t.Fatalf("unregistered clone of a deleted point: %+v %v steps %s", got, err, steps.ran())
+	}
+}
+
+func TestCloneChecksSharedBridgeBeforeAndAfterCopy(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		explicit, down, changed bool
+	}{
+		{name: "ready", explicit: true},
+		{name: "inherited down", down: true},
+		{name: "chosen down", explicit: true, down: true},
+		{name: "inherited changed", changed: true},
+		{name: "chosen changed", explicit: true, changed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := newCloneLab(t)
+			sys := useClusterNetworkSysfs(t)
+			fakeBridge(t, sys, "br7")
+			fakeBridge(t, sys, "br8")
+			other := protocol.HostBridge{HostID: "host-b", Bridge: "br0"}
+			n := sharedNetwork("host-a", protocol.HostBridge{HostID: "host-a", Bridge: "br7"}, other)
+			writeAppliedClusterNetwork(t, l.s, n)
+			if tc.down {
+				fakeLink(t, sys, "br7", "0")
+			}
+			l.spec.NICs = []protocol.VMNIC{{ID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", NetworkID: n.ID, Model: "virtio", MAC: cloneSourceMAC}}
+			steps := installCloneSteps(t, l.spec)
+			cmd := l.command("clone_shared", cloneNewVM)
+			if tc.explicit {
+				cmd.Snapshot.Clone.NetworkIDs = []string{n.ID}
+			}
+			if tc.changed {
+				steps.beforeWrite = func(vmhost.RestoreSource) {
+					editSharedNetwork(t, l.s, n.ID, 1, n.Name, protocol.HostBridge{HostID: "host-a", Bridge: "br8"}, other)
+				}
+			}
+			got, err := runClone(l.s, t.Context(), cmd)
+			vm, _, defined := steps.registered(cmd.OperationID)
+			switch {
+			case tc.explicit && (tc.changed || tc.down):
+				if err != nil || got.Status != "failed" || defined || tc.down && strings.Contains(steps.ran(), "write@") {
+					t.Fatalf("chosen unavailable network: %+v, %v, steps %s", got, err, steps.ran())
+				}
+			case tc.changed || tc.down:
+				if err != nil || got.Status != "succeeded" || !defined || len(vm.NICs) != 0 || !strings.Contains(got.Error, n.ID) {
+					t.Fatalf("inherited unavailable network: %+v, %v, NICs %+v", got, err, vm.NICs)
+				}
+			default:
+				if err != nil || got.Status != "succeeded" || !defined || len(vm.NICs) != 1 || vm.NICs[0].NetworkID != n.ID {
+					t.Fatalf("ready network: %+v, %v, NICs %+v", got, err, vm.NICs)
+				}
+			}
+		})
+	}
+}
+
+func TestCloneMemberChecksMasterBeforeReusingBridge(t *testing.T) {
+	lab := newTransferLab(t, 1)
+	master, member := lab.host("master-1"), lab.host("member-1")
+	sys := useClusterNetworkSysfs(t)
+	fakeBridge(t, sys, "br0")
+	fakeBridge(t, sys, "br1")
+	useFakeUplinkWire(t, map[string]int{"br1": 0})
+	owner := protocol.HostBridge{HostID: master.State.HostID, Bridge: "br0"}
+	n := sharedNetwork(master.State.HostID, owner, protocol.HostBridge{HostID: member.State.HostID, Bridge: "br1"})
+	writeAppliedClusterNetwork(t, master, n)
+	if err := pullNetworks(member); err != nil {
+		t.Fatal(err)
+	}
+	engine := vmhost.NewManaged(filepath.Join(member.dir, vmhost.JournalDir))
+	writeTestManagedStorage(t, member, "repo-1")
+	claim := cloneClaim{Spec: *clusterVMTestSpec(cloneNewVM, member.State.HostID)}
+	claim.Spec.NICs = []protocol.VMNIC{{NetworkID: n.ID, Model: "virtio", MAC: cloneSourceMAC}}
+	if err := claim.checkBridges(t.Context(), member, engine, "admit", true); err != nil || claim.Bridges[n.ID] != "br1" {
+		t.Fatalf("working member bridge: %v, %v", claim.Bridges, err)
+	}
+	if err := claim.checkBridges(t.Context(), member, engine, "define", true); err == nil {
+		t.Fatal("accepted a definition before the master had the claim")
+	}
+	const op = "clone_member"
+	if _, err := cloneSender(member, op, member.State.HostID, true); err != nil {
+		t.Fatal(err)
+	}
+	claim.Confirmed = true
+	if err := writeCloneJSON(member, cloneStagingDir(member, op), "claim.json", claim); err != nil {
+		t.Fatal(err)
+	}
+	if err := claim.checkBridges(t.Context(), member, engine, "define", true); err != nil {
+		t.Fatal(err)
+	}
+	edit := protocol.Command{OperationID: "edit-lan", Kind: "network-update", ResourceLifecycle: sharedLANEdit(master, 1, []protocol.HostBridge{owner})}
+	remove := protocol.Command{OperationID: strings.Repeat("a", 64), Kind: "network-remove", ResourceLifecycle: sharedLANEdit(master, 1, nil)}
+	remove.ResourceLifecycle.Action = "remove"
+	check := func(blocked bool) {
+		t.Helper()
+		for _, cmd := range []protocol.Command{edit, remove} {
+			finish, err := BeginClusterResourceRemoval(t.Context(), master, cmd)
+			if err == nil {
+				finish(false, true)
+				if blocked {
+					t.Fatalf("%s allowed during clone", cmd.Kind)
+				}
+			} else if !blocked || !strings.Contains(err.Error(), "clone") {
+				t.Fatalf("%s while clone held=%t: %v", cmd.Kind, blocked, err)
+			}
+		}
+	}
+	check(true)
+	if err := discardClone(t.Context(), member, op, member.State.HostID, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	check(true)
+	if err := publishClusterVMInventory(t.Context(), member, false, ""); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+	// The member has not pulled the edit yet and still has a working bridge.
+	editSharedNetwork(t, master, n.ID, 1, "", owner)
+	if err := claim.checkBridges(t.Context(), member, engine, "admit", true); err == nil {
+		t.Fatal("the local registration overrode the master's removal")
 	}
 }
 

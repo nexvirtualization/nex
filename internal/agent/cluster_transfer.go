@@ -952,9 +952,14 @@ func adoptClusterAuthorityFromReplicaLocked(ctx context.Context, s *Store, repli
 	if err = adoptBondJoinAuthority(s, replica.BondJoinAdmissions, replica.Membership); err != nil {
 		return nil, err
 	}
-	if err = adoptClusterNetworkUplinks(ctx, s, replica, record.OperationID); err != nil {
+	removedNetworks := map[string]bool{}
+	if err = adoptClusterNetworkUplinks(ctx, s, replica, record.OperationID, removedNetworks); err != nil {
 		return nil, err
 	}
+	// The deletion can reach a member before the replica that retires its removal marker.
+	mutations := slices.DeleteFunc(slices.Clone(replica.ResourceMutations), func(m protocol.ClusterResourceMutation) bool {
+		return m.Resource == "network" && removedNetworks[m.ResourceID]
+	})
 	// Backup repositories, policies, retained runs and catalog index land with the same
 	// activation: the survivor must not become master with empty backup authority while
 	// the signed replica still named those jobs (Campaign B).
@@ -1011,7 +1016,7 @@ func adoptClusterAuthorityFromReplicaLocked(ctx context.Context, s *Store, repli
 			err = clusterTransferFailSavePeerAfterVMAdopt()
 		}
 		if err == nil {
-			rollbackResourceMutations, err = adoptClusterResourceMutations(s, replica.ResourceMutations)
+			rollbackResourceMutations, err = adoptClusterResourceMutations(s, mutations)
 		}
 		if err == nil {
 			// One atomic write makes this host the master: the CA key, the membership and the
@@ -1169,8 +1174,9 @@ func adoptClusterVMAuthority(s *Store, replica protocol.ClusterAuthorityReplica)
 // one network-map step on Core's generation chain, and the registration is stepped up to the
 // replica's generation so a member's later remap is not refused as stale. Steps are skipped
 // once applied, so a resumed activation repeats nothing, and they are inert while this host
-// is still a member: the rows are served only by a master.
-func adoptClusterNetworkUplinks(ctx context.Context, s *Store, replica protocol.ClusterAuthorityReplica, operationID string) error {
+// is still a member: the rows are served only by a master. Shared networks carry their
+// whole host list, or an explicit removal if the last pull missed it.
+func adoptClusterNetworkUplinks(ctx context.Context, s *Store, replica protocol.ClusterAuthorityReplica, operationID string, removedNetworks map[string]bool) error {
 	engine := vmhost.NewManaged(filepath.Join(s.dir, vmhost.JournalDir))
 	current := func(id string) (protocol.NetworkRegistration, bool, error) {
 		applied, err := engine.AppliedNetworks()
@@ -1199,10 +1205,70 @@ func adoptClusterNetworkUplinks(ctx context.Context, s *Store, replica protocol.
 			},
 		})
 	}
+	// Read the existing tombstones once. Only missing removals need a journal operation.
+	applied, err := engine.ReplicaNetworks(s.State.ClusterID)
+	if err != nil {
+		return err
+	}
+	local := make(map[string]protocol.NetworkRegistration, len(applied))
+	for _, n := range applied {
+		local[n.ID] = n
+	}
 	for _, old := range replica.Networks {
-		n, ok, err := current(old.ID)
-		if err != nil {
-			return err
+		n, ok := local[old.ID]
+		// A pull since the last replica may have removed this ID permanently.
+		// ReplicaNetworks omits member-only eject cleanup, which still needs reapplication.
+		if n.Tombstone && old.Kind == "shared" && old.ClusterID == s.State.ClusterID {
+			removedNetworks[old.ID] = true
+			continue
+		}
+		if old.Tombstone {
+			if old.Kind != "shared" || old.ClusterID != s.State.ClusterID || old.Generation < 2 ||
+				ok && (n.Kind != "shared" || n.ClusterID != old.ClusterID || n.HostID != s.State.HostID) {
+				return errors.New("replicated shared network removal does not match this host")
+			}
+			removedNetworks[old.ID] = true
+			remove := protocol.ResourceLifecycleRequest{
+				Resource: "network", Action: "remove", ResourceID: old.ID, ClusterID: old.ClusterID,
+				HostID: s.State.HostID, ExpectedGeneration: old.Generation - 1,
+			}
+			if !ok {
+				if err := engine.AdoptAbsentSharedNetworkRemoval(ctx, remove, replica.Membership.Generation); err != nil {
+					return err
+				}
+				continue
+			}
+			// A member may have missed edits before the removal. The ID is permanent.
+			remove.ExpectedGeneration = protocol.NetworkGeneration(n)
+			if err := engine.CheckNetworkRemoval(ctx, n.ID); err != nil {
+				return err
+			}
+			if err := executeClusterResourceLifecycle(ctx, engine, protocol.Command{
+				OperationID: clusterConvergeOperation("network-remove", n.ID, remove.ExpectedGeneration),
+				Kind:        "network-remove", ResourceLifecycle: &remove,
+			}); err != nil {
+				return err
+			}
+			continue
+		}
+		ok = ok && !n.Tombstone
+		if old.Kind == "shared" {
+			// A member already holds the whole host list and only catches up, as it does from its
+			// master. A bridge missing here leaves this host not ready; it never stops the change.
+			if !ok || protocol.NetworkGeneration(n) < protocol.NetworkGeneration(old) {
+				applyErr := applyClusterNetwork(ctx, s, clusterNetworkFor(old, s.State.HostID, replica.MasterHostID))
+				if n, ok, err = current(old.ID); err != nil {
+					return err
+				}
+				if !ok || protocol.NetworkGeneration(n) < protocol.NetworkGeneration(old) {
+					return fmt.Errorf("shared network %s is not up to date on this host: %v", old.Name, applyErr)
+				}
+			}
+			sameGeneration := protocol.NetworkGeneration(n) == protocol.NetworkGeneration(old)
+			if n.Kind != "shared" || sameGeneration && (n.Name != old.Name || !slices.Equal(n.Bridges, old.Bridges)) {
+				return fmt.Errorf("shared network %s conflicts with the cluster's record", old.Name)
+			}
+			continue
 		}
 		if old.Kind == "private" {
 			if !ok || n.Kind != "private" || n.Name != old.Name || n.Source != old.Source || protocol.NetworkGeneration(n) != protocol.NetworkGeneration(old) || !reflect.DeepEqual(n.Private, old.Private) {
@@ -2269,7 +2335,9 @@ func clusterEjectLocalDependencyRefusal(s *Store, membership protocol.ClusterMem
 	}
 	cluster := map[string]string{}
 	for _, network := range networks {
-		cluster[network.ID] = "cluster network " + network.ID
+		if !network.Tombstone {
+			cluster[network.ID] = "cluster network " + network.ID
+		}
 	}
 	// Only a VM with an ISO attached needs the shared repositories scanned, so an unrelated share
 	// that is down cannot hold up the eject of a host whose VMs use none.

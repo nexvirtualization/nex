@@ -72,7 +72,7 @@ import { useClusterReadings } from "../../../readings";
 import type { Cluster, Host, Operation } from "../../../types";
 import { pendingMigrationBlocksPower } from "../../../vm-migrate-model";
 import { bulkPowerBlocker, submitBulkPower } from "../../../vm-operations";
-import { powerActions } from "../../../vm-state";
+import { powerActions, vmAddressReason } from "../../../vm-state";
 import { TagChip } from "../../TagChip";
 import { changeTagColour, TagColourPicker } from "../../TagColourPicker";
 import { AppsPage } from "../apps/AppsPage";
@@ -2181,7 +2181,9 @@ export function WorkloadsPage(props: ControllerPageProps) {
             </>
           ) : (
             <span className="wl-no-address">
-              {neverStartedApp ? "Not placed yet" : "No address"}
+              {row.kind === "vm"
+                ? vmAddressReason(row.vm, !row.hostStale)
+                : neverStartedApp ? "Not placed yet" : "No address"}
             </span>
           )}
         </div>

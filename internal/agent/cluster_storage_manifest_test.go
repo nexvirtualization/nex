@@ -467,6 +467,72 @@ func TestClusterStorageManifestImportBringsBackVMsWhoseNetworksResolve(t *testin
 	}
 }
 
+func TestStorageImportFenceProtectsRemappedBridge(t *testing.T) {
+	l := newManifestLab(t)
+	fakeBridge(t, useClusterNetworkSysfs(t), "br7")
+	writeAppliedClusterNetwork(t, l.s, sharedLAN("master-1", 1, "master-1", "br7"))
+	for _, network := range []string{"net-lan", "shared-1"} {
+		spec := manifestSpec(manifestVMA, "cluster-1", "master-1", network)
+		if _, err := fenceClusterStorageImport(l.s, "import", spec, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	membership, err := Membership(l.s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := clusterNetworkBridgesRefusal(l.s, membership, *sharedLANEdit(l.s, 1, nil)); err == nil || !strings.Contains(err.Error(), "uses this network") {
+		t.Fatalf("removing a bridge reserved by the import = %v", err)
+	}
+}
+
+func TestStorageImportSharedNetwork(t *testing.T) {
+	l := newRecoveryWorkflowLab(t)
+	vm := recoveryManifestVM(manifestVMA, "delta")
+	l.stage(vm)
+	sys := useClusterNetworkSysfs(t)
+	fakeBridge(t, sys, "br7")
+	writeAppliedClusterNetwork(t, l.s, sharedLAN("master-1", 1, "master-1", "br7", "member-1", "br1"))
+	plan := recoveryPlan(false, manifestVMA)
+	plan.NetworkMap = map[string]string{"net-old-lan": "shared-1"}
+	fakeLink(t, sys, "br7", "0")
+	if v := preflightVM(t, l.preflight(plan), manifestVMA); v.Ready || !strings.Contains(failedCheck(v, "Host"), "br7 has no link") {
+		t.Errorf("recovery with a failed bridge = %+v", v)
+	}
+	fakeLink(t, sys, "br7", "1")
+	if v := preflightVM(t, l.preflight(plan), manifestVMA); !v.Ready {
+		t.Fatalf("recovery after reconnect = %+v", v)
+	}
+
+	// The link may fail between target selection and taking the import fence.
+	fakeLink(t, sys, "br7", "0")
+	op := clusterStorageImportOperation(vm, l.s.State.ClusterID)
+	spec := manifestSpec(manifestVMA, "cluster-1", "master-1", "shared-1")
+	if _, err := fenceClusterStorageImport(l.s, op, spec, 1); err == nil || !strings.Contains(err.Error(), "br7 has no link") || len(l.records()) != 0 {
+		t.Fatalf("fencing on a failed bridge = %v, records = %+v", err, l.records())
+	}
+
+	importVM := func() {
+		t.Helper()
+		if result := ExecuteStorageImportVMs(t.Context(), l.s, importVMsCommand(plan.NetworkMap)); result.Status != "succeeded" {
+			t.Fatalf("import = %+v", result)
+		}
+	}
+	fakeLink(t, sys, "br7", "1")
+	l.host.interrupt = func(*Store, protocol.VMCreateSpec) error { return errors.New("Core stopped") }
+	importVM()
+	fakeLink(t, sys, "br7", "0")
+	importVM()
+	if !clusterStorageImportFenced(l.records()[manifestVMA], op) || l.host.imports != 1 {
+		t.Fatalf("retry with a failed bridge lost the fence or repeated the import")
+	}
+	fakeLink(t, sys, "br7", "1")
+	importVM()
+	if record := l.records()[manifestVMA]; record.PendingMigration != nil || record.Layout == nil || l.host.adoptions != 1 {
+		t.Fatalf("retry after reconnect left %+v after %d definitions", record, l.host.adoptions)
+	}
+}
+
 // A Core that stopped after the target defined an imported VM, before it recorded the VM or
 // undid the definition, leaves the import's fence: the VM is no cluster VM yet, and the retry
 // resumes on the same host under the same operation, which confirms its own definition.
@@ -662,4 +728,66 @@ func TestClusterStorageManifestRecordsSharedLVMInCompactFormat(t *testing.T) {
 	if stored := l.stored(); stored.Format != vmhost.SharedLVMManifestFormatCompact || len(stored.VMs) != 1 {
 		t.Fatalf("manifest of a VG holding a VM = format %d, VMs %d", stored.Format, len(stored.VMs))
 	}
+}
+
+func TestStorageImportRefusesNetworkRemoval(t *testing.T) {
+	l := newManifestLab(t)
+	fakeBridge(t, useClusterNetworkSysfs(t), "br7")
+	n := sharedLAN("master-1", 1, "master-1", "br7")
+	writeAppliedClusterNetwork(t, l.s, n)
+	spec := manifestSpec(manifestVMA, "cluster-1", "master-1", n.ID)
+	membership, err := Membership(l.s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reserveClusterResourceMutation(l.s, membership, "network", n.ID, "remove"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fenceClusterStorageImport(l.s, "import", spec, 1); err == nil || len(l.records()) != 0 {
+		t.Errorf("import during removal = %v, records = %d", err, len(l.records()))
+	}
+	remove := sharedLANEdit(l.s, 1, nil)
+	remove.Action = "remove"
+	writeJournalEntry(t, l.s, protocol.Command{OperationID: "remove", Kind: "network-remove", ResourceLifecycle: remove})
+	clearClusterStorageMutation(l.s, clusterResourceMutationKey("network", n.ID), "remove")
+	if _, err := fenceClusterStorageImport(l.s, "import", spec, 1); err == nil || len(l.records()) != 0 {
+		t.Errorf("import after removal = %v, records = %d", err, len(l.records()))
+	}
+}
+
+func TestStorageImportDropsStaleMemberNetwork(t *testing.T) {
+	master, member := joinedPair(t)
+	m, err := Membership(master)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b := master.State.HostID, member.State.HostID
+	n := sharedLAN(a, 1, b, "br1")
+	inv := clusterVMInventory{HostID: b, Generation: m.Generation, ObservedAt: time.Now(),
+		Networks: []protocol.NetworkRegistration{
+			clusterNetworkFor(n, b, a),
+			{ID: "local", HostID: b, ClusterID: m.ClusterID, Kind: "bridge", Name: "Local", Source: "br0"},
+		}}
+	saveClusterVMState(t, master, clusterVMState{VMs: map[string]clusterVMRecord{}, Inventory: map[string]clusterVMInventory{b: inv}})
+	check := func(shared bool) {
+		t.Helper()
+		networks, err := clusterStorageManifestNetworks(master)
+		if err != nil || (clusterNetworkNamed(networks, n.Name) == n.ID) != shared || clusterNetworkNamed(networks, "Local") != "local" {
+			t.Fatalf("want shared=%t and local, got %+v, %v", shared, networks, err)
+		}
+	}
+	check(false)
+	renamed := n
+	renamed.Name = "Other LAN"
+	writeAppliedClusterNetwork(t, master, renamed)
+	check(false)
+	if _, _, err := clusterNetworkRenameSteps(n, renamed); err == nil {
+		t.Fatal("accepted a conflicting name at the same generation")
+	}
+	writeAppliedClusterNetwork(t, master, n)
+	check(true)
+	remove := sharedLANEdit(master, 1, nil)
+	remove.Action = "remove"
+	writeJournalEntry(t, master, protocol.Command{OperationID: "remove", Kind: "network-remove", ResourceLifecycle: remove})
+	check(false)
 }

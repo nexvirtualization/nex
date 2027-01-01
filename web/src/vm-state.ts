@@ -37,6 +37,18 @@ export function stateText(state?: string): string {
   return state === asleep ? "asleep (the guest suspended itself; Start wakes it)" : state || "unknown";
 }
 
+export function vmAddressReason(vm: VM, known: boolean): string {
+  if (!known || !vm.state || vm.state === "unknown") return "Unknown";
+  if (vm.state !== "running") return `VM ${vmStateLabel(vm, true).toLowerCase()}`;
+  switch (vm.guest?.agent) {
+    case "disconnected": return "Guest agent disconnected";
+    case "unresponsive": return "Guest agent not responding";
+    case "no-channel": return "No guest agent channel";
+    case "connected": return "No IP reported";
+    default: return "Unknown";
+  }
+}
+
 export function diskMigrating(vm: VM, host: InventoryHost | undefined, operations: Operation[] = []): boolean {
   return operations.some(o => o.kind === "vm-disk-migrate" && o.vm_id === vm.id && unfinished.has(o.status)) ||
     Boolean(host?.inventory?.managed?.disk_migrations?.some(m => m.vm_id === vm.id &&

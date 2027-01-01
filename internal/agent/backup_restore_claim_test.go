@@ -1192,6 +1192,8 @@ func TestMasterRecordsARestoreRunsLaterStage(t *testing.T) {
 	confirmed := reserved
 	confirmed.Stage, confirmed.AdmittedSpec = restoreWriting, mustJSON(t, vm)
 	recordHostBackupRuns(master, membership, "member-1", []protocol.BackupRun{confirmed})
+	// An older inventory post arriving late must not release the confirmed VM's reservations.
+	recordHostBackupRuns(master, membership, "member-1", []protocol.BackupRun{reserved})
 	held, err := loadClusterBackupRun(master, reserved.OperationID)
 	var spec protocol.VMCreateSpec
 	if err != nil || held.Stage != restoreWriting || json.Unmarshal(held.AdmittedSpec, &spec) != nil || spec.NICs[0].MAC != vm.NICs[0].MAC {

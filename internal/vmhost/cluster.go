@@ -79,11 +79,15 @@ func rehomeClusterScope(stateDir, clusterID, hostID string, leaving bool) error 
 		case c.Storage != nil:
 			set(&c.Storage.ClusterID, &c.Storage.HostID)
 		case c.Network != nil && c.Network.Kind != "private":
+			c.Network.Bridges = rehomeHostBridges(c.Network.Bridges, c.Network.HostID, hostID)
 			set(&c.Network.ClusterID, &c.Network.HostID)
 		case c.Media != nil:
 			set(&c.Media.ClusterID, &c.Media.HostID)
 		case c.StorageLifecycle != nil && c.StorageLifecycle.Action == "update":
 			set(&c.StorageLifecycle.ClusterID, &c.StorageLifecycle.HostID)
+		case c.ResourceLifecycle != nil && c.ResourceLifecycle.Bridges != nil:
+			c.ResourceLifecycle.Bridges = rehomeHostBridges(c.ResourceLifecycle.Bridges, c.ResourceLifecycle.HostID, hostID)
+			set(&c.ResourceLifecycle.ClusterID, &c.ResourceLifecycle.HostID)
 		case leaving && c.VM != nil && !snapshotClusterOp(c.Kind):
 			set(&c.VM.ClusterID, &c.VM.HostID)
 			if c.DiskDetach != nil {

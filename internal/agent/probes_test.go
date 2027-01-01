@@ -175,6 +175,53 @@ func TestCPUModelsAreValidatedSortedAndDistinct(t *testing.T) {
 	}
 }
 
+func TestLibvirtProbeDomainDisappearsDuringLookup(t *testing.T) {
+	bin := t.TempDir()
+	script := `#!/bin/sh
+set -eu
+shift 3
+case "$*" in
+  "list --all --uuid")
+    if [ ! -e "$MARKER" ]; then
+      touch "$MARKER"
+      echo 'first second remaining'
+    else
+      case "$RECHECK" in
+        gone) echo remaining ;;
+        present) echo 'first second remaining' ;;
+        failed) exit 1 ;;
+      esac
+    fi ;;
+  "domstate first"|"domname second") exit 1 ;;
+  "domstate second"|"domstate remaining") echo running ;;
+  "domname remaining") echo web ;;
+  *) exit 2 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(bin, "virsh"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	probe := NativeProbes("test", nil)["libvirt"]
+	for _, recheck := range []string{"gone", "present", "failed"} {
+		t.Run(recheck, func(t *testing.T) {
+			t.Setenv("MARKER", filepath.Join(t.TempDir(), "listed"))
+			t.Setenv("RECHECK", recheck)
+			got, err := probe(context.Background())
+			if recheck != "gone" {
+				if err == nil {
+					t.Fatalf("reported a complete VM list despite a lookup failure: %+v", got)
+				}
+				return
+			}
+			want := []protocol.VM{{ID: "remaining", Name: "web", State: "running"}}
+			if err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("libvirt probe = %+v, %v; want %+v", got, err, want)
+			}
+		})
+	}
+}
+
 func TestCPUModelProbeUsesNormalConnectionWhileOtherVirshQueriesStayReadonly(t *testing.T) {
 	bin := t.TempDir()
 	calls := filepath.Join(t.TempDir(), "virsh-calls")

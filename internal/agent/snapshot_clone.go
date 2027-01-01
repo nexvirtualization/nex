@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -96,8 +97,81 @@ func (seal cloneSeal) valid() error {
 type cloneClaim struct {
 	Spec      protocol.VMCreateSpec `json:"spec"`
 	Confirmed bool                  `json:"confirmed,omitempty"`
+	// A network ID can be reassigned to another bridge while the disks are copied.
+	Bridges map[string]string `json:"bridges,omitempty"`
 	// Sender is the host that sends the clone (sender.json).
 	Sender string `json:"-"`
+}
+
+// Check the target's shared networks at admission and again before definition. An
+// inherited adapter may be left out, but an explicit choice must still work.
+func (claim *cloneClaim) checkBridges(ctx context.Context, s *Store, engine *vmhost.ManagedEngine, phase string, explicit bool) error {
+	if len(claim.Spec.NICs) == 0 {
+		return nil
+	}
+	networks, err := engine.AppliedNetworks()
+	if err != nil {
+		return err
+	}
+	membership, err := Membership(s)
+	if err != nil {
+		return err
+	}
+	// The master must see the claim before the final check so it can hold these
+	// bridges until this host reports the VM or discards the copy.
+	var publishErr error
+	if phase == "define" && membership.MasterHostID != s.State.HostID {
+		publishErr = publishClusterVMInventory(ctx, s, false, "")
+	}
+	for _, n := range networks {
+		pinned := claim.Bridges[n.ID]
+		if n.Kind != "shared" && pinned == "" || !clusterVMUsesResource(claim.Spec, "network", n.ID) {
+			continue
+		}
+		switch {
+		case publishErr != nil:
+			err = errors.New("the cluster master could not record the clone's networks")
+		case n.Source == "" || pinned != "" && pinned != n.Source:
+			err = errors.New("the shared bridge changed during the copy")
+		default:
+			err = checkCloneBridge(ctx, s, membership, n, phase)
+		}
+		if err != nil {
+			if explicit {
+				return clusterVMPlacementRefusal("cannot connect the copy to network " + n.ID + ": " + err.Error())
+			}
+			claim.Spec.NICs = slices.DeleteFunc(claim.Spec.NICs, func(nic protocol.VMNIC) bool { return nic.NetworkID == n.ID })
+			continue
+		}
+		if claim.Bridges == nil {
+			claim.Bridges = map[string]string{}
+		}
+		claim.Bridges[n.ID] = n.Source
+	}
+	return nil
+}
+
+func checkCloneBridge(ctx context.Context, s *Store, membership protocol.ClusterMembership, n protocol.NetworkRegistration, phase string) error {
+	if membership.MasterHostID == s.State.HostID {
+		return sharedBridgePlacement(s, membership, s.State.HostID, n)
+	}
+	if err := localSharedNetworkFailure(s, n); err != nil {
+		return err
+	}
+	master, err := ClusterMasterURL(s)
+	if err != nil {
+		return err
+	}
+	client, err := ClusterPeerClient(s, master)
+	if err != nil {
+		return err
+	}
+	defer client.CloseIdleConnections()
+	current, err := fetchClusterNetwork(ctx, s, client, master, n.ID, url.Values{"for_clone": {phase}})
+	if err != nil || current.Kind != "shared" || current.Source != n.Source {
+		return errors.New("the cluster master could not confirm the shared bridge")
+	}
+	return nil
 }
 
 func cloneStagingDir(s *Store, operationID string) string {
@@ -625,11 +699,16 @@ func claimClone(ctx context.Context, s *Store, engine *vmhost.ManagedEngine, fro
 		if err != nil {
 			return claim, clusterVMPlacementRefusal(err.Error())
 		}
+		claim.Spec = spec
+	}
+	if err := claim.checkBridges(ctx, s, engine, "admit", step.Request.NetworkIDs != nil); err != nil {
+		return claim, err
+	}
+	if !claimed {
 		// Admitted one at a time with restores, and held from here on (cloneClaims).
 		restoreAdmissionMu.Lock()
-		admitted, err := admitRestoredVM(ctx, s, spec, op, "")
+		claim.Spec, err = admitRestoredVM(ctx, s, claim.Spec, op, "")
 		if err == nil {
-			claim = cloneClaim{Spec: admitted}
 			err = writeCloneJSON(s, dir, "claim.json", claim)
 		}
 		restoreAdmissionMu.Unlock()
@@ -647,7 +726,7 @@ func claimClone(ctx context.Context, s *Store, engine *vmhost.ManagedEngine, fro
 	}
 	if err == nil {
 		err = confirmRestoreClaim(s, op, &claim.Spec, taken, func(next protocol.VMCreateSpec) error {
-			return writeCloneJSON(s, dir, "claim.json", cloneClaim{Spec: next, Confirmed: true})
+			return writeCloneJSON(s, dir, "claim.json", cloneClaim{Spec: next, Bridges: claim.Bridges, Confirmed: true})
 		})
 	}
 	return claim, err
@@ -735,6 +814,10 @@ func registerClone(ctx context.Context, s *Store, from string, step cloneStep) c
 		if !remote {
 			releaseCloneSource(engine, ctx, seal.Source.ID)
 		}
+		if err == nil && len(claim.Bridges) != 0 {
+			err = claim.checkBridges(ctx, s, engine, "define", step.Request.NetworkIDs != nil)
+			out.Spec.NICs, out.CloneBridges = claim.Spec.NICs, claim.Bridges
+		}
 		if err == nil {
 			err = restoreDefine(engine, ctx, engineOp, out, false)
 		}
@@ -807,9 +890,13 @@ func discardClone(ctx context.Context, s *Store, op, from string, req *protocol.
 			return err
 		}
 	}
+	// A member report that read the VM list before definition must still
+	// see the claim when it reads the clone list at the end of the report.
+	s.memberInventoryMu.Lock()
 	restoreAdmissionMu.Lock()
 	err = os.RemoveAll(dir)
 	restoreAdmissionMu.Unlock()
+	s.memberInventoryMu.Unlock()
 	if err != nil {
 		return err
 	}

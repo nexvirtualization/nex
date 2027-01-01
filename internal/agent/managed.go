@@ -1095,7 +1095,8 @@ func armManagementRollback(dir string, deadline time.Time) {
 }
 
 // BeginClusterResourceRemoval fences destructive initialization as well as Controller-issued
-// cluster network or ISO removal, rename or host uplink map (clusterNetworkMapRefusal). Core's dependency check sees only this host's
+// cluster network or ISO removal, rename, host uplink map (clusterNetworkMapRefusal) or shared
+// network host list (clusterNetworkBridgesRefusal). Core's dependency check sees only this host's
 // VM definitions, so the master also reads the cluster's durable VM inventory in cluster/vms.json
 // and refuses while any VM on any other host still references the resource. It fails closed
 // on anything it cannot prove: no membership, no inventory, or a ready member that has not
@@ -1167,6 +1168,16 @@ func BeginClusterResourceRemoval(ctx context.Context, s *Store, cmd protocol.Com
 		}
 		return func(bool, bool) {}, nil
 	}
+	if v.Bridges != nil {
+		// From here to the end of the edit the master places no VM on the network, so none can
+		// appear between this check and the change.
+		release := holdSharedNetwork(s, v.ResourceID)
+		if err := clusterNetworkBridgesRefusal(s, membership, *v); err != nil {
+			release()
+			return nil, err
+		}
+		return func(bool, bool) { release() }, nil
+	}
 	if v.Action != "remove" {
 		// A rename moves a name and a generation; no VM definition references it.
 		return func(bool, bool) {}, nil
@@ -1188,6 +1199,17 @@ func BeginClusterResourceRemoval(ctx context.Context, s *Store, cmd protocol.Com
 		return slices.ContainsFunc(ids, func(id string) bool { return clusterVMUsesResource(vm, v.Resource, id) })
 	}
 	clusterVMMu.Lock()
+	if v.Resource == "network" {
+		restores, err := restoringHosts(s, membership, v.ResourceID)
+		if err != nil {
+			clusterVMMu.Unlock()
+			return nil, err
+		}
+		if len(restores) != 0 {
+			clusterVMMu.Unlock()
+			return nil, errors.New("network cannot be removed while used by a restore")
+		}
+	}
 	state, err := loadClusterVMs(s)
 	if err != nil {
 		clusterVMMu.Unlock()
@@ -1202,7 +1224,7 @@ func BeginClusterResourceRemoval(ctx context.Context, s *Store, cmd protocol.Com
 			clusterVMMu.Unlock()
 			return nil, errors.New("resource is required by a retained VM snapshot")
 		}
-		if uses(vm.Spec) || (vm.PendingUpdate != nil && uses(vm.PendingUpdate.Next)) {
+		if uses(vm.Spec) || (vm.PendingUpdate != nil && uses(vm.PendingUpdate.Next)) || (vm.PendingMigration != nil && uses(vm.PendingMigration.Next)) {
 			clusterVMMu.Unlock()
 			return nil, errors.New("resource is still referenced by a cluster VM definition")
 		}
@@ -1227,6 +1249,10 @@ func BeginClusterResourceRemoval(ctx context.Context, s *Store, cmd protocol.Com
 		if !reported || inventory.HostID != member.HostID || (clusterMemberAcknowledges(member) && inventory.Generation != membership.Generation) {
 			clusterVMMu.Unlock()
 			return nil, incomplete
+		}
+		if v.Resource == "network" && slices.Contains(inventory.CloneNetworks, v.ResourceID) {
+			clusterVMMu.Unlock()
+			return nil, errors.New("network cannot be removed while used by a clone")
 		}
 		for _, vm := range inventory.VMs {
 			if uses(vm) {

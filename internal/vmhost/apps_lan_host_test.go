@@ -293,7 +293,7 @@ func TestApplyLinksRestartsDockerThatStartedWithoutTheParent(t *testing.T) {
 }
 
 func TestValidLinks(t *testing.T) {
-	if err := validLinks([]protocol.AppsLink{appsTestLinkSpec("nex-0123abcd4567-0-89abcdef-c"), {Name: "abcdefabcd", Bridge: "npb0123456789", MAC: "06:00:00:00:00:01", MTU: 1450}}); err != nil {
+	if err := validLinks([]protocol.AppsLink{appsTestLinkSpec("nex-0123abcd4567-0-89abcdef-c"), {Name: "abcdefabcd", Bridge: "npb0123456789", MAC: "06:00:00:00:00:01", MTU: 1450}, {Name: "0a1b2c3d4e", Bridge: "lan.5", MAC: "06:00:00:00:00:02"}}); err != nil {
 		t.Fatal(err)
 	}
 	for name, change := range map[string]func(*protocol.AppsLink){

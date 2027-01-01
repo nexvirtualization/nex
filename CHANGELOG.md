@@ -5,6 +5,26 @@ Notable changes to Nex, newest first. Versions follow [Semantic Versioning](http
 
 ## [Unreleased]
 
+## [0.11.8-pre2] - 2027-01-01
+
+### Minor Feature
+
+- **Shared networks.** Give an untagged LAN one name across the cluster. Under **Networks** → **Register network**, choose **Shared Network** and select an existing bridge on each host. Search by host, bridge or NIC. Nex checks connectivity without changing your bridges. Update Nex Controller and every host before creating the first shared network.
+
+### Bug Fixes
+
+- **VM copies.** Selecting **No network** leaves that adapter out of the copy. Nex checks the chosen bridge again before connecting a copy. Older snapshots keep their saved network choices when the VM’s settings have changed.
+- **VM moves.** Moving a VM no longer triggers a false missing-VM alert on the original host or hides other VMs during a status check.
+- **Recovery.** After an HA restart, Workloads shows the VM’s power state on its new host while the original host finishes cleanup.
+- **Network readiness.** Networks shows **Checking** during a test and **Unknown** when your permissions hide bridge details. Expired reports no longer count as proof of connectivity. A disabled bridge is unavailable even when its cable is connected.
+- **Placement and restores.** Nex checks every shared adapter during a move and prevents imports onto removed networks. A restore leaves out a new adapter if its link fails during the copy and explains why in the run details.
+- **Cluster changes.** Removed networks stay removed when the master changes. Ejecting a host releases its restore reservations and removes its bridge assignments. If it rejoins, select its bridges again.
+- **Application addresses.** On a shared management LAN, Nex checks for conflicts with host addresses and existing application addresses, including DHCP leases the application keeps during an edit.
+- **VM console.** The last line and cursor stay clear of the focus border, including in full screen.
+- **VM hardware.** Saves now confirm when Core applies the changes. If a VM has no reported IP address, Workloads shows the VM or guest agent status.
+- **Network details.** The rename form opens in front of the details panel. Nex checks multiple hosts at once so a slow host no longer holds up every bridge check.
+- **Uplink detection.** Automatic detection for an untagged cluster network (VLAN ID `0`) ignores NICs that reach the master only through a tagged VLAN.
+
 ## [0.11.7-pre1] - 2027-01-01
 
 ### Bug Fixes

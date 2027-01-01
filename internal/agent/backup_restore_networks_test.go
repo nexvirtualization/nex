@@ -6,12 +6,42 @@ import (
 	"errors"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/nexvirtualization/nex/internal/protocol"
 	"github.com/nexvirtualization/nex/internal/vmhost"
 )
+
+func TestRestoreRechecksSharedLinkBeforeDefinition(t *testing.T) {
+	s := seedBackupMaster(t)
+	engine := vmhost.NewManaged(filepath.Join(s.dir, vmhost.JournalDir))
+	sys := useClusterNetworkSysfs(t)
+	fakeBridge(t, sys, "br7")
+	n := sharedLAN(s.State.HostID, 1, s.State.HostID, "br7", "other", "br0")
+	n.ClusterID = s.State.ClusterID
+	writeAppliedClusterNetwork(t, s, n)
+	vm := protocol.VMCreateSpec{ID: schedVM1, NICs: []protocol.VMNIC{{NetworkID: n.ID, Model: "virtio"}}}
+	nics, _, _, err := restoreNetworks(t.Context(), s, engine, vm, &protocol.BackupReferences{}, nil)
+	if err != nil || len(nics) != 1 {
+		t.Fatalf("plan = %+v, %v", nics, err)
+	}
+	vm.NICs = nics
+	if _, notes, err := restoredNetworkContext(t.Context(), s, engine, &vm, nil, "restore-shared"); err != nil || len(vm.NICs) != 1 || len(notes) != 0 {
+		t.Fatalf("healthy link before definition = %+v, %+v, %v", vm.NICs, notes, err)
+	}
+	fakeLink(t, sys, "br7", "0")
+	_, notes, err := restoredNetworkContext(t.Context(), s, engine, &vm, nil, "restore-shared")
+	if err != nil || len(vm.NICs) != 0 || len(notes) != 1 || notes[0].Code != "network_unavailable" {
+		t.Fatalf("lost link during copy = %+v, %+v, %v", vm.NICs, notes, err)
+	}
+	vm.NICs = nics
+	_, notes, err = restoredNetworkContext(t.Context(), s, engine, &vm, nics, "restore-shared")
+	if err != nil || len(vm.NICs) != 1 || len(notes) != 0 {
+		t.Fatalf("existing adapter during replacement = %+v, %+v, %v", vm.NICs, notes, err)
+	}
+}
 
 func TestRestoreNetworkSelection(t *testing.T) {
 	ref := protocol.BackupNetworkReference{ID: "old", Name: "DMZ", Kind: "vlan", VLAN: 30}
@@ -174,7 +204,122 @@ func TestRestoreNetworkPrivateWithProof(t *testing.T) {
 	if err != nil || len(nics) != 1 || len(notes) != 0 {
 		t.Fatalf("attachment: %+v %+v %v", nics, notes, err)
 	}
-	if _, err := restoreDefinitionContext(t.Context(), s, engine, &protocol.BackupRun{}, &vmhost.RestoreOutputs{Spec: vm}); err != nil || calls != 2 {
+	if _, err := restoreDefinitionContext(t.Context(), s, engine, &protocol.BackupRun{}, &vmhost.RestoreOutputs{Spec: vm}, nil); err != nil || calls != 2 {
 		t.Fatalf("define proof: calls=%d err=%v", calls, err)
 	}
+}
+
+func TestSharedNetworkEditDuringRestore(t *testing.T) {
+	master, member := joinedPair(t)
+	a, b := master.State.HostID, member.State.HostID
+	n := sharedLAN(a, 1, a, "br0", b, "br1")
+	writeAppliedClusterNetwork(t, master, n)
+	m, err := Membership(master)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := saveClusterVMs(master, clusterVMState{VMs: map[string]clusterVMRecord{}, Inventory: map[string]clusterVMInventory{b: {HostID: b, Generation: m.Generation}}}); err != nil {
+		t.Fatal(err)
+	}
+	vm := claimTestVM(schedVM1, "web", "52:54:00:00:00:01")
+	vm.NICs[0].NetworkID = n.ID
+	run := claimRestore(t, member, "restore-shared", vm)
+	held := clusterNetworkFor(n, b, a)
+	client, err := ClusterPeerClient(member, masterPeerURL(t, member))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.CloseIdleConnections)
+	other := claimRestore(t, master, "restore-other", vm)
+	for op, want := range map[string]int{"invalid!": 400, other.OperationID: 409, run.OperationID: 409} {
+		resp, err := client.Get(masterPeerURL(t, member) + clusterNetworkPath + n.ID + "?restore_operation_id=" + op)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Fatalf("restore %q returned %d, want %d", op, resp.StatusCode, want)
+		}
+	}
+	other.Status = "failed"
+	if err := saveClusterBackupRun(master, other); err != nil {
+		t.Fatal(err)
+	}
+	published := false
+	check := func() error { return confirmRestoreBridge(t.Context(), member, held, run.OperationID, &published) }
+	backupSeedNFSRepo(t, master)
+	if err := check(); err != nil {
+		t.Fatal(err)
+	}
+	release := holdSharedNetwork(master, n.ID)
+	if check() == nil {
+		t.Fatal("attached during a bridge edit")
+	}
+	release()
+	held.Source = "br2"
+	if check() == nil {
+		t.Fatal("attached to the wrong bridge")
+	}
+	edit := func(keep string, bridge string) error {
+		return clusterNetworkBridgesRefusal(master, m, protocol.ResourceLifecycleRequest{ResourceID: n.ID, ExpectedGeneration: 1, Bridges: []protocol.HostBridge{{HostID: keep, Bridge: bridge}}})
+	}
+	if err := edit(a, "br0"); err == nil {
+		t.Fatal("dropped the restoring host")
+	}
+	if err := edit(b, "br1"); err != nil {
+		t.Fatal(err)
+	}
+	remove := &protocol.ResourceLifecycleRequest{Resource: "network", Action: "remove", ResourceID: n.ID, HostID: a, ClusterID: m.ClusterID, ExpectedGeneration: 1}
+	if _, err := BeginClusterResourceRemoval(t.Context(), master, protocol.Command{OperationID: "remove-lan", Kind: "network-remove", ResourceLifecycle: remove}); err == nil || !strings.Contains(err.Error(), "restore") {
+		t.Fatalf("removal during restore: %v", err)
+	}
+	run.Status = "failed"
+	if err := saveClusterBackupRun(master, run); err != nil {
+		t.Fatal(err)
+	}
+	if err := edit(a, "br0"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRestoreMemberRechecksSharedLink(t *testing.T) {
+	master, member := joinedPair(t)
+	a, b := master.State.HostID, member.State.HostID
+	sys := useClusterNetworkSysfs(t)
+	fakeBridge(t, sys, "br7")
+	n := sharedLAN(b, 1, a, "br0", b, "br7")
+	writeAppliedClusterNetwork(t, member, n)
+	engine := vmhost.NewManaged(filepath.Join(member.dir, vmhost.JournalDir))
+	vm := claimTestVM(schedVM1, "web", "52:54:00:00:00:01")
+	vm.NICs[0].NetworkID = n.ID
+	check := func(want int) {
+		t.Helper()
+		nics, _, _, err := restoreNetworks(t.Context(), member, engine, vm, &protocol.BackupReferences{}, nil)
+		if err != nil || len(nics) != want {
+			t.Fatalf("got %d adapters, want %d, error %v", len(nics), want, err)
+		}
+	}
+	check(1)
+	fakeLink(t, sys, "br7", "0")
+	check(0)
+	fakeLink(t, sys, "br7", "1")
+	check(1)
+}
+
+func TestRestoreOnEjectedMemberReleasesSharedNetwork(t *testing.T) {
+	master, member := joinedPair(t)
+	vm := claimTestVM(schedVM1, "web", "52:54:00:00:00:01")
+	vm.NICs[0].NetworkID = "shared-1"
+	run := claimRestore(t, member, "restore-shared", vm)
+	if err := saveClusterBackupRun(master, run); err != nil {
+		t.Fatal(err)
+	}
+	setMemberStatus(t, master, member.State.HostID, "ejected")
+	remove := sharedLANEdit(master, 1, nil)
+	remove.Action, remove.ResourceID = "remove", vm.NICs[0].NetworkID
+	finish, err := BeginClusterResourceRemoval(t.Context(), master, protocol.Command{Kind: "network-remove", OperationID: strings.Repeat("a", 64), ResourceLifecycle: remove})
+	if err != nil {
+		t.Fatal(err)
+	}
+	finish(false, true)
 }

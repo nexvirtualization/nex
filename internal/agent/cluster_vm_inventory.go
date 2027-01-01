@@ -85,8 +85,11 @@ type clusterVMInventory struct {
 	BackupRuns []protocol.BackupRun `json:"backup_runs,omitempty"`
 	// CloneVMs are the new VMs of the clones this host is writing (readCloneClaims), which no record
 	// names yet. Null means it cannot tell, and then the master deletes no VM files on shared storage.
-	CloneVMs   []string  `json:"clone_vms"`
-	ObservedAt time.Time `json:"observed_at"`
+	CloneVMs []string `json:"clone_vms"`
+	// CloneNetworks protects the target's shared bridges until its next report
+	// replaces the claims with the new VM or confirms the clone was abandoned.
+	CloneNetworks []string  `json:"clone_networks,omitempty"`
+	ObservedAt    time.Time `json:"observed_at"`
 }
 
 const clusterVMInventoryFenceHeader = "Nex-VM-Inventory-Fence"
@@ -326,6 +329,12 @@ func publishClusterVMInventory(ctx context.Context, s *Store, refreshed bool, re
 	membership, err := Membership(s)
 	if err != nil {
 		return err
+	}
+	// An older report must not arrive after a clone publishes its bridge claims.
+	// The recursive membership retry is part of the same publication.
+	if !refreshed && membership.MasterHostID != s.State.HostID {
+		s.memberInventoryMu.Lock()
+		defer s.memberInventoryMu.Unlock()
 	}
 	fence := vmInventoryPowerFence(membership, s.State.HostID)
 	if membership.MasterHostID != s.State.HostID {
@@ -998,17 +1007,21 @@ func localClusterVMInventory(ctx context.Context, s *Store, generation uint64) (
 	}
 	// Read last, so a clone that began during this report is in it. One that ended during it already
 	// has its VM recorded on the master.
-	var cloneVMs []string
+	var cloneVMs, cloneNetworks []string
 	if clones, err := readCloneClaims(s); err != nil {
 		log.Printf("this host cannot report its unfinished clones: %v", err)
 	} else {
 		cloneVMs = make([]string, 0, len(clones))
 		for _, clone := range clones {
 			cloneVMs = append(cloneVMs, clone.Spec.ID)
+			for _, nic := range clone.Spec.NICs {
+				cloneNetworks = append(cloneNetworks, nic.NetworkID)
+			}
 		}
 		slices.Sort(cloneVMs)
+		slices.Sort(cloneNetworks)
 	}
-	return clusterVMInventory{CloneVMs: cloneVMs, Local: slices.Sorted(maps.Keys(snapshots)), Snapshots: snapshots, DetectedOS: detectedOS, HostID: s.State.HostID, Machine: vmhost.MachineIdentity(), Generation: generation, Networks: slices.DeleteFunc(slices.Clone(managed.Networks), func(n protocol.NetworkRegistration) bool { return n.Tombstone || n.ClusterID != s.State.ClusterID }), VMs: managed.VMs, Storage: storage, RecordedStorage: recorded, Observed: observed, StartOutcomes: startOutcomes, Updates: updates, Aborted: aborted, Recoveries: recoveries, Deleted: deleted, Layouts: layouts, LayoutHistories: histories, LayoutBlocked: layoutBlocked, ObservedAt: time.Now().UTC()}, nil
+	return clusterVMInventory{CloneVMs: cloneVMs, CloneNetworks: slices.Compact(cloneNetworks), Local: slices.Sorted(maps.Keys(snapshots)), Snapshots: snapshots, DetectedOS: detectedOS, HostID: s.State.HostID, Machine: vmhost.MachineIdentity(), Generation: generation, Networks: slices.DeleteFunc(slices.Clone(managed.Networks), func(n protocol.NetworkRegistration) bool { return n.Tombstone || n.ClusterID != s.State.ClusterID }), VMs: managed.VMs, Storage: storage, RecordedStorage: recorded, Observed: observed, StartOutcomes: startOutcomes, Updates: updates, Aborted: aborted, Recoveries: recoveries, Deleted: deleted, Layouts: layouts, LayoutHistories: histories, LayoutBlocked: layoutBlocked, ObservedAt: time.Now().UTC()}, nil
 }
 
 func clusterVMRecoveryJournalEvidence(ctx context.Context, engine *vmhost.ManagedEngine, clusterID, hostID string, vms []protocol.VMCreateSpec) (map[string]protocol.ClusterVMRecoveryEvidence, error) {
@@ -1185,6 +1198,9 @@ func recordClusterVMInventory(s *Store, membership protocol.ClusterMembership, i
 		}
 		// The layouts are kept on the owner records below, which the authority replica carries.
 		snapshot := inv
+		if inv.CloneVMs == nil {
+			snapshot.CloneNetworks = state.Inventory[inv.HostID].CloneNetworks
+		}
 		snapshot.Layouts, snapshot.LayoutHistories, snapshot.LayoutBlocked = nil, nil, nil
 		snapshot.SettledDeleted = nil
 		for _, id := range state.Inventory[inv.HostID].SettledDeleted {

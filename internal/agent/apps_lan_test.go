@@ -222,6 +222,113 @@ func TestAppsLANAttachment(t *testing.T) {
 	}
 }
 
+func TestAppsSharedManagementAddresses(t *testing.T) {
+	master, f := appsLab(t)
+	installLAN(t, f)
+	for _, bridge := range []string{"br0", "br1"} {
+		n := sharedLAN("master-1", 1, "master-1", bridge)
+		n.ID, n.Name = "shared-"+bridge, bridge
+		writeAppliedClusterNetwork(t, master, n)
+	}
+	static := func(id, address string) protocol.AppNetwork {
+		return protocol.AppNetwork{NetworkID: id, Service: "web", Mode: protocol.AppNetworkStatic, Address: address + "/24", NoGateway: true}
+	}
+	settings := appsSettings("Camera")
+	settings.Networks = []protocol.AppNetwork{static(protocol.AppMainLAN, "192.0.2.50")}
+	legacy := installMainLAN(t, master, settings)
+	install := func(id, network, address, want string) {
+		t.Helper()
+		s := appsSettings(id)
+		s.PublishPorts = new(false)
+		s.Networks = []protocol.AppNetwork{static(network, address)}
+		r := ExecuteApps(t.Context(), master, appsCommand(id, protocol.AppInstallKind, protocol.AppsCommand{Source: protocol.AppSource{Kind: protocol.AppSourceCustom}, Compose: appsCompose, Settings: s}))
+		if want == "" && r.Status != "succeeded" || want != "" && (r.Status != "failed" || !strings.Contains(r.Error, want)) {
+			t.Errorf("%s: %s %s, want %q", id, r.Status, r.Error, want)
+		}
+	}
+	facts := []appspec.LANFacts{{AppFormNetwork: protocol.AppFormNetwork{ID: "shared-br0"}, Management: true}}
+	appsUsedAddresses(facts, protocol.ClusterApps{Removals: []protocol.AppRemoval{{Application: legacy}}}, "")
+	if !slices.Contains(facts[0].Used, "192.0.2.50/24") {
+		t.Fatal("released an address while the application is still being removed")
+	}
+	install("host", "shared-br0", "192.0.2.10", "a host's own address")
+	install("legacy", "shared-br0", "192.0.2.50", "already used by another application")
+	install("separate", "shared-br1", "192.0.2.50", "")
+	install("shared", "shared-br0", "192.0.2.51", "")
+	settings.Networks = []protocol.AppNetwork{static(protocol.AppMainLAN, "192.0.2.51")}
+	if r := ExecuteApps(t.Context(), master, appsCommand("edit-legacy", protocol.AppUpdateKind, protocol.AppsCommand{AppID: legacy.ID, ExpectedRevision: legacy.Revision, Settings: settings})); r.Status != "failed" || !strings.Contains(r.Error, "already used by another application") {
+		t.Fatalf("legacy edit accepted the shared address: %+v", r)
+	}
+	settings.Networks = []protocol.AppNetwork{static(protocol.AppMainLAN, "192.0.2.50"), static("shared-br0", "192.0.2.50")}
+	if r := ExecuteApps(t.Context(), master, appsCommand("edit-alias", protocol.AppUpdateKind, protocol.AppsCommand{AppID: legacy.ID, ExpectedRevision: legacy.Revision, Settings: settings})); r.Status != "failed" || !strings.Contains(r.Error, "already used by another attachment") {
+		t.Fatalf("legacy edit accepted duplicate attachments: %+v", r)
+	}
+}
+
+func TestAppsSharedManagementRetainedLease(t *testing.T) {
+	master, f := appsLab(t)
+	installLAN(t, f)
+	shared := sharedLAN("master-1", 1, "master-1", "br0")
+	writeAppliedClusterNetwork(t, master, shared)
+	settings := appsSettings("Camera")
+	automatic := protocol.AppNetwork{NetworkID: protocol.AppMainLAN, Service: "web", Mode: protocol.AppNetworkDHCP}
+	settings.Networks = []protocol.AppNetwork{automatic}
+	installMainLAN(t, master, settings)
+	hosts := dhcpHostsEnsurer(f, &protocol.AppsLeaseStatus{Address: "192.0.2.60/24", Gateway: "192.0.2.1"})
+	for range 3 {
+		appsPass(t.Context(), master, hosts)
+	}
+	app := appsRecord(t, master).Applications[0]
+	if len(app.Leases) != 1 {
+		t.Fatalf("expected a management lease, got %+v", app.Leases)
+	}
+	fixed := protocol.AppNetwork{NetworkID: shared.ID, Service: "web", Mode: protocol.AppNetworkStatic, Address: app.Leases[0].Address, NoGateway: true}
+	update := func(op string, networks ...protocol.AppNetwork) protocol.Result {
+		settings.Networks = networks
+		return ExecuteApps(t.Context(), master, appsCommand(op, protocol.AppUpdateKind, protocol.AppsCommand{AppID: app.ID, ExpectedRevision: app.Revision, Settings: settings}))
+	}
+	if r := update("keep-lease", fixed, automatic); r.Status != "failed" || !strings.Contains(r.Error, "already used by another attachment") {
+		t.Fatalf("duplicate address across a static attachment and retained lease: %+v", r)
+	}
+	if r := update("release-lease", fixed); r.Status != "succeeded" {
+		t.Fatalf("the removed attachment still reserved its lease: %+v", r)
+	}
+}
+
+func TestAppsSharedNetworkAddingManagementBridge(t *testing.T) {
+	master, f := appsLab(t)
+	installLAN(t, f)
+	n := sharedLAN("master-1", 1, "master-1", "br7")
+	writeAppliedClusterNetwork(t, master, n)
+	membership, err := Membership(master)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := protocol.Application{ID: "camera", Settings: *appsSettings("Camera")}
+	app.Settings.Networks = []protocol.AppNetwork{{NetworkID: n.ID, Mode: protocol.AppNetworkStatic, Address: "192.0.2.10/24"}}
+	legacy := protocol.Application{ID: "recorder", Settings: *appsSettings("Recorder")}
+	legacy.Settings.Networks = []protocol.AppNetwork{{NetworkID: protocol.AppMainLAN, Mode: protocol.AppNetworkDHCP}}
+	legacy.Leases = []protocol.AppLease{{NetworkID: protocol.AppMainLAN, Address: "192.0.2.50/24"}}
+	membership.Apps = &protocol.ClusterApps{Applications: []protocol.Application{app, legacy}}
+	add := func(bridge string) error {
+		rows := append(slices.Clone(n.Bridges), protocol.HostBridge{HostID: "member-1", Bridge: bridge})
+		return clusterNetworkBridgesRefusal(master, membership, *sharedLANEdit(master, 1, rows))
+	}
+	if err := add("br1"); err != nil {
+		t.Fatal(err)
+	}
+	for _, address := range []string{"192.0.2.10", "192.0.2.50"} {
+		app.Settings.Networks[0].Address = address + "/24"
+		if err := add("br0"); err == nil || !strings.Contains(err.Error(), address) {
+			t.Errorf("adding management bridge with occupied address %s: %v", address, err)
+		}
+	}
+	app.Settings.Networks[0].Address = "192.0.2.51/24"
+	if err := add("br0"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // A VLAN attachment goes only to hosts the VLAN reaches, with each host's bridge.
 func TestAppsLANReach(t *testing.T) {
 	ctx := context.Background()

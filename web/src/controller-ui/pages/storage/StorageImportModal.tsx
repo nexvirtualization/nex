@@ -1080,7 +1080,9 @@ export function ImportVMsModal({
                                   ? n.vlan
                                     ? ` · VLAN ${n.vlan}`
                                     : " · untagged"
-                                  : ""
+                                  : n.kind === "shared"
+                                    ? " · shared network"
+                                    : ""
                               }`,
                             }))}
                             onChange={(val) => updateNetworkChoice(network.id, val || "")}

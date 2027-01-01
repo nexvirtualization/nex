@@ -407,6 +407,9 @@ func retargetClusterVMMigration(ctx context.Context, s *Store, operationID strin
 	if err = clusterVMMigrationRefusal(record, membership, storage, request.TargetHostID, true); err != nil {
 		return nil, err
 	}
+	if err = sharedNetworkAdmission(s, membership, request.TargetHostID, protocol.VMCreateSpec{}, record.Spec); err != nil {
+		return nil, err
+	}
 	// Whatever the first target's preparation decided, the CPU is decided again for the new
 	// target: a live move between vendors it cannot make is refused before the old target undoes
 	// anything.
@@ -670,6 +673,9 @@ func beginClusterVMMigration(ctx context.Context, s *Store, operationID string, 
 	}
 	sourceOff := request.SourcePoweredOff || !state.PoweredOff[record.HostID].IsZero() && !clusterHostPoweredOffInvalidatedLocked(s, record.HostID)
 	if err := clusterVMMigrationRefusal(record, membership, clusterVMInventoryStorage(storage, state), target, sourceOff); err != nil {
+		return nil, err
+	}
+	if err := sharedNetworkAdmission(s, membership, target, protocol.VMCreateSpec{}, record.Spec); err != nil {
 		return nil, err
 	}
 	if _, err := clusterVMSnapshotHistoryCurrent(s, record, record.SnapshotHistory); err != nil {
@@ -1199,6 +1205,11 @@ func clusterVMHostLeaseRefusal(ctx context.Context, s *Store, membership protoco
 // is copied, and again at the import.
 func admitClusterVMMigrationTarget(ctx context.Context, s *Store, membership protocol.ClusterMembership, record clusterVMRecord, preview *migrationPreviewSource) (placed clusterVMRecord, mediaArtifacts []string, err error) {
 	p := record.PendingMigration
+	// A network that failed since the move was asked for stops it. One being checked again, after a
+	// restart of this master, does not: that would throw a finished copy away.
+	if err = sharedNetworkAdmission(s, membership, p.TargetHostID, protocol.VMCreateSpec{}, p.Next); errors.Is(err, errClusterVMMigrationTargetRefused) {
+		return record, nil, err
+	}
 	if mediaArtifacts, err = clusterVMSnapshotMediaArtifactIDs(s, record, ""); err != nil {
 		return record, nil, err
 	}

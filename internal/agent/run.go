@@ -688,6 +688,33 @@ func healthyCheck(name string) protocol.Check {
 	return protocol.Check{Name: name, Status: "healthy", Freshness: "fresh", ObservedAt: time.Now().UTC()}
 }
 
+// Libvirt undefines the source before Core archives its journal. Only the
+// matching move can explain an absence. Before cutover require the source's
+// successful transfer receipt as well, since the master records migrating
+// before the native command runs.
+func (s *Store) unexpectedMissingVMs(missing []string) []string {
+	records, conflicts, available, err := localClusterVMRecords(s)
+	if err != nil || !available {
+		return missing
+	}
+	return slices.DeleteFunc(slices.Clone(missing), func(id string) bool {
+		record := records[id]
+		move := record.PendingMigration
+		if move == nil || move.SourceHostID != s.State.HostID || slices.Contains(conflicts, id) {
+			return false
+		}
+		if move.Stage == clusterVMMigrateReleaseSource {
+			return record.HostID == move.TargetHostID
+		}
+		if !move.Live || move.Stage != clusterVMMigrateMigrating || record.HostID != move.SourceHostID {
+			return false
+		}
+		source, err := loadClusterVMMigrateSource(s, id)
+		receipt, ok := source.Results[move.OperationID]
+		return err == nil && ok && clusterVMMigrateSourceResult(receipt) == nil
+	})
+}
+
 func reportStorage(ctx context.Context, s *Store, m *Monitor, storage *vmhost.StorageMonitor, cfg RunConfig) error {
 	if err := markDemotedMasterBackupJournal(s); err != nil {
 		return err
@@ -705,7 +732,7 @@ func reportStorage(ctx context.Context, s *Store, m *Monitor, storage *vmhost.St
 	// observational read: the caller's report context must remain usable for the
 	// outbound heartbeat that records the uncertainty.
 	appliedCtx, cancelApplied := context.WithTimeout(ctx, cfg.ProbeTimeout)
-	managed, checks := vmhost.NewManaged(filepath.Join(s.dir, vmhost.JournalDir)).Applied(appliedCtx)
+	managed, checks := vmhost.NewManaged(filepath.Join(s.dir, vmhost.JournalDir)).AppliedForReport(appliedCtx, s.unexpectedMissingVMs)
 	cancelApplied()
 	choiceCtx, cancelChoices := context.WithTimeout(ctx, cfg.ProbeTimeout)
 	choices, choiceErr := vmhost.NewManaged(filepath.Join(s.dir, vmhost.JournalDir)).BondMemberChoices(choiceCtx, s.State.HostID)

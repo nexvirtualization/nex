@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"net"
 	"os"
@@ -16,6 +17,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/nexvirtualization/nex/internal/protocol"
 	"github.com/nexvirtualization/nex/internal/vmhost"
@@ -125,7 +128,7 @@ func TestClusterNetworkPeerGetResolvesTheCallersUplink(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(client.CloseIdleConnections)
-	got, err := fetchClusterNetwork(context.Background(), member, client, masterPeerURL(t, member), vlan.ID)
+	got, err := fetchClusterNetwork(context.Background(), member, client, masterPeerURL(t, member), vlan.ID, nil)
 	if err != nil || got.Uplink != "nex0" || got.Source != "nex0v4" || got.HostUplinks != nil || got.Generation != 3 || got.HostID != member.State.HostID {
 		t.Fatalf("mapped member's network = %+v, %v", got, err)
 	}
@@ -140,7 +143,7 @@ func TestClusterNetworkPeerGetResolvesTheCallersUplink(t *testing.T) {
 	}
 
 	writeAppliedClusterNetworkMap(t, master, vlan.ID, 3, protocol.HostUplink{HostID: member.State.HostID})
-	if got, err = fetchClusterNetwork(context.Background(), member, client, masterPeerURL(t, member), vlan.ID); err != nil || got.Uplink != "" || got.Source != "" || got.Generation != 4 {
+	if got, err = fetchClusterNetwork(context.Background(), member, client, masterPeerURL(t, member), vlan.ID, nil); err != nil || got.Uplink != "" || got.Source != "" || got.Generation != 4 {
 		t.Fatalf("cleared member's network = %+v, %v", got, err)
 	}
 	own := clusterNetworkFor(masterNetwork(t, master, vlan.ID), master.State.HostID, master.State.HostID)
@@ -225,6 +228,35 @@ func TestMemberWithNoHeardNICStaysUnmapped(t *testing.T) {
 	fakeNIC(t, sys, "nex1")
 	if err := reconcileClusterNetworksFromMaster(context.Background(), member, 5*time.Second); err == nil || wire.sent() != 3*uplinkProbeRounds {
 		t.Fatalf("changed candidates: %v, %d frames", err, wire.sent())
+	}
+}
+
+// A probe the master could not finish says nothing about the NICs: the member neither blames them nor
+// waits as long as after an answer, and does not ask on every pass.
+func TestUplinkProbeThatDidNotFinishRunsAgainSoon(t *testing.T) {
+	master, member := joinedPair(t)
+	vlan := clusterVLAN("vlan-4", "cluster-1", master.State.HostID, "Lab", "nex2", 4, 1)
+	writeAppliedClusterNetwork(t, master, vlan)
+	fakeNIC(t, useClusterNetworkSysfs(t), "nex0")
+	clock := useSharedBridgeClock(t)
+	wire := useFakeUplinkWire(t, map[string]int{"nex0": 4})
+	applied := stubClusterNetworkApply(t)
+	setAgentSeam(t, &uplinkProbeListen, func(string, []byte) (func() map[string]bool, error) {
+		return func() map[string]bool { return nil }, nil
+	})
+	detecting := "no uplink mapped on this host for VLAN 4; detecting"
+	for pass, sent := range []int{1, 1, 2} {
+		if pass == 2 {
+			*clock = clock.Add(uplinkProbeRetry)
+		}
+		if err := pullNetworks(member); err == nil || err.Error() != detecting || wire.sent() != sent*uplinkProbeRounds {
+			t.Fatalf("pass %d: %v, %d frames", pass, err, wire.sent())
+		}
+	}
+	useFakeUplinkWire(t, map[string]int{"nex0": 4})
+	*clock = clock.Add(uplinkProbeRetry)
+	if err := pullNetworks(member); err != nil || len(*applied) != 1 || (*applied)[0].Uplink != "nex0" {
+		t.Fatalf("detection after the master listened again: %v, %+v", err, *applied)
 	}
 }
 
@@ -400,6 +432,59 @@ func TestUplinkProbeFrame(t *testing.T) {
 	}
 }
 
+// The kernel takes an 802.1Q tag off a frame before the listener reads it, so only the socket filter
+// can tell a VLAN the port passes through from the port's own traffic. This runs the filter as the
+// kernel does.
+func TestUplinkProbeFilterDropsFramesThatArrivedTagged(t *testing.T) {
+	keeps := func(frame []byte, tagged uint32) bool {
+		t.Helper()
+		var a uint32
+		for pc := 0; pc < len(uplinkProbeFilter); pc++ {
+			switch in := uplinkProbeFilter[pc]; in.Code {
+			case unix.BPF_LD | unix.BPF_B | unix.BPF_ABS:
+				if in.K != vlanTagPresent {
+					t.Fatalf("the filter reads byte %#x", in.K)
+				}
+				a = tagged
+			case unix.BPF_LD | unix.BPF_H | unix.BPF_ABS:
+				a = uint32(binary.BigEndian.Uint16(frame[in.K:]))
+			case unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K:
+				if a == in.K {
+					pc += int(in.Jt)
+				} else {
+					pc += int(in.Jf)
+				}
+			case unix.BPF_RET | unix.BPF_K:
+				return in.K != 0
+			default:
+				t.Fatalf("unknown filter instruction %#x", in.Code)
+			}
+		}
+		t.Fatal("the filter ended without an answer")
+		return false
+	}
+	frame := uplinkProbeFrame(net.HardwareAddr{2, 0, 0, 0, 0, 1}, 0, []byte("0123456789abcdef"), "nex0")
+	if !keeps(frame, 0) {
+		t.Error("a probe frame was dropped")
+	}
+	if keeps(frame, 1) {
+		t.Error("a probe frame that arrived tagged was kept")
+	}
+	other := slices.Clone(frame)
+	other[13]++
+	if keeps(other, 0) {
+		t.Error("another protocol's frame was kept")
+	}
+	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+	if err = attachUplinkProbeFilter(fd); err != nil {
+		t.Fatalf("the kernel refused the filter: %v", err)
+	}
+}
+
 // A guest that hears one candidate's broadcast must not be able to name another NIC: the frame
 // never carries the token, and its MAC covers the candidate's name.
 func TestUplinkProbeFrameCannotBeForgedForAnotherNIC(t *testing.T) {
@@ -468,5 +553,66 @@ func TestUplinkProbeNetns(t *testing.T) {
 	}
 	if heard := probe(5); len(heard) != 0 {
 		t.Fatalf("VLAN 5 probe heard on the VLAN 4 port: %v", heard)
+	}
+}
+
+// TestSharedBridgeProbeNetns tests bridge to bridge, as a shared network does: the member sends from
+// its bridge and the master listens on its own, neither on a port. A bridge on another link, and one
+// on a VLAN that the master's bridge only passes through, must not be heard. Run it as
+// TestUplinkProbeNetns is run.
+func TestSharedBridgeProbeNetns(t *testing.T) {
+	if os.Getenv("NEX_NETNS_TEST") == "" {
+		t.Skip("set NEX_NETNS_TEST=1 inside a disposable network namespace")
+	}
+	ip := func(args ...string) {
+		t.Helper()
+		if out, err := exec.Command("ip", args...).CombinedOutput(); err != nil {
+			t.Fatalf("ip %v: %v %s", args, err, out)
+		}
+	}
+	for _, args := range [][]string{
+		{"link", "add", "sb0", "type", "veth", "peer", "name", "sb1"}, {"link", "add", "sb2", "type", "veth", "peer", "name", "sb3"},
+		{"link", "add", "link", "sb0", "name", "sb0.30", "type", "vlan", "id", "30"},
+		{"link", "add", "master0", "type", "bridge"}, {"link", "add", "member0", "type", "bridge"},
+		{"link", "add", "wrong0", "type", "bridge"}, {"link", "add", "tagged0", "type", "bridge"},
+		{"link", "set", "sb1", "master", "master0"}, {"link", "set", "sb0", "master", "member0"},
+		{"link", "set", "sb2", "master", "wrong0"}, {"link", "set", "sb0.30", "master", "tagged0"},
+	} {
+		ip(args...)
+	}
+	for _, link := range []string{"sb0", "sb1", "sb2", "sb3", "sb0.30", "master0", "member0", "wrong0", "tagged0"} {
+		ip("link", "set", link, "up")
+	}
+	token := []byte("0123456789abcdef")
+	probe := func(from string) map[string]bool {
+		t.Helper()
+		stop, err := listenUplinkProbe("master0", token)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range uplinkProbeRounds {
+			if err := sendUplinkProbe(from, 0, token); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(uplinkProbeGap)
+		}
+		time.Sleep(uplinkProbeSettle)
+		return stop()
+	}
+	if heard := probe("member0"); !heard["member0"] {
+		t.Fatalf("the member's bridge was not heard: %v", heard)
+	}
+	for _, from := range []string{"wrong0", "tagged0", "master0"} {
+		if heard := probe(from); heard == nil || len(heard) != 0 {
+			t.Fatalf("%s was heard: %v", from, heard)
+		}
+	}
+	stop, err := listenUplinkProbe("master0", token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ip("link", "set", "master0", "down")
+	if heard := stop(); heard != nil {
+		t.Fatalf("a bridge that went down reported a completed test: %v", heard)
 	}
 }

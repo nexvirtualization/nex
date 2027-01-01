@@ -3,8 +3,12 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"path/filepath"
+	"slices"
+	"strconv"
 
 	"github.com/nexvirtualization/nex/internal/protocol"
 	"github.com/nexvirtualization/nex/internal/vmhost"
@@ -191,6 +195,12 @@ func reconcileEjectedClusterReferences(ctx context.Context, s *Store) error {
 			}
 			continue
 		}
+		if network.Kind == "shared" {
+			if err := retireSharedBridges(ctx, s, engine, network, ejected); err != nil {
+				return err
+			}
+			continue
+		}
 		for _, row := range network.HostUplinks {
 			if !ejected[row.HostID] {
 				continue
@@ -235,6 +245,63 @@ func reconcileEjectedClusterReferences(ctx context.Context, s *Store) error {
 		}
 	}
 	return pruneEjectedClusterVMInventory(s)
+}
+
+// retireSharedBridges keeps the network's identity even when no host is left.
+func retireSharedBridges(ctx context.Context, s *Store, engine *vmhost.ManagedEngine, network protocol.NetworkRegistration, ejected map[string]bool) error {
+	rows := slices.DeleteFunc(slices.Clone(network.Bridges), func(row protocol.HostBridge) bool { return ejected[row.HostID] })
+	if len(rows) == len(network.Bridges) {
+		return nil
+	}
+	ctx = vmhost.WithMasterNetwork(ctx)
+	generation := protocol.NetworkGeneration(network)
+	operation := fmt.Sprintf("%x", sha256.Sum256([]byte("eject-network-bridges\x00"+network.ClusterID+"\x00"+network.ID+"\x00"+strconv.FormatUint(generation, 10))))
+	// As for an uplink, an unresolved change of this network settles first.
+	managed, _ := engine.JournalInventory(ctx)
+	if slices.ContainsFunc(managed.Outcomes, func(o protocol.ManagedOutcome) bool {
+		return o.ID == network.ID && o.OperationID != operation && o.Status == "needs_attention"
+	}) {
+		return nil
+	}
+	deferred, release := false, func() {}
+	defer func() { release() }()
+	// The fence runs after operations.lock, matching managed recovery callbacks, and holds the
+	// cluster's authority until the change is saved.
+	err := executeClusterResourceLifecycle(vmhost.WithAdmissionFence(ctx, func() error {
+		clusterPeerMu.Lock()
+		release = clusterPeerMu.Unlock
+		current, err := loadClusterPeer(s)
+		if err != nil || current.Membership.Valid() != nil {
+			return errors.New("cluster membership is unavailable")
+		}
+		rejoined := slices.ContainsFunc(network.Bridges, func(row protocol.HostBridge) bool {
+			member, known := clusterMemberByID(current.Membership, row.HostID)
+			return ejected[row.HostID] && (!known || member.Status != "ejected")
+		})
+		clusterStorageMu.Lock()
+		storage, err := loadClusterStorage(s)
+		clusterStorageMu.Unlock()
+		if err != nil {
+			return err
+		}
+		if rejoined || current.Membership.ClusterID != network.ClusterID || current.Membership.MasterHostID != s.State.HostID || clusterAuthorityWritable(current) != nil ||
+			storage.Mutations[clusterResourceMutationKey("network", network.ID)] != "" {
+			deferred = true
+			return vmhost.ErrHostUplinkRetirementDeferred
+		}
+		return nil
+	}), engine, protocol.Command{
+		OperationID: operation,
+		Kind:        "network-update",
+		ResourceLifecycle: &protocol.ResourceLifecycleRequest{
+			Resource: "network", Action: "update", ResourceID: network.ID, ClusterID: network.ClusterID, HostID: s.State.HostID,
+			ExpectedGeneration: generation, Bridges: rows,
+		},
+	})
+	if deferred {
+		return nil
+	}
+	return err
 }
 
 // A former binding can be ejected after it leaves the desired host list.

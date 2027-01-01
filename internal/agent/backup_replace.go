@@ -111,7 +111,7 @@ func prepareRestoreReplace(ctx context.Context, store *Store, engine *vmhost.Man
 	if err != nil {
 		return next, nil, nil, err
 	}
-	nics, adapters, notes, err := restoreNetworks(ctx, store, engine, captured, manifest.References, req.NetworkMap)
+	nics, adapters, notes, err := restoreNetworks(ctx, store, engine, captured, manifest.References, req.NetworkMap, current.NICs...)
 	next.NICs = nics
 	return next, adapters, notes, err
 }
@@ -289,7 +289,7 @@ func driveRestoreReplace(ctx context.Context, store *Store, cmd protocol.Command
 				return settleRestoreRun(store, run, "needs_attention", err.Error())
 			}
 		}
-		if ctx, err = restoreDefinitionContext(ctx, store, engine, &run, &out); err != nil {
+		if ctx, err = restoreDefinitionContext(ctx, store, engine, &run, &out, current.NICs); err != nil {
 			return settleRestoreRun(store, run, "needs_attention", err.Error())
 		}
 	} else {
@@ -304,7 +304,7 @@ func driveRestoreReplace(ctx context.Context, store *Store, cmd protocol.Command
 		if err := deleteReplaceSnapshots(ctx, store, engine, cmd, current, run.DeletedSnapshots); err != nil {
 			return settleRestoreRun(store, run, "needs_attention", err.Error())
 		}
-		if ctx, err = recheckRestoreNetworks(ctx, store, engine, &run, &out.Spec); err != nil {
+		if ctx, err = recheckRestoreNetworks(ctx, store, engine, &run, &out.Spec, current.NICs); err != nil {
 			return settleRestoreRun(store, run, "needs_attention", err.Error())
 		}
 	}

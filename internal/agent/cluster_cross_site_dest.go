@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -71,7 +72,11 @@ func crossSiteDestinationPlan(ctx context.Context, s *Store, membership protocol
 	// (vmhost.MigrationDiskPaths), so a shared-LVM registration is not offered.
 	files := slices.DeleteFunc(slices.Clone(reply.Storage), func(m vmhost.MigrationStorage) bool { return protocol.IsSharedLVM(m.Registration) })
 	storage := crossSiteChooseStorage(&out, source, files, request.StorageMap)
-	network := crossSiteChooseNetworks(&out, source, reply.Networks, request.NetworkMap)
+	applied, err := vmhost.NewManaged(filepath.Join(s.dir, vmhost.JournalDir)).AppliedNetworks()
+	networks := slices.DeleteFunc(reply.Networks, func(n protocol.NetworkRegistration) bool {
+		return n.Kind == "shared" && (err != nil || !currentSharedNetwork(applied, n) || sharedBridgePlacement(s, membership, hostID, n) != nil)
+	})
+	network := crossSiteChooseNetworks(&out, source, networks, request.NetworkMap)
 	crossSiteChooseMACs(s, &out, source)
 	out.plan.TotalBytes = source.TotalBytes
 	if reply.CPUVerdict != "" {

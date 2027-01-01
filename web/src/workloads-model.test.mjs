@@ -165,6 +165,19 @@ const GiB = 1024 ** 3;
   assert.equal(migratingVM.filterBucket, "running");
   assert.equal(migratingVM.migrating, true);
 
+  const handover = { operation_id: "recovery-move", source_host_id: "h2", target_host_id: "h1", live: false, stage: "release-source" };
+  const recovered = { ...baseVM, pending_migration: handover, migration: { id: "earlier-move", status: "succeeded" } };
+  const running = vmStatusInfo(recovered, freshHost, [], false, NOW);
+  assert.equal(running.text, "Running · Cleanup pending");
+  assert.equal(running.tone, "yellow");
+  assert.equal(running.migrating, false);
+  const stopped = vmStatusInfo({ ...recovered, state: "shut off" }, freshHost, [], false, NOW);
+  assert.equal(stopped.text, "Stopped · Cleanup pending");
+  assert.equal(stopped.filterBucket, "stopped");
+  assert.equal(vmStatusInfo({ ...recovered, freshness: "stale" }, freshHost, [], false, NOW).tone, "red");
+  assert.equal(vmStatusInfo({ ...recovered, pending_migration: { ...handover, live: true } }, freshHost, [], false, NOW).text, "Migrating");
+  assert.equal(vmStatusInfo({ ...recovered, pending_migration: { ...handover, target_host_id: "h3" } }, freshHost, [], false, NOW).text, "Migrating");
+
   const diskTask = { id: "op-d", kind: "vm-disk-migrate", status: "dispatched", vm_id: baseVM.id };
   const diskVM = { ...baseVM, state: "shut off" };
   const copying = vmStatusInfo(diskVM, freshHost, [diskTask], false, NOW);

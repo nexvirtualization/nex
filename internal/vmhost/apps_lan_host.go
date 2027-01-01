@@ -32,7 +32,6 @@ import (
 var (
 	appsLinkName    = regexp.MustCompile(`^[0-9a-f]{10}$`)
 	appsLinkMAC     = regexp.MustCompile(`^06(:[0-9a-f]{2}){5}$`)
-	appsLinkBridge  = regexp.MustCompile(`^(br0|npb[0-9a-f]{10}|[a-zA-Z0-9][a-zA-Z0-9_-]{0,9}v[0-9]{1,4})$`)
 	appsLinkNetwork = regexp.MustCompile(`^nex-[0-9a-f]{12}-[0-9]-[0-9a-f]{8}-c$`)
 	// appsOverlayDevice is an overlay network's VXLAN device as Docker names it: vx-<VNI>-<network ID prefix>.
 	appsOverlayDevice = regexp.MustCompile(`^vx-[0-9a-f]{6}-[0-9a-z]{5}$`)
@@ -64,7 +63,7 @@ var appsIP = func(ctx context.Context, args ...string) error {
 func validLinks(links []protocol.AppsLink) error {
 	seen := map[string]bool{}
 	for _, l := range links {
-		if !appsLinkName.MatchString(l.Name) || seen[l.Name] || !appsLinkMAC.MatchString(l.MAC) || !appsLinkBridge.MatchString(l.Bridge) || l.MTU != 0 && (l.MTU < 576 || l.MTU > 9216) {
+		if !appsLinkName.MatchString(l.Name) || seen[l.Name] || !appsLinkMAC.MatchString(l.MAC) || !protocol.ValidBridgeName(l.Bridge) || l.MTU != 0 && (l.MTU < 576 || l.MTU > 9216) {
 			return fmt.Errorf("invalid network attachment %q", l.Name)
 		}
 		seen[l.Name] = true

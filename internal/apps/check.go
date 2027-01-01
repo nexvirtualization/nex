@@ -33,6 +33,10 @@ type ClusterFacts struct {
 // LANFacts is one network an application can be attached to.
 type LANFacts struct {
 	protocol.AppFormNetwork
+	// Management is true for the management network and shared networks using its bridge.
+	Management bool
+	// Lease is the address the application being edited keeps if it stays on DHCP.
+	Lease string
 	// Used are the addresses, with prefix lengths, other applications have on it.
 	Used []string
 	// Avoid are the hosts' own addresses on it.
@@ -62,6 +66,7 @@ func checkLAN(p Package, s protocol.AppSettings, facts ClusterFacts, add func(st
 	if len(s.Networks) == 0 {
 		return
 	}
+	var managementIPs []netip.Addr
 	for _, n := range s.Networks {
 		if n.NetworkID == s.PrimaryNetwork && n.Service != p.PrimaryService {
 			add("The primary network must attach to the primary service %s.", p.PrimaryService)
@@ -80,12 +85,25 @@ func checkLAN(p Package, s protocol.AppSettings, facts ClusterFacts, add func(st
 				add("%s does not reach %s.", f.Name, hostName(facts, h))
 			}
 		}
+		ip := n.Address
 		if n.Mode != protocol.AppNetworkStatic {
-			continue
+			if !f.Management || f.Lease == "" {
+				continue
+			}
+			ip = f.Lease
 		}
-		address, err := protocol.ParseAppAddress(n.Address)
+		address, err := protocol.ParseAppAddress(ip)
 		if err != nil {
 			add("%s: %v.", f.Name, err)
+			continue
+		}
+		if f.Management {
+			if slices.Contains(managementIPs, address.Addr()) {
+				add("%s is already used by another attachment on the management network.", address.Addr())
+			}
+			managementIPs = append(managementIPs, address.Addr())
+		}
+		if n.Mode != protocol.AppNetworkStatic {
 			continue
 		}
 		if f.Kind == "lan" {

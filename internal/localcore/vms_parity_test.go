@@ -202,6 +202,32 @@ func TestVMsParityAuthAndMasterGuard(t *testing.T) {
 	}
 }
 
+func TestSharedNetworkPlacementIgnoresMemberCopies(t *testing.T) {
+	c := setupParityCluster(t)
+	n := protocol.NetworkRegistration{ID: "shared-1", Name: "LAN", Kind: "shared", ClusterID: c.clusterID,
+		HostID: c.masterHostID, Generation: 2, Bridges: []protocol.HostBridge{{HostID: c.memberHostID, Bridge: "br1"}}}
+	seedSharedNetwork(t, c.master, n)
+	// A previous master may still report the old bridge as ready until it refreshes its inventory.
+	n.HostID, n.Generation, n.Source = c.memberHostID, 1, "br0"
+	n.Bridges[0].Bridge = "br0"
+	n.MemberAccess = []protocol.ClusterNetworkAccess{{HostID: c.memberHostID, NetworkID: n.ID, Generation: 1, Bridge: "br0", UplinkPresent: true, ObservedAt: time.Now()}}
+	agent.RecordLastInventory(c.memberCfg.AgentStateDir, &protocol.Inventory{
+		ObservedAt: time.Now(), Managed: &protocol.ManagedState{Networks: []protocol.NetworkRegistration{
+			n, {ID: "local", Kind: "bridge", HostID: c.memberHostID, Source: "br0"},
+		}},
+	})
+	w := doJSON(t, c.master, rootReq(http.MethodGet, "/api/local/v1/cluster/vm-placement", nil))
+	var view vmPlacementView
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &view) != nil || len(view.Networks) != 2 {
+		t.Fatalf("placement = %d %s", w.Code, w.Body)
+	}
+	for _, row := range view.Networks {
+		if row.ID == n.ID && len(row.ReadyHostIDs) != 0 || row.ID == "local" && !slices.Equal(row.ReadyHostIDs, []string{c.memberHostID}) {
+			t.Errorf("placement network = %+v", row)
+		}
+	}
+}
+
 func TestVMsParityListDetailAndPlacement(t *testing.T) {
 	fakeVirsh(t, "shut off")
 	lab := newClusterCommandLab(t, "host-1", "host-2")

@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/nexvirtualization/nex/internal/protocol"
 	"github.com/nexvirtualization/nex/internal/vmhost"
@@ -118,9 +119,16 @@ func (v *clusterRecoveryView) planMember(ctx context.Context, out *clusterRecove
 	for _, id := range candidates {
 		out.public.HostChoices = append(out.public.HostChoices, protocol.RecoveryChoice{ID: id, Name: v.hostName(id)})
 	}
+	refusal := func(host string) error {
+		if err := clusterVMMigrationRefusal(m.record, v.run.membership, storage, host, true); err != nil {
+			return err
+		}
+		return sharedNetworkAdmission(v.s, v.run.membership, host, protocol.VMCreateSpec{}, m.record.Spec)
+	}
 	target := choice.HostID
 	if target == "" && len(candidates) != 0 {
-		target = candidates[0]
+		// With no host that can take the VM, the first one says why.
+		target = candidates[max(0, slices.IndexFunc(candidates, func(host string) bool { return refusal(host) == nil }))]
 	}
 	switch {
 	case onOwnStorage && len(candidates) == 0:
@@ -130,7 +138,7 @@ func (v *clusterRecoveryView) planMember(ctx context.Context, out *clusterRecove
 		out.public.Checks = append(out.public.Checks, recoveryCheck("Host", false, "No ready host of this cluster, out of maintenance, can take this VM."))
 		return
 	}
-	if err := clusterVMMigrationRefusal(m.record, v.run.membership, storage, target, true); err != nil {
+	if err := refusal(target); err != nil {
 		out.public.Checks = append(out.public.Checks, recoveryCheck("Host", false, placementError(err)))
 		return
 	}
@@ -244,9 +252,23 @@ func clusterRecoveryRelocate(ctx context.Context, s *Store, job protocol.Recover
 	if err != nil {
 		return err
 	}
-	if record := state.VMs[vm.VMID]; record.HostID == vm.HostID && record.LastMigration != nil &&
+	record := state.VMs[vm.VMID]
+	if record.HostID == vm.HostID && record.LastMigration != nil &&
 		record.LastMigration.OperationID == operationID && record.LastMigration.Status == "succeeded" {
 		return nil
+	}
+	if record.PendingMigration == nil {
+		membership, err := Membership(s)
+		if err != nil {
+			return err
+		}
+		// After a restart of this master its hosts report their networks again within seconds. One that
+		// died meanwhile never will, so its move is refused below.
+		since, silent := clusterMemberSilentSince(s, vm.HostID)
+		gone := silent && time.Since(since) >= clusterReplicaUnreachableGrace
+		if err = sharedNetworkAdmission(s, membership, vm.HostID, protocol.VMCreateSpec{}, record.Spec); err != nil && !gone && !errors.Is(err, errClusterVMMigrationTargetRefused) {
+			return fmt.Errorf("%w: %w", errClusterRecoveryWait, err)
+		}
 	}
 	result := ExecuteClusterVMMigrate(ctx, s, protocol.Command{OperationID: operationID, Kind: "cluster-migrate", Cluster: &protocol.ClusterCommand{
 		RequestID: operationID, Action: "migrate", Membership: protocol.ClusterMembership{MasterHostID: s.State.HostID},

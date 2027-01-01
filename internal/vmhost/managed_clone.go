@@ -122,6 +122,7 @@ func cloneNetworkRegistration(n protocol.NetworkRegistration) protocol.NetworkRe
 		n.MemberAccess = rows
 	}
 	n.HostUplinks = slices.Clone(n.HostUplinks)
+	n.Bridges = slices.Clone(n.Bridges)
 	return n
 }
 

@@ -836,6 +836,17 @@ func acceptPeerJoin(s *Store, request peerJoinRequest) (peerJoinResponse, error)
 			return peerJoinResponse{}, errors.New("host is already a cluster member")
 		}
 		if member.HostID == request.HostID {
+			// Eject commits membership before retiring network bindings. Do not let
+			// a rejoin make the old bridge usable in that interval.
+			networks, err := vmhost.NewManaged(filepath.Join(s.dir, vmhost.JournalDir)).AppliedNetworks()
+			if err != nil {
+				return peerJoinResponse{}, err
+			}
+			for _, n := range networks {
+				if !n.Tombstone && n.ClusterID == state.Membership.ClusterID && n.Kind == "shared" && protocol.LocalBridge(n, request.HostID) != "" {
+					return peerJoinResponse{}, fmt.Errorf("the previous eject is still clearing shared network %s; try joining again shortly", n.Name)
+				}
+			}
 			replace = i
 		}
 	}

@@ -2,6 +2,7 @@
 package agent
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -22,6 +24,9 @@ import (
 )
 
 const clusterNetworkPath = "/api/v1/cluster/networks/"
+
+// clusterNetworkAccessAwaiting is a host's access error until it has reported.
+const clusterNetworkAccessAwaiting = "awaiting member reconciliation"
 
 var clusterNetworkMu sync.Mutex
 var clusterReadyMembership = Membership                                                     // test seam for callers that must not take a second membership snapshot
@@ -57,12 +62,22 @@ func readyClusterMembers(s *Store) []string {
 // ClusterNetworkMemberAccess overlays process-local member observations onto the master's
 // durable VLAN registrations. Access is never rehydrated from disk after restart.
 func ClusterNetworkMemberAccess(s *Store, networks []protocol.NetworkRegistration) []protocol.NetworkRegistration {
+	membership, err := clusterReadyMembership(s)
+	if err != nil {
+		membership = protocol.ClusterMembership{}
+	}
+	return clusterNetworkMemberAccess(s, membership, networks)
+}
+
+// clusterNetworkMemberAccess is ClusterNetworkMemberAccess for a caller that already holds the
+// membership, and maybe its lock.
+func clusterNetworkMemberAccess(s *Store, membership protocol.ClusterMembership, networks []protocol.NetworkRegistration) []protocol.NetworkRegistration {
 	clusterNetworkMu.Lock()
 	defer clusterNetworkMu.Unlock()
 	accesses := clusterNetworkAccessFor(s)
-	membership, membershipErr := clusterReadyMembership(s)
+	isMaster := membership.MasterHostID == s.State.HostID
 	var members []string
-	if membershipErr == nil && membership.MasterHostID == s.State.HostID {
+	if isMaster {
 		for _, member := range clusterConfirmationPeers(membership, s.State.HostID) {
 			members = append(members, member.HostID)
 		}
@@ -75,15 +90,19 @@ func ClusterNetworkMemberAccess(s *Store, networks []protocol.NetworkRegistratio
 		}
 		generation := protocol.NetworkGeneration(out[i])
 		hosts := members
-		if out[i].Kind == "private" && membershipErr == nil && membership.MasterHostID == s.State.HostID {
+		if out[i].Kind == "private" && isMaster {
 			hosts = append([]string{s.State.HostID}, members...)
 			hosts = slices.DeleteFunc(hosts, func(host string) bool {
 				return out[i].Private == nil || !slices.ContainsFunc(out[i].Private.Bindings, func(binding protocol.PrivateBinding) bool { return binding.HostID == host })
 			})
 		}
+		if out[i].Kind == "shared" && isMaster {
+			hosts = append([]string{s.State.HostID}, members...)
+			hosts = slices.DeleteFunc(hosts, func(host string) bool { return protocol.LocalBridge(out[i], host) == "" })
+		}
 		digest := ""
 		privateBlocked := false
-		if out[i].Kind == "private" && membershipErr == nil && out[i].Private != nil {
+		if out[i].Kind == "private" && isMaster && out[i].Private != nil {
 			digest, _ = privateEndpointDigest(*out[i].Private, generation, membership.Generation)
 			clusterStorageMu.Lock()
 			storage, err := loadClusterStorage(s)
@@ -91,13 +110,32 @@ func ClusterNetworkMemberAccess(s *Store, networks []protocol.NetworkRegistratio
 			clusterStorageMu.Unlock()
 		}
 		for _, hostID := range hosts {
-			if access, ok := accesses[out[i].ID][hostID]; ok && access.HostID != "" && (out[i].Kind != "private" || (!privateBlocked && membershipErr == nil && access.Generation == generation && access.MembershipGeneration == membership.Generation && access.EndpointDigest == digest && access.ExpiresAt != nil && time.Now().Before(*access.ExpiresAt))) {
+			if out[i].Kind == "shared" && hostID == s.State.HostID {
+				// The master sends itself no report: it looks at its own bridge.
+				access := protocol.ClusterNetworkAccess{NetworkID: out[i].ID, HostID: hostID, Generation: generation, ObservedAt: time.Now().UTC()}
+				if err := masterSharedBridgeError(out[i], hosts, accesses[out[i].ID], hostID); err != nil {
+					access.Error = err.Error()
+				} else {
+					access.Bridge, access.UplinkPresent = protocol.LocalBridge(out[i], hostID), true
+				}
 				out[i].MemberAccess = append(out[i].MemberAccess, access)
 				continue
 			}
-			access := protocol.ClusterNetworkAccess{
+			access := accesses[out[i].ID][hostID]
+			current := access.HostID == hostID
+			switch out[i].Kind {
+			case "shared":
+				current = current && currentSharedAccess(out[i], access)
+			case "private":
+				current = current && !privateBlocked && access.Generation == generation && access.MembershipGeneration == membership.Generation && access.EndpointDigest == digest && access.ExpiresAt != nil && time.Now().Before(*access.ExpiresAt)
+			}
+			if current {
+				out[i].MemberAccess = append(out[i].MemberAccess, access)
+				continue
+			}
+			access = protocol.ClusterNetworkAccess{
 				NetworkID: out[i].ID, HostID: hostID, Generation: generation,
-				Error: "awaiting member reconciliation",
+				Error: clusterNetworkAccessAwaiting,
 			}
 			if out[i].Kind == "private" {
 				access.State, access.Error = "unknown", "awaiting private network path verification"
@@ -106,6 +144,174 @@ func ClusterNetworkMemberAccess(s *Store, networks []protocol.NetworkRegistratio
 		}
 	}
 	return out
+}
+
+// Members report their bridge on every reconciliation, even between probes. A stale report
+// or one for a previous host list says nothing about the bridge in use now.
+func currentSharedAccess(n protocol.NetworkRegistration, row protocol.ClusterNetworkAccess) bool {
+	age := time.Since(row.ObservedAt)
+	if row.NetworkID != n.ID || row.Generation != protocol.NetworkGeneration(n) || age < 0 || age > sharedBridgeFailedInterval {
+		return false
+	}
+	if row.Error != "" {
+		return row.Error != clusterNetworkAccessAwaiting
+	}
+	return row.UplinkPresent && row.Bridge != "" && row.Bridge == protocol.LocalBridge(n, row.HostID)
+}
+
+// masterSharedBridgeError is why the master's own bridge cannot be used. A port can have a link and
+// still lead nowhere, so the bridge also fails while two or more of the hosts tested lately were not
+// heard and none was. A single one is more likely cut off itself, and only its own row fails. With no
+// other host in the network there is nobody to reach.
+func masterSharedBridgeError(n protocol.NetworkRegistration, hosts []string, rows map[string]protocol.ClusterNetworkAccess, master string) error {
+	bridge := protocol.LocalBridge(n, master)
+	if err := vmhost.CheckSharedBridgeUp(bridge); err != nil || len(n.Bridges) == 1 {
+		return err
+	}
+	if err := vmhost.CheckSharedBridgeLink(bridge); err != nil {
+		return err
+	}
+	unheard := 0
+	for _, host := range hosts {
+		row := rows[host]
+		if host == master || !currentSharedAccess(n, row) {
+			continue
+		}
+		if row.Error == "" {
+			return nil
+		}
+		if strings.HasSuffix(row.Error, sharedBridgeUnreachable) {
+			unheard++
+		}
+	}
+	if unheard > 1 {
+		return errors.New(bridge + " can't reach any other host on this network. Check its cable and switch port.")
+	}
+	return nil
+}
+
+// sharedNetworkEdits counts the changes of each shared network's host list in progress. The master
+// places no VM on one meanwhile. Process-local: a restart ends the edit too.
+var sharedNetworkEdits = map[string]int{} // dir, network; under clusterNetworkMu
+
+func holdSharedNetwork(s *Store, networkID string) (release func()) {
+	key := s.dir + "\x00" + networkID
+	clusterNetworkMu.Lock()
+	sharedNetworkEdits[key]++
+	clusterNetworkMu.Unlock()
+	return func() {
+		clusterNetworkMu.Lock()
+		sharedNetworkEdits[key]--
+		clusterNetworkMu.Unlock()
+	}
+}
+
+func editingSharedNetwork(s *Store, id string) bool {
+	clusterNetworkMu.Lock()
+	defer clusterNetworkMu.Unlock()
+	return sharedNetworkEdits[s.dir+"\x00"+id] > 0
+}
+
+// sharedNetworkRefusal is why host cannot take a VM on shared network n, which carries the master's
+// access rows. A row of an older generation says nothing about the bridge the host uses now. A check
+// that has not finished is no refusal of the host, so a move waits for it or tries again.
+func sharedNetworkRefusal(membership protocol.ClusterMembership, n protocol.NetworkRegistration, host string) error {
+	name := clusterVMCopyHostName(membership, host)
+	if protocol.LocalBridge(n, host) == "" {
+		return targetRefusal(errors.New(n.Name + " isn't set up on " + name))
+	}
+	i := slices.IndexFunc(n.MemberAccess, func(row protocol.ClusterNetworkAccess) bool { return row.HostID == host })
+	if i < 0 || !currentSharedAccess(n, n.MemberAccess[i]) {
+		return errors.New(n.Name + " on " + name + " is still being checked. Try again in a moment.")
+	}
+	if n.MemberAccess[i].Error != "" {
+		return targetRefusal(errors.New("host " + name + " cannot use network " + n.Name + ": " + n.MemberAccess[i].Error))
+	}
+	return nil
+}
+
+// sharedNetworkAdmission refuses to place next on host while a shared network it uses does not work
+// there. A network the VM already uses, in previous, is left alone. The caller holds clusterVMMu up to
+// saving the VM's record, so a change of the network's hosts sees either that record or this refusal.
+func sharedNetworkAdmission(s *Store, membership protocol.ClusterMembership, host string, previous, next protocol.VMCreateSpec) error {
+	if len(next.NICs) == 0 {
+		return nil
+	}
+	networks, err := vmhost.NewManaged(filepath.Join(s.dir, vmhost.JournalDir)).AppliedNetworks()
+	if err != nil {
+		return errors.New("master network observation is unavailable")
+	}
+	networks = slices.DeleteFunc(networks, func(n protocol.NetworkRegistration) bool {
+		return (!n.Tombstone && n.Kind != "shared") || !clusterVMUsesResource(next, "network", n.ID) || clusterVMUsesResource(previous, "network", n.ID)
+	})
+	// A resumed move tolerates a missing observation, but a confirmed
+	// failure on any other adapter must still stop it.
+	var pending error
+	for _, n := range clusterNetworkMemberAccess(s, membership, networks) {
+		if n.Tombstone {
+			return targetRefusal(fmt.Errorf("network %s has been removed", n.ID))
+		}
+		if err := sharedNetworkRefusal(membership, n, host); errors.Is(err, errClusterVMMigrationTargetRefused) {
+			return err
+		} else if err != nil {
+			pending = err
+		} else if editingSharedNetwork(s, n.ID) {
+			pending = errors.New(n.Name + " is being changed. Try again in a moment.")
+		}
+	}
+	return pending
+}
+
+// A member may still report a shared network the master has edited or removed.
+func currentSharedNetwork(master []protocol.NetworkRegistration, report protocol.NetworkRegistration) bool {
+	return slices.ContainsFunc(master, func(n protocol.NetworkRegistration) bool {
+		return n.ID == report.ID && n.Name == report.Name && n.Kind == "shared" && !n.Tombstone && n.ClusterID == report.ClusterID &&
+			protocol.NetworkGeneration(n) == protocol.NetworkGeneration(report) && slices.Equal(n.Bridges, report.Bridges)
+	})
+}
+
+// A deletion reserves the network under clusterVMMu before starting native work.
+func networkChangePending(s *Store, id string) bool {
+	clusterVMMu.Lock()
+	defer clusterVMMu.Unlock()
+	return editingSharedNetwork(s, id) || clusterResourceMutationRefusal(s, protocol.VMCreateSpec{NICs: []protocol.VMNIC{{NetworkID: id}}}) != nil
+}
+
+func sharedBridgePlacement(s *Store, membership protocol.ClusterMembership, host string, n protocol.NetworkRegistration) error {
+	if n.Kind != "shared" || networkChangePending(s, n.ID) {
+		return errors.New("shared network is unavailable or being changed")
+	}
+	return sharedNetworkRefusal(membership, clusterNetworkMemberAccess(s, membership, []protocol.NetworkRegistration{n})[0], host)
+}
+
+// localSharedNetworkFailure is why this host's own bridge for shared network n failed its last test.
+func localSharedNetworkFailure(s *Store, n protocol.NetworkRegistration) error {
+	membership, err := Membership(s)
+	if err != nil {
+		return err
+	}
+	if membership.MasterHostID == s.State.HostID {
+		for _, row := range clusterNetworkMemberAccess(s, membership, []protocol.NetworkRegistration{n})[0].MemberAccess {
+			if row.HostID == s.State.HostID && row.Error != "" {
+				return errors.New(row.Error)
+			}
+		}
+		return nil
+	}
+	if err := vmhost.CheckSharedBridgeUp(n.Source); err != nil {
+		return err
+	}
+	if protocol.LocalBridge(n, membership.MasterHostID) != "" {
+		if err := vmhost.CheckSharedBridgeLink(n.Source); err != nil {
+			return err
+		}
+	}
+	sharedBridgeTests.Lock()
+	defer sharedBridgeTests.Unlock()
+	if err := sharedBridgeTests.byKey[s.dir+"\x00"+n.ID].refusal; err != errSharedBridgeUntested {
+		return err
+	}
+	return nil
 }
 
 // ClusterNetworkHandler serves master-owned VLAN desired state and member access reports.
@@ -151,11 +357,12 @@ func ClusterNetworkHandler(s *Store) http.Handler {
 				http.Error(w, clusterJournalIncomplete, http.StatusServiceUnavailable)
 				return
 			}
-			found, private := false, false
+			found, private, shared := false, false, false
 			var privateNetwork protocol.NetworkRegistration
 			for _, n := range networks {
-				if n.ID == id && protocol.IsClusterSharedNetwork(n) && protocol.NetworkGeneration(n) == access.Generation {
-					private = n.Kind == "private"
+				if n.ID == id && protocol.IsClusterSharedNetwork(n) && protocol.NetworkGeneration(n) == access.Generation &&
+					(n.Kind != "shared" || protocol.LocalBridge(n, member.HostID) != "") {
+					private, shared = n.Kind == "private", n.Kind == "shared"
 					privateNetwork = n
 					if n.Kind == "private" && (access.State == "ready" || access.UplinkPresent || access.PolicyVerified || len(access.Peers) != 0) {
 						http.Error(w, "private readiness requires master-coordinated path probes", http.StatusBadRequest)
@@ -197,6 +404,10 @@ func ClusterNetworkHandler(s *Store) http.Handler {
 				w.WriteHeader(http.StatusNoContent)
 				return
 			}
+			if shared && !access.ObservedAt.IsZero() {
+				// Rows are compared with the master's clock (masterSharedBridgeError).
+				access.ObservedAt = time.Now().UTC()
+			}
 			clusterNetworkMu.Lock()
 			accesses := clusterNetworkAccessFor(s)
 			if accesses[id] == nil {
@@ -206,6 +417,38 @@ func ClusterNetworkHandler(s *Store) http.Handler {
 			clusterNetworkMu.Unlock()
 			w.WriteHeader(http.StatusNoContent)
 			return
+		}
+		q := r.URL.Query()
+		clone := q.Get("for_clone")
+		if q.Has("for_clone") && (clone != "admit" && clone != "define" || q.Has("restore_operation_id")) {
+			http.Error(w, "invalid clone network request", http.StatusBadRequest)
+			return
+		}
+		// Check the reservation before reading the journal. Once the master knows about
+		// this restore, later edits cannot take its bridge away.
+		if r.Method == http.MethodGet && q.Has("restore_operation_id") {
+			id := strings.TrimPrefix(r.URL.Path, clusterNetworkPath)
+			op := q.Get("restore_operation_id")
+			if !protocol.ValidSnapshotOperationID(op) {
+				http.Error(w, "invalid restore operation", http.StatusBadRequest)
+				return
+			}
+			run, err := loadClusterBackupRun(s, op)
+			if err != nil || run.ClusterID != s.State.ClusterID || run.HostID != member.HostID || !restoreUsesNetwork(run, id) || networkChangePending(s, id) {
+				http.Error(w, "restore network unavailable", http.StatusConflict)
+				return
+			}
+		}
+		if clone == "define" {
+			id := strings.TrimPrefix(r.URL.Path, clusterNetworkPath)
+			clusterVMMu.Lock()
+			state, err := loadClusterVMs(s)
+			clusterVMMu.Unlock()
+			inv := state.Inventory[member.HostID]
+			if err != nil || inv.Generation != member.Generation || !slices.Contains(inv.CloneNetworks, id) {
+				http.Error(w, "clone network claim unavailable", http.StatusConflict)
+				return
+			}
 		}
 		// A member removes what an authoritative list omits, so an incomplete journal must
 		// never be served as a short list: it answers 503 and the member removes nothing.
@@ -246,6 +489,13 @@ func ClusterNetworkHandler(s *Store) http.Handler {
 		}
 		for _, n := range applied {
 			if n.ID == id && protocol.IsClusterSharedNetwork(n) && !n.Tombstone {
+				if q.Has("for_clone") {
+					m, err := Membership(s)
+					if err != nil || sharedBridgePlacement(s, m, member.HostID, n) != nil {
+						http.Error(w, "clone network unavailable", http.StatusConflict)
+						return
+					}
+				}
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(clusterNetworkFor(n, member.HostID, s.State.HostID))
 				return
@@ -256,7 +506,8 @@ func ClusterNetworkHandler(s *Store) http.Handler {
 }
 
 // clusterNetworkFor resolves the master's registration for one member: that host's own uplink
-// and bridge, both empty while it has no uplink yet, and none of the other hosts' rows.
+// and bridge, both empty while it has no uplink yet, and none of the other hosts' rows. A shared
+// network keeps its whole host list, which a member needs when it becomes the master.
 func clusterNetworkFor(n protocol.NetworkRegistration, host, master string) protocol.NetworkRegistration {
 	n.MemberAccess, n.HostID = nil, host
 	if n.Kind == "private" {
@@ -266,9 +517,13 @@ func clusterNetworkFor(n protocol.NetworkRegistration, host, master string) prot
 		}
 		return n
 	}
-	n.Uplink, n.Source = protocol.LocalUplink(n, host, master), ""
-	if n.Uplink != "" {
-		n.Source = protocol.GuestBridge(n.Uplink, n.VLAN)
+	if n.Kind == "shared" {
+		n.Source = protocol.LocalBridge(n, host)
+	} else {
+		n.Uplink, n.Source = protocol.LocalUplink(n, host, master), ""
+		if n.Uplink != "" {
+			n.Source = protocol.GuestBridge(n.Uplink, n.VLAN)
+		}
 	}
 	n.HostUplinks = nil
 	if n.Generation == 0 {
@@ -278,9 +533,9 @@ func clusterNetworkFor(n protocol.NetworkRegistration, host, master string) prot
 }
 
 // registrationUplinkRefusal is the master's admission check of a network-register: a cluster VLAN
-// may carry host uplink rows only for ready members of this cluster.
+// may carry host uplink rows, and a shared network bridges, only for ready members of this cluster.
 func registrationUplinkRefusal(s *Store, n protocol.NetworkRegistration) error {
-	if len(n.HostUplinks) == 0 {
+	if len(n.HostUplinks) == 0 && len(n.Bridges) == 0 {
 		return nil
 	}
 	membership, err := Membership(s)
@@ -293,6 +548,104 @@ func registrationUplinkRefusal(s *Store, n protocol.NetworkRegistration) error {
 	for _, row := range n.HostUplinks {
 		if member, ok := clusterMemberByID(membership, row.HostID); !ok || member.Status != "ready" {
 			return errors.New("host " + row.HostID + " is not a ready member of this cluster")
+		}
+	}
+	return sharedBridgeHostsRefusal(membership, n.Bridges)
+}
+
+func sharedBridgeHostsRefusal(membership protocol.ClusterMembership, rows []protocol.HostBridge) error {
+	for _, row := range rows {
+		if member, ok := clusterMemberByID(membership, row.HostID); !ok || member.Status != "ready" {
+			return errors.New(cmp.Or(member.Hostname, row.HostID) + " isn't a ready member of this cluster")
+		}
+	}
+	return nil
+}
+
+// clusterNetworkUser names a VM that uses the network on member, or is moving there: in the master's
+// records, in an edit or restore they wait for, or in what the host last reported. It reports false
+// while that report is missing. A member recorded behind is held to the VMs it last reported.
+func clusterNetworkUser(s *Store, state clusterVMState, membership protocol.ClusterMembership, member protocol.ClusterMember, networkID string) (string, bool) {
+	uses := func(vm protocol.VMCreateSpec) bool { return clusterVMUsesResource(vm, "network", networkID) }
+	for _, vm := range state.VMs {
+		target := vm.PendingMigration != nil && vm.PendingMigration.TargetHostID == member.HostID
+		if vm.HostID != member.HostID && !target {
+			continue
+		}
+		if uses(vm.Spec) || target && uses(vm.PendingMigration.Next) ||
+			vm.PendingUpdate != nil && uses(vm.PendingUpdate.Next) || vm.PendingRecoveryResultSpec != nil && uses(*vm.PendingRecoveryResultSpec) {
+			return cmp.Or(vm.Spec.Name, vm.VMID), true
+		}
+	}
+	if member.HostID == s.State.HostID {
+		return "", true
+	}
+	inventory, ok := state.Inventory[member.HostID]
+	if !ok || inventory.HostID != member.HostID || !member.ReplicaAckExcluded && inventory.Generation != membership.Generation {
+		return "", false
+	}
+	for _, vm := range inventory.VMs {
+		if uses(vm) {
+			return cmp.Or(vm.Name, vm.ID), true
+		}
+	}
+	return "", true
+}
+
+// clusterNetworkBridgesRefusal is the master's cluster-wide check of a shared network's new host
+// list. A host whose row stays the same is not looked at, so one that is down blocks no edit of the
+// others. Core refuses an edit of another generation, and answers a repeated one.
+func clusterNetworkBridgesRefusal(s *Store, membership protocol.ClusterMembership, v protocol.ResourceLifecycleRequest) error {
+	networks, err := vmhost.NewManaged(filepath.Join(s.dir, vmhost.JournalDir)).AppliedNetworks()
+	if err != nil {
+		return err
+	}
+	i := slices.IndexFunc(networks, func(n protocol.NetworkRegistration) bool { return n.ID == v.ResourceID && !n.Tombstone })
+	if i < 0 || networks[i].Kind != "shared" || protocol.NetworkGeneration(networks[i]) != v.ExpectedGeneration {
+		return nil
+	}
+	current := networks[i].Bridges
+	changed := slices.DeleteFunc(slices.Clone(v.Bridges), func(row protocol.HostBridge) bool { return slices.Contains(current, row) })
+	if err := sharedBridgeHostsRefusal(membership, changed); err != nil {
+		return err
+	}
+	if err := appsManagementBridgeRefusal(membership, networks, v.ResourceID, changed); err != nil {
+		return err
+	}
+	if !slices.ContainsFunc(current, func(row protocol.HostBridge) bool { return !slices.Contains(v.Bridges, row) }) {
+		return nil
+	}
+	restores, err := restoringHosts(s, membership, v.ResourceID)
+	if err != nil {
+		return err
+	}
+	clusterVMMu.Lock()
+	defer clusterVMMu.Unlock()
+	state, err := loadClusterVMs(s)
+	if err != nil {
+		return errors.New("cluster VM inventory is incomplete")
+	}
+	for _, row := range current {
+		member, ok := clusterMemberByID(membership, row.HostID)
+		if slices.Contains(v.Bridges, row) || !ok || member.Status == "ejected" {
+			continue
+		}
+		host := cmp.Or(member.Hostname, member.HostID)
+		if slices.Contains(state.Inventory[row.HostID].CloneNetworks, v.ResourceID) {
+			return errors.New("A clone on " + host + " uses this network. Wait for it to finish.")
+		}
+		if restores[row.HostID] {
+			return errors.New("A restore on " + host + " uses this network. Wait for it to finish.")
+		}
+		vm, reported := clusterNetworkUser(s, state, membership, member, v.ResourceID)
+		if !reported {
+			return errors.New("Waiting for " + host + " to report its VMs. Try again once it is online.")
+		}
+		if vm != "" {
+			return errors.New("VM " + vm + " on " + host + " uses this network. Move it to another network first.")
+		}
+		if app := appsNetworkUserOn(membership.Apps, v.ResourceID, row.HostID); app != "" {
+			return errors.New("Application " + app + " on " + host + " uses this network. Move it to another network first.")
 		}
 	}
 	return nil
@@ -338,24 +691,10 @@ func clusterNetworkMapRefusal(s *Store, membership protocol.ClusterMembership, v
 		if err != nil {
 			return errors.New("cluster VM inventory is incomplete")
 		}
-		inUse := errors.New("private network transport cannot change while a VM on host " + binding.HostID + " uses the network")
-		for _, vm := range state.VMs {
-			if vm.HostID == binding.HostID && (clusterVMUsesResource(vm.Spec, "network", v.ResourceID) || (vm.PendingUpdate != nil && clusterVMUsesResource(vm.PendingUpdate.Next, "network", v.ResourceID)) || (vm.PendingRecoveryResultSpec != nil && clusterVMUsesResource(*vm.PendingRecoveryResultSpec, "network", v.ResourceID))) {
-				return inUse
-			}
-		}
-		if binding.HostID == s.State.HostID {
-			return nil
-		}
-		// A member recorded behind is held to the VMs it last reported.
-		inventory, ok := state.Inventory[binding.HostID]
-		if !ok || inventory.HostID != binding.HostID || !member.ReplicaAckExcluded && inventory.Generation != membership.Generation {
+		if vm, reported := clusterNetworkUser(s, state, membership, member, v.ResourceID); !reported {
 			return errors.New("cluster VM inventory is incomplete")
-		}
-		for _, vm := range inventory.VMs {
-			if clusterVMUsesResource(vm, "network", v.ResourceID) {
-				return inUse
-			}
+		} else if vm != "" {
+			return errors.New("private network transport cannot change while a VM on host " + binding.HostID + " uses the network")
 		}
 		return nil
 	}
@@ -562,7 +901,7 @@ func executeClusterResourceLifecycle(ctx context.Context, engine *vmhost.Managed
 }
 
 func reconcileClusterNetwork(ctx context.Context, s *Store, c *http.Client, masterURL, networkID string) error {
-	network, err := fetchClusterNetwork(ctx, s, c, masterURL, networkID)
+	network, err := fetchClusterNetwork(ctx, s, c, masterURL, networkID, nil)
 	if err != nil {
 		return err
 	}
@@ -587,11 +926,11 @@ func reconcileClusterNetwork(ctx context.Context, s *Store, c *http.Client, mast
 		// The master, not the member, verifies paths; a posted access is this host's convergence.
 		return postClusterNetworkAccess(ctx, c, masterURL, network.ID, access)
 	}
-	if network.Uplink == "" {
+	if network.Kind != "shared" && network.Uplink == "" {
 		// No uplink is mapped for this host yet: detect it, and once the master has journalled
 		// the row, read the network again so it converges in this same pass.
 		if err = detectClusterUplink(ctx, s, c, masterURL, network); err == nil {
-			if network, err = fetchClusterNetwork(ctx, s, c, masterURL, networkID); err == nil && network.Uplink == "" {
+			if network, err = fetchClusterNetwork(ctx, s, c, masterURL, networkID, nil); err == nil && network.Uplink == "" {
 				err = clusterConvergeRefusalf("no uplink mapped on this host for VLAN %d; detecting", network.VLAN)
 			}
 		}
@@ -605,7 +944,21 @@ func reconcileClusterNetwork(ctx context.Context, s *Store, c *http.Client, mast
 	access := protocol.ClusterNetworkAccess{
 		NetworkID: network.ID, HostID: s.State.HostID, Generation: network.Generation, ObservedAt: time.Now().UTC(),
 	}
-	if err := applyClusterNetwork(ctx, s, network); err != nil {
+	err = applyClusterNetwork(ctx, s, network)
+	if network.Kind == "shared" {
+		if network.Source == "" {
+			// This host only holds the record, so it has no access to report.
+			return err
+		}
+		if err == nil {
+			err = checkSharedBridge(ctx, s, c, masterURL, network)
+		}
+		if errors.Is(err, errSharedBridgeUntested) {
+			access.ObservedAt, access.Error = time.Time{}, clusterNetworkAccessAwaiting
+			return postClusterNetworkAccess(ctx, c, masterURL, network.ID, access)
+		}
+	}
+	if err != nil {
 		// A replayed journal result is not an observation: this pass did not evaluate the
 		// condition, so stamping it with this pass's clock would show the master a failure
 		// nobody checked as freshly seen. Leave the member's last real observation standing.
@@ -617,15 +970,15 @@ func reconcileClusterNetwork(ctx context.Context, s *Store, c *http.Client, mast
 		_ = postClusterNetworkAccess(ctx, c, masterURL, network.ID, access)
 		return err
 	}
-	// applyClusterNetwork only returns nil once the guest bridge and its port were observed
-	// present on this host, so the reported uplink is an observation, not a journal claim.
+	// Both paths only get here once the bridge and its port were observed present on this host,
+	// so the reported uplink is an observation, not a journal claim.
 	access.Bridge = network.Source
 	access.UplinkPresent = true
 	return postClusterNetworkAccess(ctx, c, masterURL, network.ID, access)
 }
 
 // fetchClusterNetwork reads one network as the master resolves it for this host.
-func fetchClusterNetwork(ctx context.Context, s *Store, c *http.Client, masterURL, networkID string) (protocol.NetworkRegistration, error) {
+func fetchClusterNetwork(ctx context.Context, s *Store, c *http.Client, masterURL, networkID string, query url.Values) (protocol.NetworkRegistration, error) {
 	var network protocol.NetworkRegistration
 	if networkID == "" || strings.ContainsAny(networkID, "/\\") {
 		return network, errors.New("invalid cluster network ID")
@@ -634,6 +987,7 @@ func fetchClusterNetwork(ctx context.Context, s *Store, c *http.Client, masterUR
 	if err != nil {
 		return network, err
 	}
+	req.URL.RawQuery = query.Encode()
 	resp, err := c.Do(req)
 	if err != nil {
 		return network, err
@@ -657,6 +1011,9 @@ func fetchClusterNetwork(ctx context.Context, s *Store, c *http.Client, masterUR
 func applyClusterNetworkNative(ctx context.Context, s *Store, network protocol.NetworkRegistration) error {
 	engine := vmhost.NewManaged(filepath.Join(s.dir, vmhost.JournalDir))
 	ctx = vmhost.WithPrivateNetworkBondGuard(ctx, engine, currentPrivateBondAdmission(s, s.State.HostID))
+	if network.Kind == "shared" {
+		ctx = vmhost.WithMasterNetwork(ctx)
+	}
 	applied, err := engine.AppliedNetworks()
 	if err != nil {
 		return err
@@ -723,6 +1080,11 @@ func applyClusterNetworkNative(ctx context.Context, s *Store, network protocol.N
 		if err != nil {
 			return err
 		}
+		if network.Kind == "shared" && current.Source != "" && current.Source != network.Source {
+			if err = engine.CheckSharedNetworkEdit(current.ID, network.Bridges); err != nil {
+				return clusterConvergeRefusalf("%s", err)
+			}
+		}
 		// The master mapped this host to another NIC. Refuse before any step while a local VM
 		// uses the network or the target uplink cannot carry the desired MTU, so a refusal on
 		// every pass journals nothing.
@@ -747,7 +1109,7 @@ func applyClusterNetworkNative(ctx context.Context, s *Store, network protocol.N
 			request := &protocol.ResourceLifecycleRequest{
 				Resource: "network", Action: "update", ResourceID: current.ID,
 				ClusterID: s.State.ClusterID, HostID: s.State.HostID,
-				ExpectedGeneration: generation, Name: network.Name,
+				ExpectedGeneration: generation, Name: network.Name, Bridges: network.Bridges,
 			}
 			if remap {
 				// Remap onto the new uplink first so any subsequent MTU increase applies against
@@ -790,6 +1152,9 @@ func applyClusterNetworkNative(ctx context.Context, s *Store, network protocol.N
 				current.MTU = *request.MTU
 			}
 			current.Name, current.Generation = network.Name, generation+1
+		}
+		if network.Kind == "shared" {
+			return nil // Nothing to rebuild: checkSharedBridge observes the bridge.
 		}
 		// A journal match is not an observation. Confirm the bridge is still there
 		// and rebuild it when it was removed out of band; Execute cannot be reused
@@ -887,6 +1252,12 @@ func clusterNetworkApplyRefusal(n protocol.NetworkRegistration) error {
 		}
 		return nil
 	}
+	if n.Kind == "shared" {
+		if err := protocol.ValidateSharedNetwork(n); err != nil {
+			return clusterConvergeRefusalf("%s", err)
+		}
+		return nil
+	}
 	if err := protocol.ValidateVLAN(n); err != nil {
 		return clusterConvergeRefusalf("cluster network %s is not a valid VLAN registration: %s", n.ID, err)
 	}
@@ -903,9 +1274,21 @@ func clusterNetworkApplyRefusal(n protocol.NetworkRegistration) error {
 // steps through them instead of claiming the master's generation it never applied. A changed
 // uplink is the master mapping this host to another NIC: remap says the last step moves the
 // local bridge, which the caller refuses while a local VM uses it. A changed VLAN, or a
-// changed uplink with no new generation behind it, is refused.
+// changed uplink with no new generation behind it, is refused. Every step of a shared network
+// carries the master's whole host list.
 func clusterNetworkRenameSteps(current, desired protocol.NetworkRegistration) (uint64, bool, error) {
 	local, master := protocol.NetworkGeneration(current), protocol.NetworkGeneration(desired)
+	if current.Kind == "shared" && desired.Kind == "shared" {
+		if master > local {
+			return master - local, false, nil
+		}
+		// A member ahead of a newly promoted master keeps its newer list, but not a bridge of its
+		// own the master does not know of.
+		if current.Source != desired.Source || master == local && (current.Name != desired.Name || !slices.Equal(current.Bridges, desired.Bridges)) {
+			return 0, false, clusterConvergeRefusalf("cluster network %s configuration does not match its generation", desired.ID)
+		}
+		return 0, false, nil
+	}
 	remap := current.Uplink != desired.Uplink
 	if current.Kind != desired.Kind || current.VLAN != desired.VLAN || (!remap && current.Source != desired.Source) || (remap && master <= local) {
 		return 0, false, fmt.Errorf("cluster network %s changed uplink or VLAN; remove and re-add it", desired.ID)

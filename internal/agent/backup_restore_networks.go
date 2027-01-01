@@ -6,12 +6,38 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/url"
+	"path/filepath"
 	"slices"
+	"time"
 
 	"github.com/nexvirtualization/nex/internal/protocol"
 	"github.com/nexvirtualization/nex/internal/vmhost"
 )
+
+func restoreUsesNetwork(run protocol.BackupRun, networkID string) bool {
+	if !restoreBackupCommand(run.Kind) || backupRunSettled(run.Status) || len(run.AdmittedSpec) == 0 {
+		return false
+	}
+	var spec protocol.VMCreateSpec
+	return json.Unmarshal(run.AdmittedSpec, &spec) == nil && clusterVMUsesResource(spec, "network", networkID)
+}
+
+func restoringHosts(s *Store, membership protocol.ClusterMembership, networkID string) (map[string]bool, error) {
+	runs, err := listClusterBackupRuns(s)
+	if err != nil {
+		return nil, errors.New("cannot check which networks restores are using")
+	}
+	hosts := map[string]bool{}
+	for _, run := range runs {
+		if restoreHostCurrent(membership, run.HostID) && restoreUsesNetwork(run, networkID) {
+			hosts[run.HostID] = true
+		}
+	}
+	return hosts, nil
+}
 
 func restoreNetworkTarget(old protocol.BackupNetworkReference, choice protocol.RestoreNetworkMapping, targets []protocol.NetworkRegistration) (protocol.NetworkRegistration, string) {
 	var named, exact []protocol.NetworkRegistration
@@ -50,11 +76,13 @@ func restoreNetworkTarget(old protocol.BackupNetworkReference, choice protocol.R
 var restorePrivateAccess = privateNetworkExecutionContext
 var restoreNativeNetwork = vmhost.CheckRestoreNetwork
 
-func restoreNetworks(ctx context.Context, s *Store, engine *vmhost.ManagedEngine, captured protocol.VMCreateSpec, refs *protocol.BackupReferences, mapping protocol.RestoreNetworkMap) ([]protocol.VMNIC, []protocol.RestoreAdapter, []protocol.BackupAdvisory, error) {
-	return resolveRestoreNetworks(ctx, s, engine, captured, refs, mapping, true)
+func restoreNetworks(ctx context.Context, s *Store, engine *vmhost.ManagedEngine, captured protocol.VMCreateSpec, refs *protocol.BackupReferences, mapping protocol.RestoreNetworkMap, current ...protocol.VMNIC) ([]protocol.VMNIC, []protocol.RestoreAdapter, []protocol.BackupAdvisory, error) {
+	return resolveRestoreNetworks(ctx, s, engine, captured, refs, mapping, true, current, "")
 }
 
-func resolveRestoreNetworks(ctx context.Context, s *Store, engine *vmhost.ManagedEngine, captured protocol.VMCreateSpec, refs *protocol.BackupReferences, mapping protocol.RestoreNetworkMap, checkPrivate bool) ([]protocol.VMNIC, []protocol.RestoreAdapter, []protocol.BackupAdvisory, error) {
+// current are adapters the restored VM already has on this host. A shared network that lost its
+// connection keeps those, as it keeps a running VM's.
+func resolveRestoreNetworks(ctx context.Context, s *Store, engine *vmhost.ManagedEngine, captured protocol.VMCreateSpec, refs *protocol.BackupReferences, mapping protocol.RestoreNetworkMap, checkPrivate bool, current []protocol.VMNIC, restoreID string) ([]protocol.VMNIC, []protocol.RestoreAdapter, []protocol.BackupAdvisory, error) {
 	var nics []protocol.VMNIC
 	var adapters []protocol.RestoreAdapter
 	var notes []protocol.BackupAdvisory
@@ -75,7 +103,7 @@ func resolveRestoreNetworks(ctx context.Context, s *Store, engine *vmhost.Manage
 		return nil, nil, nil, err
 	}
 	targets = slices.DeleteFunc(targets, func(n protocol.NetworkRegistration) bool {
-		return n.Tombstone || n.HostID != s.State.HostID || n.ClusterID != s.State.ClusterID
+		return n.Tombstone || n.HostID != s.State.HostID || n.ClusterID != s.State.ClusterID || n.Kind == "shared" && n.Source == ""
 	})
 	counts := make(map[string]int)
 	for _, n := range targets {
@@ -93,7 +121,8 @@ func resolveRestoreNetworks(ctx context.Context, s *Store, engine *vmhost.Manage
 		}
 		choices = append(choices, protocol.RecoveryChoice{ID: n.ID, Name: label})
 	}
-	ready := map[string]bool{}
+	published := false
+	ready, failed := map[string]bool{}, map[string]string{}
 	for i, nic := range captured.NICs {
 		old := protocol.BackupNetworkReference{ID: nic.NetworkID}
 		for _, ref := range refs.Networks {
@@ -114,6 +143,15 @@ func resolveRestoreNetworks(ctx context.Context, s *Store, engine *vmhost.Manage
 				var err error
 				if target.Kind != "private" {
 					err = restoreNativeNetwork(ctx, target)
+					if err == nil && target.Kind == "shared" && !slices.ContainsFunc(current, func(nic protocol.VMNIC) bool { return nic.NetworkID == target.ID }) {
+						err = localSharedNetworkFailure(s, target)
+						if err == nil && restoreID != "" {
+							err = confirmRestoreBridge(ctx, s, target, restoreID, &published)
+						}
+						if err != nil {
+							failed[target.ID] = err.Error()
+						}
+					}
 				} else if checkPrivate {
 					probe := nic
 					probe.NetworkID = target.ID
@@ -152,7 +190,7 @@ func resolveRestoreNetworks(ctx context.Context, s *Store, engine *vmhost.Manage
 		case "skipped":
 			note.Message = "Left out as selected. Add the adapter later in VM settings."
 		case "unavailable":
-			note.Message = "The network is unavailable. Add the adapter when the network is ready."
+			note.Message = cmp.Or(failed[target.ID], "The network is unavailable.") + " Add the adapter when the network is ready."
 		case "unmatched":
 			note.Message = "No single network matches. Choose a network or add the adapter later."
 		default:
@@ -163,9 +201,52 @@ func resolveRestoreNetworks(ctx context.Context, s *Store, engine *vmhost.Manage
 	return nics, adapters, notes, nil
 }
 
+// An edit can finish before the master sees this member's restore. Check the bridge
+// again after the master has recorded the run that reserves it.
+func confirmRestoreBridge(ctx context.Context, s *Store, n protocol.NetworkRegistration, op string, published *bool) error {
+	m, err := Membership(s)
+	if err != nil {
+		return err
+	}
+	if m.MasterHostID == s.State.HostID {
+		if networkChangePending(s, n.ID) {
+			return errors.New("the network is being changed")
+		}
+		// An earlier edit could have completed since we selected the adapter.
+		latest, err := vmhost.NewManaged(filepath.Join(s.dir, vmhost.JournalDir)).AppliedNetworks()
+		if err != nil || !slices.ContainsFunc(latest, func(row protocol.NetworkRegistration) bool {
+			return row.ID == n.ID && !row.Tombstone && row.Source == n.Source
+		}) {
+			return errors.New("the shared bridge has changed")
+		}
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if !*published {
+		*published = true
+		// A previous inventory may already have delivered the reservation.
+		_ = publishClusterVMInventory(ctx, s, false, "")
+	}
+	master, err := ClusterMasterURL(s)
+	if err != nil {
+		return err
+	}
+	c, err := ClusterPeerClient(s, master)
+	if err != nil {
+		return err
+	}
+	defer c.CloseIdleConnections()
+	held, err := fetchClusterNetwork(ctx, s, c, master, n.ID, url.Values{"restore_operation_id": {op}})
+	if err != nil || held.Kind != "shared" || held.Source != n.Source {
+		return errors.New("the cluster master could not confirm the shared bridge")
+	}
+	return nil
+}
+
 // A long copy can outlive network proofs and the availability of hardware.
 // Never change the plan once the host journals the definition.
-func restoreDefinitionContext(ctx context.Context, s *Store, engine *vmhost.ManagedEngine, run *protocol.BackupRun, out *vmhost.RestoreOutputs) (context.Context, error) {
+func restoreDefinitionContext(ctx context.Context, s *Store, engine *vmhost.ManagedEngine, run *protocol.BackupRun, out *vmhost.RestoreOutputs, current []protocol.VMNIC) (context.Context, error) {
 	if _, started := engine.JournaledCommand(run.OperationID); started {
 		return privateNetworkExecutionContext(ctx, s, out.Spec)
 	}
@@ -174,7 +255,7 @@ func restoreDefinitionContext(ctx context.Context, s *Store, engine *vmhost.Mana
 	if err != nil {
 		return ctx, err
 	}
-	proved, networkNotes, err := restoredNetworkContext(ctx, s, engine, &next)
+	proved, networkNotes, err := restoredNetworkContext(ctx, s, engine, &next, current, run.OperationID)
 	if err != nil {
 		return ctx, err
 	}
@@ -185,20 +266,20 @@ func restoreDefinitionContext(ctx context.Context, s *Store, engine *vmhost.Mana
 	return proved, nil
 }
 
-func recheckRestoreNetworks(ctx context.Context, s *Store, engine *vmhost.ManagedEngine, run *protocol.BackupRun, spec *protocol.VMCreateSpec) (context.Context, error) {
-	proved, notes, err := restoredNetworkContext(ctx, s, engine, spec)
+func recheckRestoreNetworks(ctx context.Context, s *Store, engine *vmhost.ManagedEngine, run *protocol.BackupRun, spec *protocol.VMCreateSpec, current []protocol.VMNIC) (context.Context, error) {
+	proved, notes, err := restoredNetworkContext(ctx, s, engine, spec, current, run.OperationID)
 	if err != nil {
 		return ctx, err
 	}
 	return proved, saveRestoreRecheck(s, run, *spec, notes)
 }
 
-func restoredNetworkContext(ctx context.Context, s *Store, engine *vmhost.ManagedEngine, spec *protocol.VMCreateSpec) (context.Context, []protocol.BackupAdvisory, error) {
+func restoredNetworkContext(ctx context.Context, s *Store, engine *vmhost.ManagedEngine, spec *protocol.VMCreateSpec, current []protocol.VMNIC, restoreID string) (context.Context, []protocol.BackupAdvisory, error) {
 	if len(spec.NICs) == 0 {
 		return ctx, nil, nil
 	}
 	proved, privateErr := restorePrivateAccess(ctx, s, *spec)
-	nics, _, missing, err := resolveRestoreNetworks(ctx, s, engine, *spec, &protocol.BackupReferences{}, nil, privateErr != nil)
+	nics, _, missing, err := resolveRestoreNetworks(ctx, s, engine, *spec, &protocol.BackupReferences{}, nil, privateErr != nil, current, restoreID)
 	if err != nil {
 		return ctx, nil, err
 	}

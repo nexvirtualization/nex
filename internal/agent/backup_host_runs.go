@@ -278,6 +278,10 @@ func recordHostBackupRuns(s *Store, membership protocol.ClusterMembership, hostI
 			if err == nil && (backupRunSettled(existing.Status) || hostBackupRunConflicts(existing, run)) {
 				continue
 			}
+			// A delayed inventory must not release a restore's confirmed name, addresses or bridges.
+			if err == nil && restoreBackupCommand(existing.Kind) && restoreConfirmed(existing) && !backupRunSettled(run.Status) && !restoreConfirmed(run) {
+				continue
+			}
 			if err := saveClusterBackupRun(s, run); err != nil {
 				log.Printf("backup run %s reported by host %s was not recorded: %v", run.OperationID, hostID, err)
 				continue

@@ -152,7 +152,7 @@ export type ShareFolderEntry = { name: string; type: string; uid?: number; gid?:
 export type AppSecretFormat = { format: "alnum" | "hex" | "password" | "base64" | "base64url" | "uuid"; length?: number; min_length?: number; max_length?: number; bytes?: number; prefix?: string };
 export type AppField = { variable: string; label: string; kind: "storage" | "port" | "text" | "password" | "bool"; default?: string; help?: string; required?: boolean; service?: string; path?: string; generate?: AppSecretFormat };
 // A network the application can have its own address on, and the hosts it reaches.
-export type AppFormNetwork = { id: string; name: string; kind: "vlan" | "private" | "lan"; hosts: string[]; prefix?: string };
+export type AppFormNetwork = { id: string; name: string; kind: "vlan" | "shared" | "private" | "lan"; hosts: string[]; prefix?: string };
 // One service of a package as it would run ("What it runs").
 export type AppServiceInfo = { service: string; image: string; version?: string; scales?: boolean; ports?: AppPort[]; folders?: { path: string; variable?: string }[] };
 export type AppForm = {

@@ -376,18 +376,8 @@ func TestManagedSlowCommandKeepsReportingAndCancels(t *testing.T) {
 	}
 }
 
-func TestReportBoundsManagedLibvirtObservation(t *testing.T) {
-	bin := t.TempDir()
-	started := filepath.Join(bin, "virsh-started")
-	// Mark the file before sleeping so a cancelled ProbeTimeout still proves virsh started.
-	// Match both full "$*" and $3=list forms used by managedVirsh (--connect URI list ...).
-	script := "#!/bin/sh\n: > \"$NEX_TEST_VIRSH_STARTED\"\ncase \"$*\" in\n *'list --all --uuid'*|*' list --all --uuid'*) exec sleep 30 ;;\n esac\ncase \"$3\" in list) exec sleep 30 ;; esac\nexit 1\n"
-	if err := os.WriteFile(filepath.Join(bin, "virsh"), []byte(script), 0700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("NEX_TEST_VIRSH_STARTED", started)
-
+func managedReportStore(t *testing.T) (*Store, <-chan protocol.ReportRequest) {
+	t.Helper()
 	reports := make(chan protocol.ReportRequest, 1)
 	_, identity := testManagedIdentity(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req protocol.ReportRequest
@@ -400,6 +390,22 @@ func TestReportBoundsManagedLibvirtObservation(t *testing.T) {
 	}))
 	s := testStore(t)
 	s.State = identity
+	return s, reports
+}
+
+func TestReportBoundsManagedLibvirtObservation(t *testing.T) {
+	bin := t.TempDir()
+	started := filepath.Join(bin, "virsh-started")
+	// Mark the file before sleeping so a cancelled ProbeTimeout still proves virsh started.
+	// Match both full "$*" and $3=list forms used by managedVirsh (--connect URI list ...).
+	script := "#!/bin/sh\n: > \"$NEX_TEST_VIRSH_STARTED\"\ncase \"$*\" in\n *'list --all --uuid'*|*' list --all --uuid'*) exec sleep 30 ;;\n esac\ncase \"$3\" in list) exec sleep 30 ;; esac\nexit 1\n"
+	if err := os.WriteFile(filepath.Join(bin, "virsh"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("NEX_TEST_VIRSH_STARTED", started)
+
+	s, reports := managedReportStore(t)
 	vm := protocol.VMCreateSpec{
 		ID: "12345678-1234-4234-8234-123456789012", ClusterID: "cluster-1", HostID: "host-1", Name: "guest", GuestOS: "linux",
 		CPU: protocol.VMCPU{Count: 1, Model: "host-passthrough"}, Memory: protocol.VMMemory{Mode: "dedicated", SizeMiB: 512},
@@ -915,5 +921,75 @@ func TestManagedMigrationNativeLiveBoundariesRequireTLSRuntime(t *testing.T) {
 				t.Fatalf("%s accepted unavailable TLS: %v", boundary, err)
 			}
 		})
+	}
+}
+
+func TestReportMissingVMsDuringMigration(t *testing.T) {
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "virsh"), []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	s, reports := managedReportStore(t)
+	s.State.HostID, s.State.ClusterID = "master-1", "cluster-1"
+	if err := EnsureClusterMembership(s); err != nil {
+		t.Fatal(err)
+	}
+	a, b := labOwnedVM(labVMA, "master-1"), labOwnedVM(labVMB, "master-1")
+	for _, record := range []clusterVMRecord{a, b} {
+		writeAppliedClusterVMSpec(t, s, record.Spec)
+	}
+	a.PendingMigration = &clusterVMPendingMigration{OperationID: "move-a", SourceHostID: "master-1", TargetHostID: "member-1", Stage: clusterVMMigrateMigrating, Live: true}
+	b.PendingMigration = &clusterVMPendingMigration{OperationID: "move-b", SourceHostID: "master-1", TargetHostID: "member-1", Stage: clusterVMMigrateReleaseSource, Live: true}
+	b.HostID, b.Spec.HostID = "member-1", "member-1"
+	writeClusterVMRecord(t, s, a)
+	writeClusterVMRecord(t, s, b)
+	check := func(want string) {
+		t.Helper()
+		if err := report(context.Background(), s, NewMonitor(time.Second, nil), RunConfig{ProbeInterval: time.Second, ProbeTimeout: time.Second}); err != nil {
+			t.Fatal(err)
+		}
+		inv := (<-reports).Inventory
+		if len(inv.Managed.MissingVMs) != 2 {
+			t.Fatal("raw missing IDs must remain available for adoption checks")
+		}
+		for _, c := range inv.Checks {
+			if c.Name != "managed-vms" {
+				continue
+			}
+			if want == "" && c.Status == "healthy" && c.Error == "" && c.LastSuccess != nil {
+				return
+			}
+			if want != "" && c.Status == "failed" && strings.Contains(c.Error, want) && !strings.Contains(c.Error, labVMB) && c.LastSuccess == nil {
+				return
+			}
+			t.Fatalf("expected only %q missing, got %+v", want, c)
+		}
+		t.Fatal("missing managed-vms check")
+	}
+	check(labVMA) // The stage alone cannot prove a transfer ran.
+	receipt := clusterVMMigrateSourceReceipt{OperationID: "move-a", Instance: "source", Digest: strings.Repeat("a", 64)}
+	if err := saveClusterVMMigrateSource(s, labVMA, clusterVMMigrateSourceState{Results: map[string]clusterVMMigrateSourceReceipt{"move-a": receipt}}); err != nil {
+		t.Fatal(err)
+	}
+	check("")
+	a.PendingMigration = nil
+	writeClusterVMRecord(t, s, a)
+	check(labVMA) // A past transfer must not hide a later loss.
+}
+
+func TestMemberReportsMigrationDepartureOnlyOnSource(t *testing.T) {
+	l := newMigrateLab(t, "member-1", "running")
+	l.libvirt.during = func(host, step string) {
+		if step != "release" {
+			return
+		}
+		ids := []string{labVMA}
+		if len(l.member.unexpectedMissingVMs(ids)) != 0 || len(l.master.unexpectedMissingVMs(ids)) != 1 {
+			t.Error("only the source may drop the alert during handover")
+		}
+	}
+	if result := l.move("move-back", "master-1"); result.Status != "succeeded" || l.libvirt.called("member-1:release") == 0 {
+		t.Fatalf("member departure: %+v", result)
 	}
 }

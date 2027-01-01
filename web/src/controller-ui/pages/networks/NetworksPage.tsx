@@ -65,6 +65,7 @@ import {
   NetworkFormModal,
   networkHealthSummary,
   networkHostAccess,
+  networkKindColor,
   networkKindLabel,
   networkRemovalReady,
   networkRemovable,
@@ -358,7 +359,6 @@ function ScopedNetworksPage({
   const kpi = useMemo(() => {
     let healthyCount = 0;
     let attentionCount = 0;
-    let unknownCount = 0;
     let vlanBridgeCount = 0;
     let vlanCount = 0;
     let privateCount = 0;
@@ -369,7 +369,6 @@ function ScopedNetworksPage({
     for (const item of enrichedNetworks) {
       if (item.health.tone === "ok") healthyCount += 1;
       else if (item.health.tone === "warn" || item.health.tone === "bad") attentionCount += 1;
-      else if (item.health.statusKey === "unknown") unknownCount += 1;
 
       if (item.network.kind === "private") {
         privateCount += 1;
@@ -391,7 +390,6 @@ function ScopedNetworksPage({
       total: enrichedNetworks.length,
       healthyCount,
       attentionCount,
-      unknownCount,
       vlanBridgeCount,
       vlanCount,
       privateCount,
@@ -451,7 +449,7 @@ function ScopedNetworksPage({
             : network.kind === "vlan"
               ? "Map uplinks"
               : "Inspect",
-        actionTab: network.kind === "vlan" || network.kind === "private" ? "hosts" : "summary",
+        actionTab: networkRemovable(network) ? "hosts" : "summary",
       });
     }
 
@@ -478,6 +476,7 @@ function ScopedNetworksPage({
         network.vlan != null ? `vlan ${network.vlan} ${network.vlan}` : "",
         network.private ? `vni ${network.private.vni} mtu ${network.private.mtu}` : "",
         ...(network.host_uplinks || []).map((u) => u.uplink),
+        ...(network.bridges || []).map((b) => b.bridge),
         ...(network.private?.bindings || []).flatMap((b) => [b.interface, b.address]),
         cluster?.name || "",
         site?.name || "",
@@ -895,7 +894,7 @@ function ScopedNetworksPage({
           >
             <Group justify="space-between" align="center" wrap="wrap" gap="xs">
               <Group gap="xs" wrap="wrap">
-                {unavailable || staleHosts.length > 0 || kpi.unknownCount > 0 ? (
+                {unavailable || staleHosts.length > 0 || kpi.healthyCount < kpi.total ? (
                   <>
                     <StatusBadge
                       status="unknown"
@@ -1214,7 +1213,7 @@ function ScopedNetworksPage({
         <EmptyOrStaleState
           variant="empty"
           title="No networks registered"
-          description="Register a cluster 802.1Q VLAN, a private VXLAN overlay, or an existing host bridge so virtual machines and applications can attach to it."
+          description="Register a cluster 802.1Q VLAN, a shared network over bridges your hosts already have, a private VXLAN overlay, or an existing host bridge so virtual machines and applications can attach to it."
           actionLabel={canManageAnyNetwork && !registerDisabledReason ? "Register network" : undefined}
           onAction={
             canManageAnyNetwork && !registerDisabledReason
@@ -1311,9 +1310,11 @@ function ScopedNetworksPage({
                           <Text size="11px" c="dimmed" ff="monospace" truncate>
                             {network.kind === "private" && network.private
                               ? `VNI ${network.private.vni || "pending"} · MTU ${network.private.mtu}`
-                              : network.uplink
-                                ? `Uplink ${network.uplink}${network.source ? ` · ${network.source}` : ""}`
-                                : network.source || "-"}
+                              : network.kind === "shared"
+                                ? network.bridges ? `On ${network.bridges.length} of ${hosts.length} ${hosts.length === 1 ? "host" : "hosts"}` : "Hosts unknown"
+                                : network.uplink
+                                  ? `Uplink ${network.uplink}${network.source ? ` · ${network.source}` : ""}`
+                                  : network.source || "-"}
                           </Text>
                         </Box>
                       </Table.Td>
@@ -1338,17 +1339,11 @@ function ScopedNetworksPage({
                           <Badge
                             size="xs"
                             variant="light"
-                            color={
-                              network.kind === "private"
-                                ? "violet"
-                                : network.kind === "vlan"
-                                  ? "nexBlue"
-                                  : "gray"
-                            }
+                            color={networkKindColor(network)}
                           >
                             {networkKindLabel(network)}
                           </Badge>
-                          {network.kind !== "vlan" && network.kind !== "private" && (
+                          {!removable && (
                             <Badge size="xs" variant="outline" color="gray">
                               Host-local
                             </Badge>
@@ -1522,9 +1517,11 @@ function ScopedNetworksPage({
                               label={health.label}
                               size="xs"
                             />
-                            <Text size="11px" c="dimmed" style={{ whiteSpace: "nowrap" }}>
-                              {health.readyCount} / {health.totalCount} ready
-                            </Text>
+                            {health.totalCount > 0 && (
+                              <Text size="11px" c="dimmed" style={{ whiteSpace: "nowrap" }}>
+                                {health.readyCount} / {health.totalCount} ready
+                              </Text>
+                            )}
                           </Group>
                           {health.error && (
                             <Text size="11px" c="red" lineClamp={1} title={health.error}>
@@ -1596,7 +1593,9 @@ function ScopedNetworksPage({
                               label={
                                 network.kind === "private"
                                   ? "Host transport mappings"
-                                  : "Edit host uplinks"
+                                  : network.kind === "shared"
+                                    ? "Hosts in this network"
+                                    : "Edit host uplinks"
                               }
                             >
                               <ActionIcon
@@ -1619,7 +1618,9 @@ function ScopedNetworksPage({
                                   ? "Host-local bridges are managed on their host"
                                   : editDisabled
                                     ? "Cluster master must be online and reporting"
-                                    : "Rename network"
+                                    : network.kind === "shared"
+                                      ? "Edit name and hosts"
+                                      : "Rename network"
                             }
                           >
                             <ActionIcon

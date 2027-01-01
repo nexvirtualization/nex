@@ -43,18 +43,19 @@ import { allows, clusterPlace, refusal } from "../../../access";
 import { statusLabel } from "../../../labels";
 import type { ShellContext } from "../../../shell-types";
 import type { Host } from "../../../types";
+import { bridgePorts, isDockerBridge } from "../../../shared-network";
 import { vmStateLabel } from "../../../vm-state";
 import {
   attachedAppsForNetwork,
   attachedVMsForNetwork,
   hostBlocker,
   hostManagedExtra,
-  isDockerBridge,
   lifecycleBlocker,
   localUplink,
   networkDiscardable,
   networkHealthSummary,
   networkHostAccess,
+  networkKindColor,
   networkKindLabel,
   networkRemovalReady,
   networkRemovable,
@@ -286,6 +287,7 @@ export function NetworkDrawer({
   }
 
   const removable = network ? networkRemovable(network) : false;
+  const rowActions = removable && network?.kind !== "shared";
   const discardable = network ? networkDiscardable(network) : false;
   const masterDown = hostBlocker(masterHost);
   const editBlocker = network
@@ -339,13 +341,7 @@ export function NetworkDrawer({
                 <Badge
                   size="xs"
                   variant="light"
-                  color={
-                    network.kind === "private"
-                      ? "violet"
-                      : network.kind === "vlan"
-                        ? "nexBlue"
-                        : "gray"
-                  }
+                  color={networkKindColor(network)}
                 >
                   {networkKindLabel(network)}
                 </Badge>
@@ -380,7 +376,7 @@ export function NetworkDrawer({
           <Group justify="space-between" align="center" wrap="wrap" gap="xs">
             <Group gap="xs" wrap="wrap">
               {removable && (
-                <Tooltip label={manageWhy || editBlocker || "Rename this cluster network"}>
+                <Tooltip label={manageWhy || editBlocker || (network.kind === "shared" ? "Edit name and hosts" : "Rename this cluster network")}>
                   <Button
                     size="xs"
                     variant="light"
@@ -389,7 +385,7 @@ export function NetworkDrawer({
                     disabled={Boolean(manageWhy || editBlocker)}
                     onClick={() => onEditNetwork(network)}
                   >
-                    Rename
+                    {network.kind === "shared" ? "Edit" : "Rename"}
                   </Button>
                 </Tooltip>
               )}
@@ -401,7 +397,7 @@ export function NetworkDrawer({
                   leftSection={<IconHosts size={14} />}
                   onClick={() => setActiveTab("hosts")}
                 >
-                  {network.kind === "private" ? "Host mappings" : "Host uplinks"}
+                  {network.kind === "private" ? "Host mappings" : network.kind === "shared" ? "Host bridges" : "Host uplinks"}
                 </Button>
               )}
             </Group>
@@ -457,7 +453,7 @@ export function NetworkDrawer({
           )}
 
           {health?.error && network.status === "succeeded" && (
-            <InlineAlert tone="error" title="Some hosts could not apply this network">
+            <InlineAlert tone="error" title="Some hosts can't use this network">
               <Text size="xs">{health.error}</Text>
             </InlineAlert>
           )}
@@ -486,7 +482,7 @@ export function NetworkDrawer({
                   </Badge>
                 }
               >
-                {network.kind === "private" ? "Host Mappings" : "Hosts & Uplinks"}
+                {network.kind === "private" ? "Host Mappings" : network.kind === "shared" ? "Host Bridges" : "Hosts & Uplinks"}
               </Tabs.Tab>
               <Tabs.Tab
                 value="workloads"
@@ -587,10 +583,12 @@ export function NetworkDrawer({
 
                     <Box>
                       <Text size="xs" c="dimmed">
-                        Bridge / Source device
+                        {network.kind === "shared" ? "Hosts included" : "Bridge / Source device"}
                       </Text>
                       <Text size="sm" fw={600} ff="monospace">
-                        {network.source || "-"}
+                        {network.kind === "shared"
+                          ? network.bridges ? `${network.bridges.length} of ${clusterHosts.length}` : "Unknown"
+                          : network.source || "-"}
                       </Text>
                     </Box>
 
@@ -608,11 +606,11 @@ export function NetworkDrawer({
                         Observed host readiness
                       </Text>
                       <Group gap="xs" mt={2}>
-                        <Text size="sm" fw={600}>
-                          {health
-                            ? `${health.readyCount} / ${health.totalCount} hosts ready`
-                            : "Unknown"}
-                        </Text>
+                        {health && health.totalCount > 0 && (
+                          <Text size="sm" fw={600}>
+                            {health.readyCount} / {health.totalCount} hosts ready
+                          </Text>
+                        )}
                         {health && (
                           <StatusBadge status={health.statusKey} label={health.label} size="xs" />
                         )}
@@ -687,7 +685,7 @@ export function NetworkDrawer({
                     variant="stale"
                     compact
                     title={`${staleClusterHosts.length} ${staleClusterHosts.length === 1 ? "host is" : "hosts are"} not reporting`}
-                    description="Uplink and transport status on hosts that are not reporting shows as Unknown until they report again."
+                    description="Hosts that are not reporting show as Unknown until they report again."
                   />
                 )}
 
@@ -719,6 +717,12 @@ export function NetworkDrawer({
                   </Text>
                 )}
 
+                {removable && network.kind === "shared" && !mappingBlocker && (
+                  <Text size="xs" c="dimmed">
+                    Each host uses a bridge it already has. Use Edit to include or leave out hosts.
+                  </Text>
+                )}
+
                 <Card className="nex-card" padding={0}>
                   <Table.ScrollContainer minWidth={560}>
                     <Table className="nex-table" verticalSpacing="sm" horizontalSpacing="md">
@@ -726,16 +730,16 @@ export function NetworkDrawer({
                         <Table.Tr>
                           <Table.Th>Host</Table.Th>
                           <Table.Th>
-                            {network.kind === "private" ? "Transport path" : "Uplink / Bridge"}
+                            {network.kind === "private" ? "Transport path" : network.kind === "shared" ? "Bridge" : "Uplink / Bridge"}
                           </Table.Th>
                           <Table.Th>Readiness</Table.Th>
-                          {removable && <Table.Th style={{ textAlign: "right" }}>Actions</Table.Th>}
+                          {rowActions && <Table.Th style={{ textAlign: "right" }}>Actions</Table.Th>}
                         </Table.Tr>
                       </Table.Thead>
                       <Table.Tbody>
                         {hostAccessRows.length === 0 ? (
                           <Table.Tr>
-                            <Table.Td colSpan={removable ? 4 : 3}>
+                            <Table.Td colSpan={rowActions ? 4 : 3}>
                               <Text size="xs" c="dimmed" ta="center" py="md">
                                 No active hosts in this cluster.
                               </Text>
@@ -759,6 +763,9 @@ export function NetworkDrawer({
                               (m) => m.host_id === host.id,
                             );
                             const vlanOptions = uplinkChoices(host);
+
+                            const sharedBridge = network.bridges?.find((b) => b.host_id === host.id)?.bridge;
+                            const sharedPorts = sharedBridge ? bridgePorts(host, sharedBridge) : [];
 
                             // Private transport data
                             const privateBinding = network.private?.bindings?.find(
@@ -851,6 +858,16 @@ export function NetworkDrawer({
                                           </Text>
                                         )}
                                       </Stack>
+                                    ) : sharedBridge ? (
+                                      <Text size="xs" ff="monospace">
+                                        {sharedBridge}
+                                        {sharedPorts.length > 0 && (
+                                          <Text span size="xs" c="dimmed">
+                                            {" "}
+                                            on {sharedPorts.join(", ")}
+                                          </Text>
+                                        )}
+                                      </Text>
                                     ) : (
                                       <Text size="xs" ff="monospace">
                                         {isMaster ? network.source || "-" : "-"}
@@ -873,7 +890,7 @@ export function NetworkDrawer({
                                     </Stack>
                                   </Table.Td>
 
-                                  {removable && (
+                                  {rowActions && (
                                     <Table.Td style={{ textAlign: "right" }}>
                                       {network.kind === "vlan" ? (
                                         isMaster ? (

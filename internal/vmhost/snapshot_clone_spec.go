@@ -40,6 +40,9 @@ func shapeCloneSpec(js []managedJournal, spec *protocol.VMCreateSpec, sourceNICs
 			continue
 		}
 		network, err := managedNetwork(js, nic.NetworkID)
+		if network.Kind == "shared" && network.Source == "" {
+			err = errors.New(network.Name + " isn't set up on this host")
+		}
 		if err != nil && networkIDs == nil {
 			continue // a network of the source's host only, which this host does not have
 		} else if err != nil {

@@ -917,3 +917,70 @@ func TestClusterUntaggedEnslavedUplinkNeverJournalsAndRetriesImmediately(t *test
 		t.Fatalf("retry journal entries: %d", count)
 	}
 }
+
+func TestSharedNetworkMigrationRefusalTakesPriority(t *testing.T) {
+	master, member := joinedPair(t)
+	a, b := master.State.HostID, member.State.HostID
+	m, err := Membership(master)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := sharedLAN(a, 1, b, "br1")
+	writeAppliedClusterNetwork(t, master, n)
+	other := sharedLAN(a, 1, b, "br2")
+	other.ID, other.Name = "shared-2", "Second LAN"
+	writeAppliedClusterNetwork(t, master, other)
+	next := protocol.VMCreateSpec{NICs: []protocol.VMNIC{{NetworkID: n.ID}, {NetworkID: other.ID}}}
+	if err := sharedNetworkAdmission(master, m, b, protocol.VMCreateSpec{}, next); err == nil || errors.Is(err, errClusterVMMigrationTargetRefused) {
+		t.Fatalf("pending checks = %v", err)
+	}
+	t.Cleanup(func() { ClearClusterNetworkAccessForTest(master) })
+	clusterNetworkMu.Lock()
+	clusterNetworkAccessFor(master)[other.ID] = map[string]protocol.ClusterNetworkAccess{
+		b: {NetworkID: other.ID, HostID: b, Generation: 1, Error: "wrong LAN", ObservedAt: time.Now()},
+	}
+	clusterNetworkMu.Unlock()
+	if err := sharedNetworkAdmission(master, m, b, protocol.VMCreateSpec{}, next); !errors.Is(err, errClusterVMMigrationTargetRefused) || !strings.Contains(err.Error(), "wrong LAN") {
+		t.Fatalf("known failure hidden during migration recheck: %v", err)
+	}
+}
+
+func TestSharedNetworkCloneRead(t *testing.T) {
+	master, member := joinedPair(t)
+	a, b := master.State.HostID, member.State.HostID
+	n := sharedLAN(a, 1, b, "br1")
+	writeAppliedClusterNetwork(t, master, n)
+	base := masterPeerURL(t, member)
+	c, err := ClusterPeerClient(member, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.CloseIdleConnections()
+	check := func(query string, want int) {
+		t.Helper()
+		resp, err := c.Get(base + clusterNetworkPath + n.ID + query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Errorf("GET %q = %d, want %d", query, resp.StatusCode, want)
+		}
+	}
+	check("", 200)
+	check("?for_clone=bad", 400)
+	check("?for_clone=admit&restore_operation_id=abc", 400)
+	check("?for_clone=define", 409)
+	check("?for_clone=admit", 409)
+	t.Cleanup(func() { ClearClusterNetworkAccessForTest(master) })
+	clusterNetworkMu.Lock()
+	clusterNetworkAccessFor(master)[n.ID] = map[string]protocol.ClusterNetworkAccess{
+		b: {NetworkID: n.ID, HostID: b, Generation: 1, Bridge: "br1", UplinkPresent: true, ObservedAt: time.Now()},
+	}
+	clusterNetworkMu.Unlock()
+	check("?for_clone=admit", 200)
+	release := holdSharedNetwork(master, n.ID)
+	check("?for_clone=admit", 409)
+	release()
+	check("?for_clone=admit", 200)
+}

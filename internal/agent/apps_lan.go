@@ -13,6 +13,7 @@ package agent
 // stopping first, and the old networks are removed once nothing uses them.
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -56,33 +57,45 @@ var appsMainPrefix = func() (netip.Prefix, bool) {
 }
 
 // appsLANNetworks lists the networks an application can be attached to, from the master's own
-// records: its cluster VLAN and private network registrations, each with the hosts it reaches, and
+// records: its cluster VLAN, private and shared network registrations, each with the hosts it reaches, and
 // the hosts' management network, which reaches every host whose management address is in the
 // master's range. Only applications already attached to the management network keep it; the
 // form does not offer it. It returns each registration by ID too; the management network has none.
 func appsLANNetworks(s *Store, membership protocol.ClusterMembership) ([]apps.LANFacts, map[string]protocol.NetworkRegistration) {
 	master := s.State.HostID
 	hosts := appsMemberHosts(membership)
-	var out []apps.LANFacts
-	if prefix, ok := appsMainPrefix(); ok {
-		main := apps.LANFacts{AppFormNetwork: protocol.AppFormNetwork{ID: protocol.AppMainLAN, Name: "Host management network", Kind: "lan", Hosts: []string{}, Prefix: prefix.String()}}
-		addresses := appsAddresses(membership)
-		for _, h := range hosts {
-			if a, err := netip.ParseAddr(addresses[h]); err == nil && prefix.Contains(a) {
-				main.Hosts = append(main.Hosts, h)
-				main.Avoid = append(main.Avoid, a.String())
-			}
-		}
-		out = append(out, main)
-	}
 	regs := map[string]protocol.NetworkRegistration{}
 	networks, _ := vmhost.NewManaged(filepath.Join(s.dir, vmhost.JournalDir)).AppliedNetworks()
+	var out []apps.LANFacts
+	prefix, known := appsMainPrefix()
+	var reserved []string
+	if known || slices.ContainsFunc(networks, func(n protocol.NetworkRegistration) bool {
+		return appsUsesManagementBridge(n.Bridges)
+	}) {
+		addresses := appsAddresses(membership)
+		reachable := []string{}
+		for _, h := range hosts {
+			if a, err := netip.ParseAddr(addresses[h]); err == nil && a.Is4() {
+				reserved = append(reserved, a.String())
+				if prefix.Contains(a) {
+					reachable = append(reachable, h)
+				}
+			}
+		}
+		if known {
+			main := protocol.AppFormNetwork{ID: protocol.AppMainLAN, Name: "Host management network", Kind: "lan", Hosts: reachable, Prefix: prefix.String()}
+			out = append(out, apps.LANFacts{AppFormNetwork: main, Management: true, Avoid: reserved})
+		}
+	}
 	slices.SortFunc(networks, func(a, b protocol.NetworkRegistration) int { return strings.Compare(a.Name, b.Name) })
 	for _, n := range networks {
 		if !protocol.IsClusterSharedNetwork(n) || n.Tombstone || n.ClusterID != membership.ClusterID {
 			continue
 		}
 		f := apps.LANFacts{AppFormNetwork: protocol.AppFormNetwork{ID: n.ID, Name: n.Name, Kind: n.Kind, Hosts: []string{}}}
+		if appsUsesManagementBridge(n.Bridges) {
+			f.Management, f.Avoid = true, reserved
+		}
 		for _, h := range hosts {
 			if appsLANBridge(&n, h, master) != "" {
 				f.Hosts = append(f.Hosts, h)
@@ -92,6 +105,48 @@ func appsLANNetworks(s *Store, membership protocol.ClusterMembership) ([]apps.LA
 		out = append(out, f)
 	}
 	return out, regs
+}
+
+func appsUsesManagementBridge(rows []protocol.HostBridge) bool {
+	return slices.ContainsFunc(rows, func(row protocol.HostBridge) bool { return row.Bridge == appsMainBridge })
+}
+
+// Adding br0 can put an existing application on the management LAN without an application edit.
+func appsManagementBridgeRefusal(m protocol.ClusterMembership, networks []protocol.NetworkRegistration, id string, changed []protocol.HostBridge) error {
+	if m.Apps == nil || !appsUsesManagementBridge(changed) {
+		return nil
+	}
+	all := appsConnectionPeers(*m.Apps)
+	joining := map[string]string{}
+	for _, app := range all {
+		if ip, _, ok := strings.Cut(appsAddressOn(app, id), "/"); ok {
+			joining[ip] = app.Settings.Name
+		}
+	}
+	if len(joining) == 0 {
+		return nil
+	}
+	addresses := appsAddresses(m)
+	for _, host := range appsMemberHosts(m) {
+		if ip := addresses[host]; joining[ip] != "" {
+			return fmt.Errorf("application %s uses %s, a host's own address on the management network", joining[ip], ip)
+		}
+	}
+	aliases := []string{protocol.AppMainLAN}
+	for _, n := range networks {
+		if n.ID != id && !n.Tombstone && n.ClusterID == m.ClusterID && appsUsesManagementBridge(n.Bridges) {
+			aliases = append(aliases, n.ID)
+		}
+	}
+	for _, app := range all {
+		for _, alias := range aliases {
+			ip, _, _ := strings.Cut(appsAddressOn(app, alias), "/")
+			if joining[ip] != "" {
+				return fmt.Errorf("application %s uses %s, already used by %s on the management network", joining[ip], ip, app.Settings.Name)
+			}
+		}
+	}
+	return nil
 }
 
 // appsLANBridge is the bridge a network has on a host, "" when it does not reach that host. A nil
@@ -105,6 +160,8 @@ func appsLANBridge(n *protocol.NetworkRegistration, host, master string) string 
 			bridge, _ := vmhost.PrivateNetworkDevices(n.ID)
 			return bridge
 		}
+	case n.Kind == "shared":
+		return protocol.LocalBridge(*n, host)
 	default:
 		if uplink := protocol.LocalUplink(*n, host, master); uplink != "" {
 			return protocol.GuestBridge(uplink, n.VLAN)
@@ -130,15 +187,34 @@ func appsMainLANProblem(settings, previous protocol.AppSettings) string {
 // appsUsedAddresses records, on each network, the addresses applications other than exceptID
 // have: fixed ones and recorded leases.
 func appsUsedAddresses(networks []apps.LANFacts, a protocol.ClusterApps, exceptID string) {
-	for i := range networks {
-		for _, app := range a.Applications {
-			if app.ID == exceptID {
-				continue
+	// Older applications and shared networks can name the same LAN by different IDs.
+	aliases := map[string]string{}
+	for _, n := range networks {
+		if n.Management {
+			aliases[n.ID] = protocol.AppMainLAN
+		}
+	}
+	used := map[string][]string{}
+	for _, app := range appsConnectionPeers(a) {
+		if app.ID == exceptID {
+			for _, lease := range app.Leases {
+				for i := range networks {
+					if networks[i].ID == lease.NetworkID {
+						networks[i].Lease = lease.Address
+					}
+				}
 			}
-			if address := appsAddressOn(app, networks[i].ID); address != "" {
-				networks[i].Used = append(networks[i].Used, address)
+			continue
+		}
+		for _, n := range app.Settings.Networks {
+			if address := appsAddressOn(app, n.NetworkID); address != "" {
+				id := cmp.Or(aliases[n.NetworkID], n.NetworkID)
+				used[id] = append(used[id], address)
 			}
 		}
+	}
+	for i, n := range networks {
+		networks[i].Used = used[cmp.Or(aliases[n.ID], n.ID)]
 	}
 }
 
@@ -374,16 +450,27 @@ func appsNetworkUser(a *protocol.ClusterApps, networkID string) string {
 	if a == nil {
 		return ""
 	}
-	all := slices.Clone(a.Applications)
-	for _, r := range a.Removals {
-		all = append(all, r.Application)
-	}
-	for _, app := range all {
+	for _, app := range appsConnectionPeers(*a) {
 		if slices.ContainsFunc(app.Settings.Networks, func(n protocol.AppNetwork) bool { return n.NetworkID == networkID }) {
 			return app.Settings.Name
 		}
 	}
 	return ""
+}
+
+// appsNetworkUserOn names an application attached to a network whose copies were last seen on host.
+// One not seen anywhere yet may be starting there.
+func appsNetworkUserOn(a *protocol.ClusterApps, networkID, host string) string {
+	if a == nil {
+		return ""
+	}
+	elsewhere := func(app protocol.Application) bool {
+		return len(app.LastHostIDs) > 0 && !app.Moving() && !slices.Contains(app.LastHostIDs, host)
+	}
+	there := *a
+	there.Applications = slices.DeleteFunc(slices.Clone(a.Applications), elsewhere)
+	there.Removals = slices.DeleteFunc(slices.Clone(a.Removals), func(r protocol.AppRemoval) bool { return elsewhere(r.Application) })
+	return appsNetworkUser(&there, networkID)
 }
 
 // appsLeaseHolder is the host that holds an application's automatic addresses: the one its copy

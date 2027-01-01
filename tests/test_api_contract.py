@@ -1502,6 +1502,11 @@ class ClusterPromotionContractTests(ClusterStructParityMixin):
 class ApplicationNetworkContractTests(ClusterStructParityMixin):
     """Additive application container-address schemas stay aligned with Core observations."""
 
+    def test_application_form_network_kinds(self):
+        schemas = json.loads((ROOT / 'docs/api/openapi.json').read_text())['components']['schemas']
+        network = self.assert_parity(schemas, 'internal/protocol/apps.go', 'AppFormNetwork', 'AppFormNetwork')
+        self.assertEqual(set(network['properties']['kind']['enum']), {'vlan', 'private', 'shared', 'lan'})
+
     def test_container_address_fields_match_go(self):
         for filename in ('openapi.json', 'peer-openapi.json'):
             schemas = json.loads((ROOT / 'docs/api' / filename).read_text())['components']['schemas']

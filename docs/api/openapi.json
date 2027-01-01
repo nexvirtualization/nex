@@ -5428,6 +5428,52 @@
                       }
                     }
                   ]
+                },
+                "examples": {
+                  "shared": {
+                    "summary": "Shared network on two hosts",
+                    "value": [
+                      {
+                        "id": "<network-id>",
+                        "cluster_id": "<cluster-id>",
+                        "host_id": "<node1-id>",
+                        "name": "LAN",
+                        "kind": "shared",
+                        "source": "br0",
+                        "operation_id": "<operation-id>",
+                        "status": "succeeded",
+                        "generation": 1,
+                        "bridges": [
+                          {
+                            "host_id": "<node1-id>",
+                            "bridge": "br0"
+                          },
+                          {
+                            "host_id": "<node2-id>",
+                            "bridge": "br0"
+                          }
+                        ],
+                        "member_access": [
+                          {
+                            "network_id": "<network-id>",
+                            "host_id": "<node1-id>",
+                            "generation": 1,
+                            "bridge": "br0",
+                            "uplink_present": true,
+                            "observed_at": "2027-01-01T00:00:00Z"
+                          },
+                          {
+                            "network_id": "<network-id>",
+                            "host_id": "<node2-id>",
+                            "generation": 1,
+                            "bridge": "br0",
+                            "uplink_present": true,
+                            "observed_at": "2027-01-01T00:00:00Z"
+                          }
+                        ]
+                      }
+                    ]
+                  }
                 }
               }
             }
@@ -5466,7 +5512,7 @@
       "post": {
         "operationId": "createNetworkRegistration",
         "summary": "Create a network",
-        "description": "Registers an existing network, a VLAN, or a private network with per-host transport bindings and optional MTU (default 1450). An optional bond is created first.",
+        "description": "Creates a VLAN, private or shared network, or registers an existing one. A shared network uses a bridge each listed host already has. Returns the registration and its status.",
         "security": [
           {
             "AdminSession": []
@@ -5599,6 +5645,28 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/NetworkRegistrationRequest"
+              },
+              "examples": {
+                "shared": {
+                  "summary": "Shared network over two hosts",
+                  "value": {
+                    "request_id": "create-lan-1",
+                    "cluster_id": "<cluster-id>",
+                    "host_id": "<node1-id>",
+                    "name": "LAN",
+                    "kind": "shared",
+                    "bridges": [
+                      {
+                        "host_id": "<node1-id>",
+                        "bridge": "br0"
+                      },
+                      {
+                        "host_id": "<node2-id>",
+                        "bridge": "br0"
+                      }
+                    ]
+                  }
+                }
               }
             }
           }
@@ -5612,7 +5680,7 @@
       "delete": {
         "operationId": "removeNetworkRegistration",
         "summary": "Remove a network",
-        "description": "Asks the cluster master to remove a Nex-managed VLAN or private network. Refused while any VM uses it. Poll the returned operation; the network disappears when the master reports it removed.",
+        "description": "Asks the cluster master to remove a VLAN, private or shared network. Refused while a VM uses it. Poll the returned operation; the network leaves the list once removed.",
         "tags": [
           "Client → Controller"
         ],
@@ -5655,7 +5723,7 @@
               }
             }
           },
-          "description": "Required for relayed VLAN/private removal, including failed or needs_attention private registrations. Only a failed non-private unapplied request uses the no-body local-discard branch."
+          "description": "Required for relayed VLAN, private or shared removal, including failed or needs_attention private registrations. Only a failed non-private unapplied request uses the no-body local-discard branch."
         },
         "responses": {
           "202": {
@@ -5765,7 +5833,7 @@
       "patch": {
         "operationId": "renameNetworkRegistration",
         "summary": "Update a cluster network",
-        "description": "Updates a cluster VLAN network’s name or host VLAN/bridge MTU (1280-9216, or 0 to inherit the host uplink MTU), or renames a private network. Returns HTTP 202 with the queued operation.",
+        "description": "Changes a network's name, a VLAN's MTU (1280-9216, or 0 for the uplink's) or a shared network's host bridges. Returns the queued operation.",
         "tags": [
           "Client → Controller"
         ],
@@ -5805,6 +5873,35 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/NetworkLifecycleAPIRequest"
+              },
+              "examples": {
+                "bridges": {
+                  "summary": "Change a shared network's hosts",
+                  "value": {
+                    "request_id": "edit-lan-1",
+                    "cluster_id": "<cluster-id>",
+                    "expected_generation": 1,
+                    "bridges": [
+                      {
+                        "host_id": "<node1-id>",
+                        "bridge": "br0"
+                      },
+                      {
+                        "host_id": "<node2-id>",
+                        "bridge": "br0"
+                      }
+                    ]
+                  }
+                },
+                "name": {
+                  "summary": "Rename only",
+                  "value": {
+                    "request_id": "rename-lan-1",
+                    "cluster_id": "<cluster-id>",
+                    "expected_generation": 2,
+                    "name": "Home LAN"
+                  }
+                }
               }
             }
           }
@@ -10622,7 +10719,7 @@
                       "type": "string",
                       "maxLength": 128
                     },
-                    "description": "One entry per network adapter of the source VM, in order, naming the network the copy's adapter joins; an empty string leaves that adapter out. A private network is refused. Absent keeps every adapter's network except private ones, which are left off the copy and named in the task result. Each adapter gets a new MAC address either way. Absent also leaves out an adapter whose network the copy's host does not have. A chosen network that host does not have fails the task before any copy."
+                    "description": "One network per source adapter in order. An empty string omits that adapter. If omitted, the copy inherits available networks. Private networks and unready shared bridges are skipped when inherited and refused when selected. Each adapter gets a new MAC address."
                   }
                 }
               }
@@ -10777,7 +10874,7 @@
                       "type": "string",
                       "maxLength": 128
                     },
-                    "description": "One entry per network adapter of the source VM, in order, naming the network the copy's adapter joins; an empty string leaves that adapter out. A private network is refused. Absent keeps every adapter's network except private ones, which are left off the copy and named in the task result. Each adapter gets a new MAC address either way. Absent also leaves out an adapter whose network the copy's host does not have. A chosen network that host does not have fails the task before any copy."
+                    "description": "One network per source adapter in order. An empty string omits that adapter. If omitted, the copy inherits available networks. Private networks and unready shared bridges are skipped when inherited and refused when selected. Each adapter gets a new MAC address."
                   },
                   "host_id": {
                     "type": "string",
@@ -30956,7 +31053,7 @@
               "update",
               "map"
             ],
-            "description": "update is a rename and map sets or clears one member's uplink row; both apply to a network only."
+            "description": "update changes a name, MTU or shared network host list, and map sets or clears one member's uplink row; both apply to a network only."
           },
           "resource_id": {
             "type": "string"
@@ -31010,6 +31107,16 @@
                 "type": "null"
               }
             ]
+          },
+          "bridges": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "description": "Shared network update only: replaces the whole host list. Absent leaves it alone.",
+            "items": {
+              "$ref": "#/components/schemas/HostBridge"
+            }
           }
         },
         "required": [
@@ -33618,7 +33725,7 @@
           "failed",
           "stale"
         ],
-        "description": "Counts of the master's member_access rows for this host across cluster storage and networks. The master's own row carries no counts: member_access is the master's record about its members."
+        "description": "Counts of the master's member_access rows for this host across cluster storage and networks. The master's own row carries no counts, and a host left out of a shared network is not counted for it."
       },
       "ClusterMemberFailure": {
         "type": "object",
@@ -34667,12 +34774,13 @@
               "bridge",
               "network",
               "vlan",
-              "private"
+              "private",
+              "shared"
             ]
           },
           "source": {
             "type": "string",
-            "description": "Bridge name used by guest interfaces (derived <uplink>v<vlan> for kind vlan) or libvirt network name."
+            "description": "Bridge name used by guest interfaces (derived <uplink>v<vlan> for kind vlan) or libvirt network name. kind shared: this host's own bridge, empty on a host the network leaves out."
           },
           "operation_id": {
             "type": "string"
@@ -34697,7 +34805,7 @@
           "generation": {
             "type": "integer",
             "minimum": 0,
-            "description": "kind vlan: master-owned desired generation members reconcile against; 0 on host-local registrations."
+            "description": "kind vlan, private and shared: master-owned desired generation members reconcile against; 0 on host-local registrations."
           },
           "vlan": {
             "type": "integer",
@@ -34716,7 +34824,7 @@
               "array",
               "null"
             ],
-            "description": "kind vlan: the master's observations of each member's applied bridge; absent on host-local registrations.",
+            "description": "The master's checks per host; absent on host-local registrations. kind vlan: each member's applied bridge. kind shared: one row per host in bridges, the master included, and none for other hosts.",
             "items": {
               "$ref": "#/components/schemas/ClusterNetworkAccess"
             }
@@ -34731,9 +34839,19 @@
               "$ref": "#/components/schemas/HostUplink"
             }
           },
+          "bridges": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "description": "Every included host and its bridge on a shared network. The list can be empty after the last host is ejected.",
+            "items": {
+              "$ref": "#/components/schemas/HostBridge"
+            }
+          },
           "tombstone": {
             "type": "boolean",
-            "description": "The host durably removed this network. The row carries only id, cluster_id, host_id and the generation after the removal; name, kind, source and the rest are absent. A Controller deletes its mirror row for that host and never re-adopts the registration from an older report, and a peer list never carries one."
+            "description": "The host durably removed this network. Its ID, cluster ID, host ID and removal generation identify the deletion. Authority replicas retain kind shared for removed shared networks. The peer network list omits removed networks."
           },
           "private": {
             "anyOf": [
@@ -34784,6 +34902,29 @@
         ],
         "x-go-type": "protocol.HostUplink",
         "description": "One cluster host's uplink for a cluster VLAN."
+      },
+      "HostBridge": {
+        "type": "object",
+        "properties": {
+          "host_id": {
+            "type": "string"
+          },
+          "bridge": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}$",
+            "description": "A bridge this host already has. Nex never creates, changes or removes it."
+          }
+        },
+        "required": [
+          "host_id",
+          "bridge"
+        ],
+        "x-go-type": "protocol.HostBridge",
+        "description": "One host in a shared network and the bridge it uses.",
+        "example": {
+          "host_id": "<node1-id>",
+          "bridge": "br0"
+        }
       },
       "Media": {
         "type": "object",
@@ -35567,7 +35708,7 @@
       },
       "NetworkLifecycleAPIRequest": {
         "type": "object",
-        "description": "Generation-checked Core-owned network lifecycle request. DELETE removes, PATCH renames, PUT host-uplinks maps VLAN uplinks, and PUT host-transports maps private transport. Private and VLAN mapping fields are mutually exclusive. The master is resolved from current cluster authority; no caller-selected executing host is accepted.",
+        "description": "Generation-checked Core-owned network lifecycle request. DELETE removes, PATCH changes the name, MTU or host bridges, PUT host-uplinks maps VLAN uplinks, and PUT host-transports maps private transport. Private and VLAN mapping fields are mutually exclusive. The master is resolved from current cluster authority; no caller-selected executing host is accepted.",
         "properties": {
           "request_id": {
             "type": "string",
@@ -35597,6 +35738,14 @@
               }
             ],
             "description": "PATCH only (kind vlan): host VLAN/bridge interface MTU. 0 resets to default (1500); otherwise 1280-9216."
+          },
+          "bridges": {
+            "type": "array",
+            "minItems": 1,
+            "description": "PATCH only (kind shared): replaces the whole host list. Omit it to leave the list alone; an empty list is 400. Hosts whose bridge is unchanged are not checked again.",
+            "items": {
+              "$ref": "#/components/schemas/HostBridge"
+            }
           },
           "uplink": {
             "type": "string",
@@ -35787,7 +35936,8 @@
               "bridge",
               "network",
               "vlan",
-              "private"
+              "private",
+              "shared"
             ]
           },
           "source": {
@@ -35838,6 +35988,14 @@
               "$ref": "#/components/schemas/HostUplink"
             },
             "description": "kind vlan only: the NIC each other cluster host uses, recorded as manual rows (method is set by Controller). Each NIC must appear in that host's own reported inventory (409 \"uplink <nic> has not been observed on this host\") and each host must be fresh and in the cluster; the master's own uplink is uplink. Any other kind is 400 \"host uplinks apply only to a cluster VLAN network\"."
+          },
+          "bridges": {
+            "type": "array",
+            "minItems": 1,
+            "description": "kind shared only, and required there: every host to include and the bridge it already has. One bridge per host; a bridge can be in one shared network. Any other kind is 400.",
+            "items": {
+              "$ref": "#/components/schemas/HostBridge"
+            }
           }
         },
         "required": [
@@ -35848,7 +36006,7 @@
           "kind"
         ],
         "additionalProperties": false,
-        "description": "Exactly one shape: existing bridge/libvirt network with source, VLAN with uplink and vlan, or private with explicit host transport bindings and guest MTU. Private requests omit source/uplink/VLAN and supply no VNI; Core allocates and reserves native identity. Mixed fields are 400."
+        "description": "Exactly one shape: existing bridge/libvirt network with source, VLAN with uplink and vlan, private with explicit host transport bindings and guest MTU, or shared with bridges only. Private requests omit source/uplink/VLAN and supply no VNI; Core allocates and reserves native identity. Mixed fields are 400."
       },
       "CreateVMRequest": {
         "type": "object",
@@ -38061,7 +38219,8 @@
             ],
             "items": {
               "$ref": "#/components/schemas/NetworkRegistration"
-            }
+            },
+            "description": "Includes removed shared networks with kind shared, tombstone true, id, cluster_id, host_id and generation so a master change or promotion preserves a deletion before the next member pull."
           },
           "media": {
             "type": [
@@ -42397,7 +42556,7 @@
               "type": "string",
               "maxLength": 128
             },
-            "description": "One entry per network adapter of the source VM, in order, naming the network the copy's adapter joins; an empty string leaves it out. A private network is refused. Absent keeps every adapter's network the copy's host has, except private ones; those left off are named in the task result. Each adapter gets a new MAC address either way."
+            "description": "One network per source adapter in order. An empty string omits that adapter. If omitted, the copy inherits available networks. Private networks and unready shared bridges are skipped when inherited and refused when selected. Each adapter gets a new MAC address."
           },
           "host_id": {
             "type": "string",
@@ -50304,7 +50463,8 @@
               "bridge",
               "network",
               "vlan",
-              "private"
+              "private",
+              "shared"
             ]
           },
           "tombstone": {
@@ -53093,7 +53253,7 @@
         "properties": {
           "network_id": {
             "type": "string",
-            "description": "NetworkID is a cluster VLAN or private network registration, or AppMainLAN (\"lan\")."
+            "description": "NetworkID is a cluster VLAN, private or shared network registration, or AppMainLAN (\"lan\")."
           },
           "service": {
             "type": "string"
@@ -53162,6 +53322,7 @@
             "enum": [
               "vlan",
               "private",
+              "shared",
               "lan"
             ]
           },
@@ -58026,7 +58187,7 @@
       "result": {
         "$ref": "#/components/schemas/Result"
       },
-      "semantics": "Verify existing bridge or active libvirt network without edits; for kind vlan, idempotently create bridge <uplink>v<vlan> over the 802.1Q sub-interface, persist it under /etc/network/interfaces.d and refuse uplinks or VLAN devices already used by the host configuration. Refuse, as a failed result, a bridge (shared by kind bridge and vlan) or libvirt network another non-failed registration on this host already holds. The host self-registers <port> untagged for every bridge on a physical NIC or bond through this same verification, with host-generated IDs, unless any journal entry already holds that bridge. Succeeded registrations are reported back in Inventory.managed.networks and adopted by a Controller that does not hold them (request_id adopt-network:<host>:<id>) without redelivery."
+      "semantics": "Verify existing bridge or active libvirt network without edits; for kind vlan, idempotently create bridge <uplink>v<vlan> over the 802.1Q sub-interface, persist it under /etc/network/interfaces.d and refuse uplinks or VLAN devices already used by the host configuration. For kind shared, change nothing on the host: refuse a bridge that is missing, owned by Docker, built by Nex, without a network card, bond or VLAN in it, or already in another shared network, then record the host list. Refuse, as a failed result, a bridge (shared by kind bridge and vlan) or libvirt network another non-failed registration on this host already holds. The host self-registers <port> untagged for every bridge on a physical NIC or bond through this same verification, with host-generated IDs, unless any journal entry already holds that bridge. Succeeded registrations are reported back in Inventory.managed.networks and adopted by a Controller that does not hold them (request_id adopt-network:<host>:<id>) without redelivery."
     },
     "network-remove": {
       "transport": "POST /api/v1/agent/report response.commands",
@@ -58036,7 +58197,7 @@
       "result": {
         "$ref": "#/components/schemas/Result"
       },
-      "semantics": "Remove a Core-managed cluster VLAN or private guest network; other kinds are refused. Core checks the expected generation, then refuses while any VM definition on that host references the network, running or stopped (\"network cannot be removed while used by VM <uuid>\"). On the cluster master the agent additionally refuses while any VM in any member's published inventory uses it (\"… on host <host>\"), and fails closed when membership or that inventory cannot be read or a ready member has not published at the current membership generation (\"cluster VM inventory is incomplete; wait for every member to report before removing this network\"). Teardown proves ownership from the /etc/network/interfaces.d/nex-<bridge> stanza Nex itself wrote (\"bridge <b> was not created by Nex; remove it by hand\"), refuses a bridge carrying any port but its own guest port (\"network still has attached interfaces\"), deletes the bridge, deletes <uplink>.<vlan> only when it is a VLAN device with no master that no other Nex stanza names, and removes the stanza. The uplink, the management bridge, host addresses, routes and /etc/network/interfaces are never touched. Teardown is idempotent, so an interrupted removal settles on replay and VLAN teardown has no needs_attention outcome. Success journals a tombstone: the network leaves Inventory.managed.networks as a tombstone row, the host stops rebuilding the bridge, and the Core ID can never be re-registered — re-adding the same uplink and VLAN mints a new network with a new identity, so VM NICs must be re-pointed. For private networks, failed or needs_attention registrations remain Core-owned. Resolve the retained VNI request, durably cancel only an unapplied create under the managed-engine lock, and use the existing authority/generation/dependency-fenced removal path to clean native devices and journal a tombstone. Never release or reuse the retained VNI reservation, and fence delayed registration replay. A failed or interrupted cleanup is not Controller-local discard; inspect the reported result and reconcile the same request. If no VNI request exists, after the cluster-wide dependency fence Core may record the same normal removal tombstone under the engine lock only when complete journals contain no registration/lifecycle record for the identity and no local VM or pending reference. No native command runs for an absent identity; existing records use ordinary cleanup and operation-ID reuse with different input is refused."
+      "semantics": "Remove a Core-managed cluster VLAN, private or shared guest network; other kinds are refused. For a shared network only the record goes; its bridges stay. Core checks the expected generation, then refuses while any VM definition on that host references the network, running or stopped (\"network cannot be removed while used by VM <uuid>\"). On the cluster master the agent additionally refuses while any VM in any member's published inventory uses it (\"… on host <host>\"), and fails closed when membership or that inventory cannot be read or a ready member has not published at the current membership generation (\"cluster VM inventory is incomplete; wait for every member to report before removing this network\"). Teardown proves ownership from the /etc/network/interfaces.d/nex-<bridge> stanza Nex itself wrote (\"bridge <b> was not created by Nex; remove it by hand\"), refuses a bridge carrying any port but its own guest port (\"network still has attached interfaces\"), deletes the bridge, deletes <uplink>.<vlan> only when it is a VLAN device with no master that no other Nex stanza names, and removes the stanza. The uplink, the management bridge, host addresses, routes and /etc/network/interfaces are never touched. Teardown is idempotent, so an interrupted removal settles on replay and VLAN teardown has no needs_attention outcome. Success journals a tombstone: the network leaves Inventory.managed.networks as a tombstone row, the host stops rebuilding the bridge, and the Core ID can never be re-registered — re-adding the same uplink and VLAN mints a new network with a new identity, so VM NICs must be re-pointed. For private networks, failed or needs_attention registrations remain Core-owned. Resolve the retained VNI request, durably cancel only an unapplied create under the managed-engine lock, and use the existing authority/generation/dependency-fenced removal path to clean native devices and journal a tombstone. Never release or reuse the retained VNI reservation, and fence delayed registration replay. A failed or interrupted cleanup is not Controller-local discard; inspect the reported result and reconcile the same request. If no VNI request exists, after the cluster-wide dependency fence Core may record the same normal removal tombstone under the engine lock only when complete journals contain no registration/lifecycle record for the identity and no local VM or pending reference. No native command runs for an absent identity; existing records use ordinary cleanup and operation-ID reuse with different input is refused."
     },
     "network-update": {
       "transport": "POST /api/v1/agent/report response.commands",
@@ -58046,7 +58207,7 @@
       "result": {
         "$ref": "#/components/schemas/Result"
       },
-      "semantics": "Rename a cluster VLAN guest network. The payload carries no uplink, VLAN or source, and the projection copies only the name, so a rename structurally cannot re-plumb a bridge; kind, source, uplink and VLAN are unchanged and the single native effect is one atomic rewrite of the /etc/network/interfaces.d/nex-<bridge> stanza, whose header comment carries the name. The generation becomes expected_generation + 1. A member applies the master's name one generation at a time, so a member several renames behind steps through each one and never reports a generation it did not apply; a member whose journalled source, uplink or VLAN differs reports \"cluster network <id> changed uplink or VLAN; remove and re-add it\" instead. A stale expected generation is refused with \"the network changed since it was loaded; refresh and try again\"."
+      "semantics": "Change a shared network's name or whole host list, or a cluster VLAN's name or MTU, one generation per edit. A shared edit is refused when it drops or changes the bridge of a host where a VM uses the network, and never touches a bridge. Rename a cluster VLAN guest network. The payload carries no uplink, VLAN or source, and the projection copies only the name, so a rename structurally cannot re-plumb a bridge; kind, source, uplink and VLAN are unchanged and the single native effect is one atomic rewrite of the /etc/network/interfaces.d/nex-<bridge> stanza, whose header comment carries the name. The generation becomes expected_generation + 1. A member applies the master's name one generation at a time, so a member several renames behind steps through each one and never reports a generation it did not apply; a member whose journalled source, uplink or VLAN differs reports \"cluster network <id> changed uplink or VLAN; remove and re-add it\" instead. A stale expected generation is refused with \"the network changed since it was loaded; refresh and try again\"."
     },
     "network-map": {
       "transport": "POST /api/v1/agent/report response.commands",

@@ -532,6 +532,10 @@ func (e *ManagedEngine) ReconcilePrivateNetwork(ctx context.Context, id string) 
 }
 
 func (e *ManagedEngine) RecordAbsentNetworkRemoval(ctx context.Context, command protocol.Command) error {
+	return e.recordAbsentNetworkRemoval(ctx, command, 0)
+}
+
+func (e *ManagedEngine) recordAbsentNetworkRemoval(ctx context.Context, command protocol.Command, membership uint64) error {
 	if command.Kind != "network-remove" || command.ResourceLifecycle == nil || validateManaged(command) != nil {
 		return errors.New("invalid absent network removal")
 	}
@@ -547,13 +551,36 @@ func (e *ManagedEngine) RecordAbsentNetworkRemoval(ctx context.Context, command 
 	if len(bad) != 0 {
 		return ErrManagedJournalIncomplete
 	}
-	id := command.ResourceLifecycle.ResourceID
+	v := command.ResourceLifecycle
+	id := v.ResourceID
+	var known, shared bool
 	for _, previous := range js {
-		if previous.Command.OperationID == command.OperationID && !reflect.DeepEqual(previous.Command, command) {
-			return errors.New("network removal operation ID was already used")
-		}
-		if previous.Command.Network != nil && previous.Command.Network.ID == id || previous.Command.ResourceLifecycle != nil && previous.Command.ResourceLifecycle.Resource == "network" && previous.Command.ResourceLifecycle.ResourceID == id {
+		if previous.Command.OperationID == command.OperationID {
+			if !reflect.DeepEqual(previous.Command, command) || membership != 0 && (previous.Result.Status != "succeeded" || previous.EjectCleanup != nil) {
+				return errors.New("network removal operation ID was already used")
+			}
 			return nil
+		}
+		if n := previous.Command.Network; n != nil && n.ID == id {
+			known = true
+			shared = shared || n.Kind == "shared" && n.ClusterID == v.ClusterID && n.HostID == v.HostID && previous.Result.Status == "succeeded"
+		}
+		if other := previous.Command.ResourceLifecycle; other != nil && other.Resource == "network" && other.ResourceID == id {
+			known = true
+		}
+	}
+	if known {
+		if membership == 0 {
+			return nil
+		}
+		// Only a previous eject may have removed this copy while leaving the
+		// registration live on the master. Its reapply grant ends with the deletion.
+		if !shared {
+			return errors.New("the removed network is not a shared network on this host")
+		}
+		registration := protocol.Command{Network: &protocol.NetworkRegistration{ID: id, ClusterID: v.ClusterID, HostID: v.HostID, Generation: v.ExpectedGeneration}}
+		if _, err := eligibleEjectCleanup(js, registration, v.ClusterID, v.HostID, membership); err != nil {
+			return err
 		}
 	}
 	if len(networkDependencies(js, id)) != 0 || len(privateMapDependencies(js, id)) != 0 {

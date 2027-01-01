@@ -53,6 +53,8 @@ type RestoreOutputs struct {
 	Disks []string
 	NVRAM string
 	TPM   string
+	// CloneBridges pins the shared bridge for each network until the domain XML is journalled.
+	CloneBridges map[string]string
 }
 
 // restoreTag names a restore's outputs: r and eight hex digits of the operation ID's digest, so
@@ -635,6 +637,9 @@ func (e *ManagedEngine) RestoreDefine(ctx context.Context, operationID string, o
 	for i, nic := range spec.NICs {
 		if nets[i], err = managedNetwork(js, nic.NetworkID); err != nil {
 			return err
+		}
+		if bridge := out.CloneBridges[nic.NetworkID]; bridge != "" && nets[i].Source != bridge {
+			return errors.New("the shared bridge changed during the copy")
 		}
 		if err = verifyNetwork(ctx, nets[i]); err != nil {
 			return err

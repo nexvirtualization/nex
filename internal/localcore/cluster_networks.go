@@ -3,9 +3,13 @@ package localcore
 
 import (
 	"bytes"
+	"cmp"
+	"context"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nexvirtualization/nex/internal/agent"
@@ -38,6 +42,7 @@ type createClusterNetworkRequest struct {
 	MTU         int                      `json:"mtu,omitempty"`
 	HostUplinks []protocol.HostUplink    `json:"host_uplinks,omitempty"`
 	Private     *protocol.PrivateNetwork `json:"private,omitempty"`
+	Bridges     []protocol.HostBridge    `json:"bridges,omitempty"`
 	Bond        *protocol.Bond           `json:"bond,omitempty"`
 	Path        string                   `json:"path,omitempty"`
 	Source      string                   `json:"source,omitempty"`
@@ -50,6 +55,7 @@ type networkLifecycleRequest struct {
 	Name               string                   `json:"name,omitempty"`
 	MTU                *int                     `json:"mtu,omitempty"`
 	Uplink             string                   `json:"uplink,omitempty"`
+	Bridges            []protocol.HostBridge    `json:"bridges,omitempty"`
 	PrivateBinding     *protocol.PrivateBinding `json:"private_binding,omitempty"`
 }
 
@@ -82,6 +88,48 @@ func activeClusterMember(membership protocol.ClusterMembership, hostID string) (
 		}
 	}
 	return protocol.ClusterMember{}, false
+}
+
+// sharedBridgesRefusal says why a shared network cannot use one of rows now, "" when it can: each
+// needs a ready host that reports the bridge with a network card in it.
+func (s *Service) sharedBridgesRefusal(ctx context.Context, a *runningAgent, membership protocol.ClusterMembership, rows []protocol.HostBridge) string {
+	// Leave time to submit the command within the handler's 45-second write deadline.
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	var checks sync.WaitGroup
+	slots := make(chan struct{}, 4)
+	refusals := make([]string, len(rows))
+	for i, row := range rows {
+		if ctx.Err() != nil {
+			break
+		}
+		member, _ := activeClusterMember(membership, row.HostID)
+		name := cmp.Or(member.Hostname, row.HostID)
+		if member.Status != "ready" {
+			refusals[i] = name + " isn't a ready member of this cluster"
+			break
+		}
+		slots <- struct{}{}
+		checks.Go(func() {
+			defer func() { <-slots }()
+			nics, err := agent.HostObservedNICs(ctx, a.store, row.HostID)
+			if err != nil {
+				refusals[i] = name + "'s network card list is unavailable; try again once it answers"
+			} else if err := protocol.BridgeObserved(nics, name, row.Bridge); err != nil {
+				refusals[i] = err.Error()
+			}
+		})
+	}
+	checks.Wait()
+	for _, why := range refusals {
+		if why != "" {
+			return why
+		}
+	}
+	if ctx.Err() != nil {
+		return "The network check did not finish. Try again."
+	}
+	return ""
 }
 
 func (s *Service) listClusterNetworks(w http.ResponseWriter, r *http.Request) {
@@ -164,6 +212,11 @@ func (s *Service) createClusterNetwork(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.ClusterID != membership.ClusterID {
 		fail(w, http.StatusConflict, "cluster_id does not match this cluster")
+		return
+	}
+
+	if body.Bridges != nil && body.Kind != "shared" {
+		fail(w, http.StatusBadRequest, "host bridges apply only to a shared network")
 		return
 	}
 
@@ -324,6 +377,55 @@ func (s *Service) createClusterNetwork(w http.ResponseWriter, r *http.Request) {
 				fail(w, http.StatusConflict, "private network transport host is not a ready member of this cluster")
 				return
 			}
+		}
+		s.submitClusterCommand(w, r, cmd)
+		return
+	}
+
+	if body.Kind == "shared" {
+		master := membership.MasterHostID
+		reg := protocol.NetworkRegistration{
+			ID:          derivedResourceID("network", membership.ClusterID+"\x00"+body.RequestID),
+			ClusterID:   membership.ClusterID,
+			HostID:      master,
+			Name:        body.Name,
+			Kind:        "shared",
+			Uplink:      body.Uplink,
+			VLAN:        body.VLAN,
+			MTU:         body.MTU,
+			HostUplinks: body.HostUplinks,
+			Private:     body.Private,
+			Bridges:     body.Bridges,
+			Generation:  1,
+			OperationID: body.RequestID,
+			Status:      "queued",
+		}
+		reg.Source = protocol.LocalBridge(reg, master)
+		if body.Path != "" || body.Source != "" {
+			fail(w, http.StatusBadRequest, "a shared network carries only a name and its host bridges")
+			return
+		}
+		if err := protocol.ValidateSharedNetwork(reg); err != nil {
+			fail(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		cmd := protocol.Command{
+			OperationID: body.RequestID,
+			Kind:        "network-register",
+			Network:     &reg,
+		}
+		if s.clusterCommandKnown(r.Context(), body.RequestID) {
+			s.submitClusterCommand(w, r, cmd)
+			return
+		}
+		if _, ready := readyClusterMember(membership, body.HostID); !ready {
+			fail(w, http.StatusConflict, "selected host is not a ready member of this cluster")
+			return
+		}
+		extendDeadlines(w, 0, 45*time.Second)
+		if refusal := s.sharedBridgesRefusal(r.Context(), a, membership, reg.Bridges); refusal != "" {
+			fail(w, http.StatusConflict, refusal)
+			return
 		}
 		s.submitClusterCommand(w, r, cmd)
 		return
@@ -534,6 +636,7 @@ func (s *Service) clusterNetworkLifecycle(w http.ResponseWriter, r *http.Request
 		MTU:                body.MTU,
 		HostUplink:         mapped,
 		PrivateBinding:     transport,
+		Bridges:            body.Bridges,
 	}
 	if err := protocol.ValidateResourceLifecycle(v); err != nil {
 		fail(w, http.StatusBadRequest, err.Error())
@@ -563,17 +666,34 @@ func (s *Service) clusterNetworkLifecycle(w http.ResponseWriter, r *http.Request
 		fail(w, http.StatusConflict, "only Core-managed cluster networks support this operation")
 		return
 	}
+	if body.Bridges != nil && current.Kind != "shared" {
+		fail(w, http.StatusBadRequest, "host bridges apply only to a shared network")
+		return
+	}
+	if current.Kind == "shared" && action == "map" {
+		fail(w, http.StatusBadRequest, "a shared network has no uplinks or transports; edit the network to change its bridges")
+		return
+	}
 	if (transport != nil && current.Kind != "private") || (mapped != nil && current.Kind == "private") {
 		fail(w, http.StatusBadRequest, "private networks use typed transport mappings; VLAN networks use uplink mappings")
 		return
 	}
-	if action == "update" && current.Kind == "private" && body.MTU != nil {
+	if action == "update" && current.Kind != "vlan" && body.MTU != nil {
 		fail(w, http.StatusBadRequest, "MTU updates apply only to cluster VLAN networks")
 		return
 	}
 	if protocol.NetworkGeneration(current) != body.ExpectedGeneration {
 		fail(w, http.StatusConflict, "the network changed since it was loaded; refresh and try again")
 		return
+	}
+	if body.Bridges != nil {
+		// A host whose bridge stays as it is may be off while the others change.
+		changed := slices.DeleteFunc(slices.Clone(body.Bridges), func(row protocol.HostBridge) bool { return slices.Contains(current.Bridges, row) })
+		extendDeadlines(w, 0, 45*time.Second)
+		if refusal := s.sharedBridgesRefusal(r.Context(), a, membership, changed); refusal != "" {
+			fail(w, http.StatusConflict, refusal)
+			return
+		}
 	}
 	if transport != nil {
 		if _, ready := readyClusterMember(membership, transport.HostID); !ready {

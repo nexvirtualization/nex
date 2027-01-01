@@ -191,6 +191,7 @@ import {
   staleNote,
   diskMigrating,
   transitionalState,
+  vmAddressReason,
   vmStateLabel,
 } from "../../../vm-state";
 import {
@@ -1327,18 +1328,12 @@ function SummaryTab({
         />
         <DetailRow
           label="Guest agent"
-          value={
-            <StatusBadge
-              size="xs"
-              status={vmKnown ? vm.guest?.agent || "disconnected" : "unknown"}
-              label={vmKnown ? statusLabel(vm.guest?.agent || "not connected") : "Unknown"}
-            />
-          }
+          value={<StatusBadge size="xs" status={(vmKnown && vm.guest?.agent) || "unknown"} />}
         />
         <DetailRow
           label="Guest IP addresses"
-          value={guestIPs.length ? guestIPs.join(", ") : "-"}
-          mono
+          value={guestIPs.length ? guestIPs.join(", ") : vmAddressReason(vm, vmKnown)}
+          mono={guestIPs.length > 0}
         />
         <DetailRow
           label="Protection & autostart"
@@ -2004,8 +1999,12 @@ function HardwareEditorBody({
   );
   const usbInventory = hwReport?.usb && !hwReport.usb.unavailable ? hwReport.usb.devices ?? [] : [];
 
+  const missingNetwork = draft.nics.findIndex(nic =>
+    !spec.nics?.some(saved => saved.id === nic.id && saved.network_id === nic.network_id) &&
+    !hostNetworks.some(n => n.id === nic.network_id));
   const validationIssue =
-    vmNameIssue(draft.name) || cpuIssue || topoIssue || diskIssue || macIssue || fwIssue;
+    vmNameIssue(draft.name) || cpuIssue || topoIssue || diskIssue || macIssue || fwIssue ||
+    (missingNetwork >= 0 ? `Select an available network for Interface ${missingNetwork + 1}, or remove it.` : "");
 
   const handleSave = async (e: FormEvent) => {
     e.preventDefault();
@@ -2023,15 +2022,16 @@ function HardwareEditorBody({
     const key = JSON.stringify(payload);
     requestRef.current[key] ??= crypto.randomUUID();
     try {
-      await apiRef.current(`vms/${encodeURIComponent(vm.id)}`, "PUT", {
-        ...payload,
-        request_id: requestRef.current[key],
-      });
-      delete requestRef.current[key];
-      onNotify(
-        `Hardware changes for ${vm.name} requested.`,
-        { tone: "success" },
+      const { operation } = await apiRef.current<{ operation: Operation }>(
+        `vms/${encodeURIComponent(vm.id)}`, "PUT",
+        { ...payload, request_id: requestRef.current[key] },
       );
+      delete requestRef.current[key];
+      onNotify(`Applying hardware changes to ${vm.name}…`, {
+        tone: "info",
+        operationID: operation.id,
+        done: `Hardware changes applied to ${nextDraft.name}.`,
+      });
       await reload().catch(() => {});
     } catch (err) {
       const code = (err as { status?: number })?.status;
@@ -2776,7 +2776,7 @@ function HardwareEditorBody({
                         }))
                       }
                       data={data.networks
-                        .filter((x) => networkUsable(x, vm.host_id, hosts) || x.id === nic.network_id)
+                        .filter((x) => hostNetworks.includes(x) || spec.nics?.some(saved => saved.id === nic.id && saved.network_id === x.id))
                         .map((x) => ({ value: x.id, label: `${x.name} · ${describeNetwork(x)}` }))}
                     />
                     <Select

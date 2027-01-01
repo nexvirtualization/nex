@@ -326,7 +326,7 @@ func driveRestoreAsNew(ctx context.Context, store *Store, cmd protocol.Command, 
 		req.NewVMID = run.NewVMID
 		base := cmp.Or(req.NewVMName, captured.Name)
 		if placed != nil && !confirmed {
-			if _, err := recheckRestoreNetworks(ctx, store, engine, &run, placed); err != nil {
+			if _, err := recheckRestoreNetworks(ctx, store, engine, &run, placed, nil); err != nil {
 				return settleRestoreRun(store, run, "needs_attention", err.Error())
 			}
 		}
@@ -412,7 +412,7 @@ func driveRestoreAsNew(ctx context.Context, store *Store, cmd protocol.Command, 
 		} else if out, err = restorePlan(engine, cmd.OperationID, admitted); err != nil {
 			return settleRestoreRun(store, run, "needs_attention", err.Error())
 		}
-		ctx, err = restoreDefinitionContext(ctx, store, engine, &run, &out)
+		ctx, err = restoreDefinitionContext(ctx, store, engine, &run, &out, nil)
 		if err != nil {
 			return settleRestoreRun(store, run, "needs_attention", err.Error())
 		}

@@ -22416,7 +22416,7 @@
               "type": "string",
               "maxLength": 128
             },
-            "description": "As on the Controller clone route: one network per source adapter, or an empty string to leave it out."
+            "description": "One network per source adapter in order. An empty string omits that adapter. If omitted, the copy inherits available networks. Private networks and unready shared bridges are skipped when inherited and refused when selected. Each adapter gets a new MAC address."
           },
           "host_id": {
             "type": "string",
@@ -26615,12 +26615,13 @@
               "bridge",
               "network",
               "vlan",
-              "private"
+              "private",
+              "shared"
             ]
           },
           "source": {
             "type": "string",
-            "description": "Bridge name used by guest interfaces (derived <uplink>v<vlan> for kind vlan) or libvirt network name."
+            "description": "Bridge name used by guest interfaces (derived <uplink>v<vlan> for kind vlan) or libvirt network name. kind shared: this host's own bridge, empty on a host the network leaves out."
           },
           "operation_id": {
             "type": "string"
@@ -26645,7 +26646,7 @@
           "generation": {
             "type": "integer",
             "minimum": 0,
-            "description": "kind vlan: master-owned desired generation members reconcile against; 0 on host-local registrations."
+            "description": "kind vlan, private and shared: master-owned desired generation members reconcile against; 0 on host-local registrations."
           },
           "vlan": {
             "type": "integer",
@@ -26664,7 +26665,7 @@
               "array",
               "null"
             ],
-            "description": "kind vlan: the master's observations of each member's applied bridge; absent on host-local registrations.",
+            "description": "The master's checks per host; absent on host-local registrations. kind vlan: each member's applied bridge. kind shared: one row per host in bridges, the master included, and none for other hosts.",
             "items": {
               "$ref": "#/components/schemas/ClusterNetworkAccess"
             }
@@ -26679,9 +26680,19 @@
               "$ref": "#/components/schemas/HostUplink"
             }
           },
+          "bridges": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "description": "Every included host and its bridge on a shared network. The list can be empty after the last host is ejected.",
+            "items": {
+              "$ref": "#/components/schemas/HostBridge"
+            }
+          },
           "tombstone": {
             "type": "boolean",
-            "description": "The host durably removed this network. The row carries only id, cluster_id, host_id and the generation after the removal; name, kind, source and the rest are absent. A Controller deletes its mirror row for that host and never re-adopts the registration from an older report, and a peer list never carries one."
+            "description": "The host durably removed this network. Its ID, cluster ID, host ID and removal generation identify the deletion. Authority replicas retain kind shared for removed shared networks. The peer network list omits removed networks."
           },
           "private": {
             "anyOf": [
@@ -26833,6 +26844,29 @@
         ],
         "x-go-type": "protocol.HostUplink",
         "description": "One cluster host's uplink for a cluster VLAN."
+      },
+      "HostBridge": {
+        "type": "object",
+        "properties": {
+          "host_id": {
+            "type": "string"
+          },
+          "bridge": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}$",
+            "description": "A bridge this host already has. Nex never creates, changes or removes it."
+          }
+        },
+        "required": [
+          "host_id",
+          "bridge"
+        ],
+        "x-go-type": "protocol.HostBridge",
+        "description": "One host in a shared network and the bridge it uses.",
+        "example": {
+          "host_id": "<node1-id>",
+          "bridge": "br0"
+        }
       },
       "PrivateNetwork": {
         "type": "object",

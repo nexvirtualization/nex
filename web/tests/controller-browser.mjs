@@ -95,7 +95,7 @@ import { ControllerConsole } from ${rel("controller-ui/ControllerConsole.tsx")};
 import { AppFilesPanel } from ${rel("controller-ui/pages/apps/AppInspectorDrawer.tsx")};
 import { AppInstallModal } from ${rel("controller-ui/pages/apps/AppInstallModal.tsx")};
 import { BackupPolicyModal } from ${rel("controller-ui/pages/backups/PolicyModal.tsx")};
-import { CreateVMModal } from ${rel("controller-ui/pages/vms/VMModals.tsx")};
+import { CloneSnapshotModal, CreateVMModal } from ${rel("controller-ui/pages/vms/VMModals.tsx")};
 import { watchHashRoute } from ${rel("app-files-model.ts")};
 import { canonicalControllerPath } from ${rel("controller-ui/routes.ts")};
 import { OverviewPage } from ${rel("controller-ui/pages/OverviewPage.tsx")};
@@ -108,7 +108,7 @@ import { buildHostsFixture, type HostsCase } from ${JSON.stringify(path.join(__d
 import type { ShellContext } from ${rel("shell-types.ts")};
 import type { Data, Session } from ${rel("types.ts")};
 
-type Scenario = "overview" | "scoped" | "loading" | "empty" | "expired" | "stale" | "confirm" | "login" | "routing" | "move-recovery" | "move-preview" | "app-files" | "workloads" | "workloads-scoped" | "workloads-3host" | "workloads-scale" | "vm-disks" | "compose-preview" | "policy-editor" | "hosts";
+type Scenario = "overview" | "scoped" | "loading" | "empty" | "expired" | "stale" | "confirm" | "login" | "routing" | "move-recovery" | "move-preview" | "app-files" | "workloads" | "workloads-scoped" | "workloads-3host" | "workloads-scale" | "vm-disks" | "compose-preview" | "policy-editor" | "hosts" | "shared-network";
 
 const nowIso = (minsAgo: number) => new Date(Date.now() - minsAgo * 60_000).toISOString();
 
@@ -156,6 +156,39 @@ function makeData(mode: Scenario, diskRevision = 0): Data {
       media: [],
       vms: fx.vms,
     } as unknown as Data;
+  }
+
+  if (mode === "shared-network") {
+    const params = new URLSearchParams(location.search);
+    if (params.has("clone") || params.has("expires")) {
+      const data = makeData("vm-disks", 2);
+      const host_id = params.has("clone") ? "h-1" : "h-2";
+      const observed_at = new Date(Date.now() - 57_000).toISOString();
+      data.networks.unshift({
+        id: "lan", name: "LAN", cluster_id: "c-1", host_id: "h-1", kind: "shared", status: "succeeded", generation: 1,
+        bridges: [{ host_id, bridge: "br0" }],
+        member_access: [{ network_id: "lan", host_id, generation: 1, bridge: "br0", observed_at,
+          uplink_present: true, error: params.has("clone") ? "No link" : "" }],
+      });
+      data.vms[1].spec.nics = [{ network_id: "lan" }, { network_id: "net-1" }];
+      return data;
+    }
+    const base = makeData("workloads");
+    const nic = (name: string, kind: string, extra = {}) => ({ name, kind, mac: "", addresses: [], state: "up", ...extra });
+    const hosts = Array.from({ length: 24 }, (_, i) => ({
+      ...base.hosts[0], id: "h-" + (i + 1), hostname: "node" + (i + 1), connection: i === 3 ? "stale" : "fresh",
+      inventory: { ...base.hosts[0].inventory, nics: [
+        nic("eno1", "physical", { master: "br0" }), nic("br0", "bridge", { addresses: ["192.0.2." + (i + 10) + "/24"] }),
+        ...(i === 1 ? [nic("eno2", "physical", { master: "br1" }), nic("br1", "bridge")] : []),
+      ] },
+    }));
+    if (params.has("inventoryOnly")) {
+      return { ...base, hosts, networks: [{ id: "net-lan", name: "LAN", cluster_id: "c-1", host_id: "h-1", kind: "shared", status: "succeeded" }] } as Data;
+    }
+    return { ...base, hosts, networks: [{
+      id: "net-lan", name: "LAN", cluster_id: "c-1", host_id: "h-1", kind: "shared", status: "succeeded", source: "br1", generation: 4,
+      bridges: [{ host_id: "h-2", bridge: "br1" }, { host_id: "h-4", bridge: "br0" }], member_access: [],
+    }] } as unknown as Data;
   }
 
   if (mode === "workloads-3host") {
@@ -449,7 +482,9 @@ function Harness() {
     }
     return makeData(scenario, diskRevision);
   }, [scenario, diskRevision, scaleFixture, hostsFixture, imageChange]);
-  const session = scenario === "scoped" || scenario === "workloads-scoped" || params.get("case") === "denied" ? scopedSession : fullSession;
+  const session = params.has("inventoryOnly")
+    ? { ...scopedSession, access: [{ scope: { global: true }, permissions: ["inventory.read"] }] }
+    : scenario === "scoped" || scenario === "workloads-scoped" || params.get("case") === "denied" ? scopedSession : fullSession;
 
   const mockApi = useCallback(async <T,>(path: string, method?: string, body?: unknown): Promise<T> => {
     const log = window as Window & { qaRequests?: string[] };
@@ -475,6 +510,12 @@ function Harness() {
         ],
         rendered: params.get("invalid") === "1" ? ${JSON.stringify(invalidCompose)} : ${JSON.stringify(composeFixtures)}[composeApp],
       } as T;
+    }
+    if (initialScenario === "shared-network" && (path.startsWith("networks") || path.endsWith("/clone")) && method) {
+      const qa = window as Window & { networkRequests?: unknown[] };
+      (qa.networkRequests ??= []).push({ path, method, body });
+      if (method === "PATCH" && qa.networkRequests.length === 1) throw new Error("Nex Core did not answer.");
+      return { id: "net-op", status: "queued" } as T;
     }
     if (initialScenario === "vm-disks" && path === "hosts?id=h-1&include=inventory") {
       return makeData("vm-disks").hosts as T;
@@ -921,7 +962,11 @@ function Harness() {
       cssVariablesResolver={nexCssVariablesResolver}
       forceColorScheme={scheme}
     >
-      {scenario === "vm-disks" && params.get("create") === "1" ? (
+      {scenario === "shared-network" && params.has("clone") ? (
+        <CloneSnapshotModal opened ctx={ctx} vm={data.vms[1]} onClose={() => {}}
+          snap={params.get("clone") === "vm" ? null : { id: "s-1", name: "Saved", created_at: nowIso(5),
+            spec_revision: params.get("clone") === "snapshot" ? 2 : params.get("clone") === "older" ? 1 : undefined }} />
+      ) : scenario === "vm-disks" && params.get("create") === "1" ? (
         <CreateVMModal opened={createOpen} onClose={() => setCreateOpen(false)} ctx={ctx} defaultClusterID="c-1" />
       ) : scenario === "policy-editor" ? (
         <PolicyEditor small={params.get("hosts") === "1"} edit={params.get("edit") === "1"} />
@@ -944,7 +989,7 @@ function Harness() {
           error=""
           onSignIn={async () => {}}
         />
-      ) : (scenario === "routing" || scenario === "move-recovery" || scenario === "move-preview" || scenario === "workloads" || scenario === "workloads-scoped" || scenario === "workloads-3host" || scenario === "workloads-scale" || scenario === "vm-disks" || scenario === "hosts") ? (
+      ) : (scenario === "routing" || scenario === "move-recovery" || scenario === "move-preview" || scenario === "workloads" || scenario === "workloads-scoped" || scenario === "workloads-3host" || scenario === "workloads-scale" || scenario === "vm-disks" || scenario === "hosts" || scenario === "shared-network") ? (
         <ControllerConsole ctx={ctx} session={session} hash={hash} permissions={[]}
           colorScheme={scheme} onToggleTheme={() => {}} onSignOut={() => {}} runningTasks={0}
           conditionsFor={() => []} onDismissCondition={() => {}} onClearConditions={() => {}}
@@ -2718,6 +2763,125 @@ async function runVMDisks(cdp, baseURL) {
   console.log("controller-browser.mjs: diskless create, last-disk detach and first-disk attach passed with simulated Core");
 }
 
+async function runSharedNetwork(cdp, baseURL) {
+  await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+  const open = async () => {
+    await cdp.send("Page.navigate", { url: "about:blank" });
+    await cdp.send("Page.navigate", { url: `${baseURL}/?scenario=shared-network#/networks?cluster=c-1` });
+  };
+  const dialog = title => `Array.from(document.querySelectorAll('[role="dialog"]')).find(d => d.textContent.startsWith(${JSON.stringify(title)}))`;
+  const within = (root, selector, text) => `Array.from(${root}?.querySelectorAll(${JSON.stringify(selector)}) ?? []).find(b => b.textContent.trim() === ${JSON.stringify(text)})`;
+  const card = name => `document.querySelector('[role="checkbox"][aria-label^=${JSON.stringify(name + ",")}]')`;
+  const cards = `document.querySelectorAll('[role="group"] [role="checkbox"]').length`;
+  const count = `document.querySelector('[role="group"] [role="status"]').textContent`;
+  const search = `document.querySelector('input[aria-label="Search host bridges"]')`;
+  const key = async (name, code, text) => {
+    await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: name, code: name, windowsVirtualKeyCode: code, ...(text ? { text } : {}) });
+    await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: name, code: name, windowsVirtualKeyCode: code });
+  };
+
+  await open();
+  const register = within("document", "button", "Register network");
+  await cdp.waitFor(`${register}?.disabled === false`, "Networks page offers Register network");
+  await cdp.eval(`${register}.click()`);
+  const create = dialog("Register network");
+  await cdp.waitFor(`Boolean(${within(create, "label", "Shared Network")})`, "Shared Network is a network type");
+  await cdp.eval(`${within(create, "label", "Shared Network")}.click()`);
+  await cdp.waitFor(`${cards} === 25`, "every host bridge is listed");
+  assert.equal(await cdp.eval(`document.querySelectorAll('[role="group"] [role="checkbox"][aria-checked="true"]').length`), 0, "nothing starts ticked");
+  assert.equal(await cdp.eval(`${card("br0 on node4")}.disabled`), true, "a silent host cannot be ticked");
+  await cdp.eval(`${create}.querySelector('input[placeholder="e.g. VLAN1"]').focus()`);
+  await cdp.send("Input.insertText", { text: "VLAN1" });
+  await cdp.eval(`${card("br0 on node1")}.click()`);
+  await cdp.eval(`${search}.focus()`);
+  await cdp.send("Input.insertText", { text: "node12" });
+  await cdp.waitFor(`${cards} === 1`, "search narrows the list");
+  assert.equal(await cdp.eval(count), "1 of 24 hosts ticked · 1 not shown");
+  await key("Enter", 13, "\r");
+  assert.equal(await cdp.eval("window.networkRequests"), undefined, "Enter in the search box does not submit");
+  await cdp.eval(`${card("br0 on node12")}.click()`);
+  await cdp.eval(`${search}.focus()`);
+  await key("Escape", 27);
+  await cdp.waitFor(`${cards} === 25`, "Escape clears the search and keeps the dialog");
+  assert.equal(await cdp.eval(count), "2 of 24 hosts ticked");
+  await cdp.eval(`${within(create, "button", "Register and check access")}.click()`);
+  await cdp.waitFor("window.networkRequests?.length === 1", "the shared network was requested");
+  const { request_id: createID, ...created } = (await cdp.eval("window.networkRequests"))[0].body;
+  assert.ok(createID);
+  assert.deepEqual(created, { name: "VLAN1", host_id: "h-1", cluster_id: "c-1", kind: "shared", bridges: [{ host_id: "h-1", bridge: "br0" }, { host_id: "h-12", bridge: "br0" }] });
+
+  // From a row click the drawer mounts after the edit dialog, which a link to the drawer does not do.
+  await open();
+  const row = within("document", "button", "LAN");
+  await cdp.waitFor(`Boolean(${row})`, "the shared network is listed");
+  await cdp.eval(`${row}.click()`);
+  const drawerEdit = within(dialog("LAN"), "button", "Edit");
+  await cdp.waitFor(`${drawerEdit}?.disabled === false`, "the drawer offers Edit");
+  await cdp.eval(`${drawerEdit}.click()`);
+  const edit = dialog("Edit network");
+  await cdp.waitFor(`Boolean(${edit}) && getComputedStyle(${edit}).opacity === "1"`, "Edit network opened");
+  assert.equal(await cdp.eval(`(() => { const d = ${edit}, r = d.getBoundingClientRect(); return d.contains(document.elementFromPoint(r.right - 40, r.top + r.height / 2)); })()`), true, "Edit network opens above the drawer");
+  const silent = card("br0 on node4");
+  assert.match(await cdp.eval(`${silent}.getAttribute("aria-label")`), /Host is not reporting/);
+  for (const ticked of ["false", "true"]) {
+    await cdp.eval(`${silent}.click()`);
+    await cdp.waitFor(`${silent}?.getAttribute("aria-checked") === "${ticked}" && !${silent}.disabled`, "a silent host can be left out and put back");
+  }
+  await cdp.eval(`${card("br0 on node2")}.click()`);
+  const save = within(edit, "button", "Save");
+  await cdp.waitFor(`${save}?.disabled === false`, "a swapped bridge can be saved");
+  await cdp.eval(`${save}.click()`);
+  await cdp.waitFor(`${edit}.textContent.includes("Nex Core did not answer.")`, "a failed save keeps the form");
+  await cdp.waitFor(`${save}?.disabled === false`, "the same change can be sent again");
+  await cdp.eval(`${save}.click()`);
+  await cdp.waitFor("window.networkRequests.length === 2", "the change was sent again");
+  const [first, second] = await cdp.eval("window.networkRequests");
+  assert.deepEqual(second, first, "a retry repeats the same request");
+  const { request_id: editID, ...changes } = first.body;
+  assert.ok(editID);
+  assert.deepEqual(changes, { cluster_id: "c-1", expected_generation: 4, bridges: [{ host_id: "h-2", bridge: "br0" }, { host_id: "h-4", bridge: "br0" }] }, "the silent host keeps its bridge");
+  await cdp.send("Page.navigate", { url: baseURL + "/?scenario=shared-network&inventoryOnly#/networks?cluster=c-1" });
+  await cdp.waitFor(`Boolean(${row}) && document.body.innerText.includes("Hosts unknown")`, "summary hides the host count");
+  await cdp.eval(`${row}.click()`);
+  await cdp.waitFor(`${dialog("LAN")}?.textContent.includes("Hosts included")`, "inventory-only network summary");
+  assert.doesNotMatch(await cdp.eval("document.body.innerText"), /0 of 24|0 \/ 0 ready/);
+  await cdp.eval(`Array.from(${dialog("LAN")}.querySelectorAll('[role="tab"]')).find(tab => tab.textContent.startsWith("Host Bridges")).click()`);
+  await cdp.waitFor(`${dialog("LAN")}?.textContent.includes("Host bridge details are unavailable.")`, "hidden bridges have unknown membership");
+  assert.doesNotMatch(await cdp.eval("document.body.innerText"), /Not included|Use Edit to include/);
+  if (writeScreenshots) {
+    const shot = await cdp.send("Page.captureScreenshot", { format: "png" });
+    writeFileSync(path.join(screenshotDir, "shared-network-inventory.png"), Buffer.from(shot.data, "base64"));
+  }
+  for (const source of ["vm", "snapshot", "older", "unknown"]) {
+    await cdp.send("Page.navigate", { url: baseURL + "/?scenario=shared-network&clone=" + source });
+    const submit = within("document", "button", source === "vm" ? "Clone VM" : "Create VM");
+    await cdp.waitFor(`${submit}?.disabled === false`, "clone choices are ready");
+    const saved = source === "older" || source === "unknown";
+    if (saved) {
+      assert.doesNotMatch(await cdp.eval("document.body.innerText"), /Adapter 1/);
+      assert.match(await cdp.eval("document.body.innerText"), /snapshot's saved networks/);
+    } else {
+      assert.ok(await cdp.eval(`Array.from(document.querySelectorAll("input")).some(i => i.value.startsWith("No network"))`));
+    }
+    if (writeScreenshots && (source === "vm" || source === "older")) {
+      const shot = await cdp.send("Page.captureScreenshot", { format: "png" });
+      writeFileSync(path.join(screenshotDir, `shared-network-clone-${source}.png`), Buffer.from(shot.data, "base64"));
+    }
+    await cdp.eval(`${submit}.click()`);
+    await cdp.waitFor("window.networkRequests?.length === 1", "clone sent");
+    assert.deepEqual(await cdp.eval("window.networkRequests[0].body.network_ids"), saved ? undefined : ["", "net-1"], "Only map the adapters of a known source revision");
+  }
+  await cdp.send("Page.navigate", { url: baseURL + "/?scenario=shared-network&expires#/networks?cluster=c-1" });
+  const lan = `${row}?.closest("tr")?.textContent`;
+  await cdp.waitFor(`${lan}?.includes("Healthy")`, "a current shared network check is healthy");
+  await cdp.waitFor(`${lan}?.includes("Unknown")`, "an open network list expires a cached check without a reload");
+  if (writeScreenshots) {
+    const shot = await cdp.send("Page.captureScreenshot", { format: "png" });
+    writeFileSync(path.join(screenshotDir, "shared-network-expired.png"), Buffer.from(shot.data, "base64"));
+  }
+  console.log("controller-browser.mjs: shared network create, search, edit, retry, inventory, clone and expiry passed with simulated Core");
+}
+
 async function runComposePreview(cdp, baseURL) {
   const card = 'document.querySelector(".compose-preview")';
   const tree = `${card}?.querySelector('[role="tree"]')`;
@@ -3517,6 +3681,7 @@ async function main() {
     await runConsoleTelemetry(cdp, baseURL);
     await runHostDrawerCleanup(cdp, baseURL);
     await runVMDisks(cdp, baseURL);
+    await runSharedNetwork(cdp, baseURL);
     await runComposePreview(cdp, baseURL);
     await runPolicyEditor(cdp, baseURL);
     await runHostsPage(cdp, baseURL);

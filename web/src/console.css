@@ -9,7 +9,7 @@
 /* The screen takes the room the controls leave instead of pushing them out of the pane: its
    clamp is the size it asks for, and flex lets it grow into spare space or give space back
    when the clipboard is open or a drawer below the console is expanded. */
-.console-screen { position: relative; flex: 1 1 auto; height: clamp(240px, 50vh, 720px); min-height: min(220px, 30vh); background: var(--console-bg); overflow: hidden; }
+.console-screen { position: relative; flex: 1 1 auto; height: clamp(240px, 50vh, 720px); min-height: min(220px, 30vh); padding: 10px 4px; background: var(--console-bg); overflow: hidden; }
 .console-collapsed .console-screen { height: clamp(300px, 65vh, 850px); }
 .console-drive { display: inline-flex; align-items: center; gap: 8px; }
 .console-screen:fullscreen { height: 100vh; }

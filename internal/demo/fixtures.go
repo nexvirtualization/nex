@@ -79,7 +79,8 @@ func newFixtures(now time.Time) *fixtures {
 			hostIDs = append(hostIDs, id)
 			name := fmt.Sprintf("%s-%02d.example.test", cluster.id, hi+1)
 			mac := fmt.Sprintf("02:00:00:%02x:%02x:01", pi, hi)
-			nics := []row{{"name": "eno1", "mac": mac, "kind": "physical", "addresses": []string{fmt.Sprintf("192.0.2.%d/24", 10+pi*10+hi)}, "state": "up", "speed_mbps": 10000}, {"name": "br-workloads", "mac": mac, "kind": "bridge", "addresses": []string{}, "state": "up"}}
+			nics := []row{{"name": "eno1", "mac": mac, "kind": "physical", "addresses": []string{fmt.Sprintf("192.0.2.%d/24", 10+pi*10+hi)}, "state": "up", "speed_mbps": 10000}, {"name": "br-workloads", "mac": mac, "kind": "bridge", "addresses": []string{}, "state": "up"},
+				{"name": "eno2", "mac": fmt.Sprintf("02:00:00:%02x:%02x:02", pi, hi), "kind": "physical", "master": "br0", "addresses": []string{}, "state": "up", "speed_mbps": 10000}, {"name": "br0", "mac": fmt.Sprintf("02:00:00:%02x:%02x:02", pi, hi), "kind": "bridge", "addresses": []string{}, "state": "up"}}
 			inventory := row{"observed_at": stamp(0), "hostname": name, "cpu_model": "AMD EPYC 7313P", "cpu_count": 32, "cpu_models": []string{"EPYC-Milan", "host-model"}, "cpu_baseline": row{"model": "EPYC-Milan", "features": []row{}, "machine": "q35", "generation": 7, "member_count": cluster.hosts, "observed_at": stamp(0)}, "memory_bytes": 128 * GiB, "virtualization": []string{"kvm"}, "os_version": "Nex Core · simulated Debian 13", "agent_version": "demo", "nics": nics, "uptime_seconds": 12 * 86400, "disks": []row{{"name": "nvme0n1", "size_bytes": 2 * 1024 * GiB}, {"name": "nvme1n1", "size_bytes": 2 * 1024 * GiB}}, "checks": []row{{"name": "libvirt", "status": "healthy", "freshness": "fresh", "observed_at": stamp(0), "last_success": stamp(0)}, {"name": "cluster-storage-reconciliation", "status": "healthy", "freshness": "fresh", "observed_at": stamp(0)}}, "vms": []row{}, "managed": row{"iso_downloads": []row{}, "membership": row{"master_host_id": master}}}
 			// Fixtures are built once per process, so the sample must outlive a long-running demo.
 			inventory["current_usage"] = row{"observed_at": now, "valid_until": now.AddDate(1, 0, 0), "cpu_percent": float64(12 + hi), "memory_used_bytes": uint64(16+hi) * GiB}
@@ -135,6 +136,16 @@ func newFixtures(now time.Time) *fixtures {
 				access = append(access, row{"network_id": id, "host_id": host, "generation": 1, "bridge": bridge, "uplink_present": true, "observed_at": stamp(0)})
 			}
 			f.lists["networks"] = append(f.lists["networks"], row{"id": id, "cluster_id": cluster.id, "host_id": master, "name": label, "operation_id": "demo-network-" + id, "status": "succeeded", "kind": "vlan", "source": bridge, "uplink": "eno1", "vlan": 110 + ni, "mtu": 1500, "generation": 1, "member_access": access})
+		}
+		// One shared network, over the bridge the first two research hosts already have.
+		if cluster.id == "cluster-lab" {
+			id := cluster.id + "-network-shared"
+			bridges, access := []row{}, []row{}
+			for _, host := range hostIDs[:2] {
+				bridges = append(bridges, row{"host_id": host, "bridge": "br0"})
+				access = append(access, row{"network_id": id, "host_id": host, "generation": 1, "bridge": "br0", "uplink_present": true, "observed_at": stamp(0)})
+			}
+			f.lists["networks"] = append(f.lists["networks"], row{"id": id, "cluster_id": cluster.id, "host_id": master, "name": "Lab LAN", "operation_id": "demo-network-" + id, "status": "succeeded", "kind": "shared", "source": "br0", "generation": 1, "bridges": bridges, "member_access": access})
 		}
 		for mi, label := range []string{"Debian 13 installer.iso", "Windows Server evaluation.iso", "VirtIO guest tools.iso"} {
 			id := fmt.Sprintf("%s-media-%d", cluster.id, mi+1)

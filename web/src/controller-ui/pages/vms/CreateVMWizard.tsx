@@ -235,6 +235,7 @@ export function CreateVMModal({ opened, onClose, ctx, defaultClusterID, defaultH
     clusterName: cluster?.name || "",
     vms: clusterVMs,
     storage: resources.storage,
+    usableNetworks: usable.networks,
     host: selectedHost,
     summaryHost: summaryHost as unknown as ManagedHost | undefined,
     placement,
@@ -472,6 +473,14 @@ export function CreateVMModal({ opened, onClose, ctx, defaultClusterID, defaultH
       pick: () => { setDetails(new Set()); setDraft((d) => toggleNetwork(d, n.id)); },
     };
   });
+  // A selected network can lose its check while the wizard is open. Keep it removable.
+  for (const { network_id: id } of draft.nics) {
+    if (netOptions.some(option => option.key === id)) continue;
+    netOptions.push({
+      key: id, title: networkName(id) || id, sub: "Unavailable · select to remove", pressed: true,
+      pick: () => { setDetails(new Set()); setDraft((d) => toggleNetwork(d, id)); },
+    });
+  }
 
   const keyed = ({ cluster: clusterOptions, os: osOptions, host: hostOptions, power: presetOptions, space: sizeOptions, network: netOptions } as Partial<Record<CreateStep, Option[]>>)[at];
 

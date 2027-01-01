@@ -1521,7 +1521,7 @@ func decodeAndValidateManagedJournal(name string, b []byte, j *managedJournal) e
 	}
 	failedInitialization := j.Result.Status == "failed" && j.Stage == "validating"
 	allowCreateRevision := j.Result.Status == "succeeded" && j.Command.Kind == "vm-create"
-	if err := validateManagedCommand(j.Command, failedInitialization, allowCreateRevision); err != nil || name != j.Command.OperationID+".json" || j.Result.OperationID != j.Command.OperationID {
+	if err := validateManagedCommand(j.Command, failedInitialization, allowCreateRevision, true); err != nil || name != j.Command.OperationID+".json" || j.Result.OperationID != j.Command.OperationID {
 		return errors.New("invalid managed journal identity or command")
 	}
 	if j.PrivateRetarget != nil {
@@ -1879,7 +1879,7 @@ func validateNormalizedVMCommandAllowed(original, normalized protocol.Command, a
 	}
 	copyCommand := original
 	copyCommand.VM = &copyVM
-	if !reflect.DeepEqual(copyCommand, normalized) || validateManagedCommand(normalized, false, allowCreateRevision) != nil {
+	if !reflect.DeepEqual(copyCommand, normalized) || validateManagedCommand(normalized, false, allowCreateRevision, false) != nil {
 		return errors.New("normalized VM request changes other fields or is invalid")
 	}
 	return nil
@@ -2079,7 +2079,7 @@ func (e *ManagedEngine) EjectCleanupReapplyAvailable(c protocol.Command, cluster
 
 func (e *ManagedEngine) execute(ctx context.Context, c protocol.Command, fetch func(context.Context, string) (io.ReadCloser, error), cleanup *ejectCleanup, reapply *ejectCleanupReapply, guard func(context.Context, []managedJournal) error) (protocol.Result, error) {
 	result := protocol.Result{OperationID: c.OperationID, Status: "failed", ObservedAt: time.Now().UTC()}
-	if err := validateManaged(c); err != nil {
+	if err := validateManagedCommand(c, false, false, ctx.Value(masterNetworkKey{}) != nil); err != nil {
 		result.Error = err.Error()
 		return result, nil
 	}
@@ -2900,10 +2900,10 @@ func managedResourceID(c protocol.Command) string {
 var managedSource = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$`)
 
 func validateManaged(c protocol.Command) error {
-	return validateManagedCommand(c, false, false)
+	return validateManagedCommand(c, false, false, false)
 }
 
-func validateManagedCommand(c protocol.Command, failedInitialization, allowCreateRevision bool) error {
+func validateManagedCommand(c protocol.Command, failedInitialization, allowCreateRevision, allowEmptyBridges bool) error {
 	if !identifier.MatchString(c.OperationID) {
 		return errors.New("invalid operation ID")
 	}
@@ -2965,7 +2965,11 @@ func validateManagedCommand(c protocol.Command, failedInitialization, allowCreat
 		if c.ResourceLifecycle == nil || c.Kind != c.ResourceLifecycle.Resource+"-"+c.ResourceLifecycle.Action {
 			return errors.New("resource lifecycle payload does not match command")
 		}
-		if err := protocol.ValidateResourceLifecycle(*c.ResourceLifecycle); err != nil {
+		validate := protocol.ValidateResourceLifecycle
+		if allowEmptyBridges {
+			validate = protocol.ValidateResourceLifecycleRecord
+		}
+		if err := validate(*c.ResourceLifecycle); err != nil {
 			return err
 		}
 		id, cluster, host = c.ResourceLifecycle.ResourceID, c.ResourceLifecycle.ClusterID, c.ResourceLifecycle.HostID
@@ -2986,10 +2990,20 @@ func validateManagedCommand(c protocol.Command, failedInitialization, allowCreat
 		if n.Kind != "private" && n.Private != nil {
 			return errors.New("private configuration requires a private network")
 		}
+		if n.Kind != "shared" && n.Bridges != nil {
+			return errors.New("host bridges require a shared network")
+		}
 		if err := validateRegistrationUplinks(*n); err != nil {
 			return err
 		}
-		if n.Kind == "vlan" {
+		if n.Kind == "shared" {
+			if !allowEmptyBridges && len(n.Bridges) == 0 {
+				return protocol.ValidateHostBridges(n.Bridges)
+			}
+			if err := protocol.ValidateSharedNetwork(*n); err != nil {
+				return err
+			}
+		} else if n.Kind == "vlan" {
 			if err := protocol.ValidateVLAN(*n); err != nil {
 				return err
 			}
@@ -3885,6 +3899,12 @@ func verifyNetwork(ctx context.Context, n protocol.NetworkRegistration) error {
 	if n.Kind == "vlan" {
 		return verifyGuestBridge(n)
 	}
+	if n.Kind == "shared" {
+		if n.Source == "" {
+			return errors.New(n.Name + " isn't set up on this host. Edit the network and tick a bridge here.")
+		}
+		return CheckSharedBridge(n.Source)
+	}
 	if n.Kind == "bridge" {
 		if _, err := os.Stat(filepath.Join("/sys/class/net", n.Source, "bridge")); err != nil {
 			return errors.New("selected bridge does not exist; configure networking separately")
@@ -4263,9 +4283,10 @@ func validateRegistrationUplinks(n protocol.NetworkRegistration) error {
 }
 
 // networkProjection folds successful network events by generation: a rename advances the
-// generation and changes only the name, a map sets one host's uplink row (or, on a member's
-// own copy, its uplink and bridge), and a removal is a tombstone, so neither an older
-// registration nor a pre-rename name can reappear after Controller replacement.
+// generation and changes only the name, a shared network's edit replaces its host list, a map
+// sets one host's uplink row (or, on a member's own copy, its uplink and bridge), and a removal
+// is a tombstone, so neither an older registration nor a pre-rename name can reappear after
+// Controller replacement.
 func networkProjection(js []managedJournal) map[string]protocol.NetworkRegistration {
 	return networkProjectionShared(sharedJournalsOf(js))
 }
@@ -4303,6 +4324,10 @@ func networkProjectionShared(js []*managedJournal) map[string]protocol.NetworkRe
 				}
 				if v.MTU != nil {
 					n.MTU = *v.MTU
+				}
+				if v.Bridges != nil {
+					n.Bridges = v.Bridges
+					n.Source = protocol.LocalBridge(n, n.HostID)
 				}
 				n.Generation = v.ExpectedGeneration + 1
 				out[v.ResourceID], changed = n, true
@@ -4561,7 +4586,7 @@ func (e *ManagedEngine) networkRemovalRefusalShared(js []*managedJournal, n prot
 	if !protocol.IsClusterSharedNetwork(n) {
 		// Every host re-registers its automatic untagged networks once a minute
 		// (RegisterDefaults), so removing one would only flap.
-		return errors.New("only cluster VLAN networks can be removed")
+		return errors.New("only cluster networks can be changed or removed")
 	}
 	if deps := networkDependenciesShared(js, n.ID); len(deps) > 0 {
 		return errors.New("network cannot be removed while used by VM " + strings.Join(deps, ", "))
@@ -4574,6 +4599,9 @@ func (e *ManagedEngine) networkRemovalRefusalShared(js []*managedJournal, n prot
 			return err
 		}
 		return checkPrivateNetworkRemovable(n)
+	}
+	if n.Kind == "shared" {
+		return nil // Only the record goes; the bridge was never Nex's.
 	}
 	return checkGuestBridgeRemovable(n, e.networkDir)
 }
@@ -4855,16 +4883,22 @@ func qemuCreateArgs(path string, d protocol.VMDisk) []string {
 // itself stays a normal managed VM); interrupted creations are re-observed first (see promote);
 // VMs libvirt no longer defines are listed as missing.
 func (e *ManagedEngine) Applied(ctx context.Context) (*protocol.ManagedState, []protocol.Check) {
-	return e.applied(ctx, true)
+	return e.applied(ctx, true, nil)
 }
 
 // JournalInventory observes the host without settling interrupted commands during
 // a restore preview or a reservation.
 func (e *ManagedEngine) JournalInventory(ctx context.Context) (*protocol.ManagedState, []protocol.Check) {
-	return e.applied(ctx, false)
+	return e.applied(ctx, false, nil)
 }
 
-func (e *ManagedEngine) applied(ctx context.Context, reconcile bool) (*protocol.ManagedState, []protocol.Check) {
+// AppliedForReport lets the host account for expected migration departures in
+// the health check. Adoption and command validation still see every missing VM.
+func (e *ManagedEngine) AppliedForReport(ctx context.Context, unexpected func([]string) []string) (*protocol.ManagedState, []protocol.Check) {
+	return e.applied(ctx, true, unexpected)
+}
+
+func (e *ManagedEngine) applied(ctx context.Context, reconcile bool, unexpected func([]string) []string) (*protocol.ManagedState, []protocol.Check) {
 	out := &protocol.ManagedState{}
 	// Read and snapshot together: an entry pending on disk while its ID is in flight is
 	// executing; Execute registers the ID before the pending save and drops it after the final one.
@@ -5032,8 +5066,12 @@ func (e *ManagedEngine) applied(ctx context.Context, reconcile bool) (*protocol.
 					out.MissingVMs = append(out.MissingVMs, v.ID)
 				}
 			}
-			if len(out.MissingVMs) > 0 {
-				vms.Status, vms.Error = "failed", "VMs Core knows about are missing from libvirt: "+strings.Join(out.MissingVMs, ", ")
+			missing := out.MissingVMs
+			if len(missing) > 0 && unexpected != nil {
+				missing = unexpected(missing)
+			}
+			if len(missing) > 0 {
+				vms.Status, vms.Error = "failed", "VMs Core knows about are missing from libvirt: "+strings.Join(missing, ", ")
 			}
 		}
 	}
@@ -6365,6 +6403,10 @@ func (e *ManagedEngine) apply(ctx context.Context, j *managedJournal, js []manag
 						if err := verifyPrivateVMNetwork(ctx, network, *spec); err != nil {
 							return err
 						}
+					} else if network.Kind == "shared" {
+						if err := verifyNetwork(ctx, network); err != nil {
+							return err
+						}
 					}
 				}
 				if len(spec.Disks) > 0 {
@@ -6547,12 +6589,32 @@ func (e *ManagedEngine) apply(ctx context.Context, j *managedJournal, js []manag
 			return err
 		}
 		if !protocol.IsClusterSharedNetwork(current) {
-			return errors.New("only cluster VLAN networks can be removed")
+			return errors.New("only cluster networks can be changed or removed")
 		}
 		if protocol.NetworkGeneration(current) != v.ExpectedGeneration {
 			return errors.New("the network changed since it was loaded; refresh and try again")
 		}
 		if c.Kind == "network-update" {
+			if current.Kind == "shared" {
+				if v.MTU != nil {
+					return errors.New("a shared network uses each bridge's own MTU")
+				}
+				if v.Bridges == nil {
+					return nil
+				}
+				if err := sharedBridgeInUse(sharedJournalsOf(js), current, v.Bridges); err != nil {
+					return err
+				}
+				next := current
+				next.Bridges = v.Bridges
+				if next.Source = protocol.LocalBridge(next, next.HostID); next.Source == current.Source {
+					next.Source = "" // An edit of other hosts does not depend on this host's bridge.
+				}
+				return checkSharedNetwork(ctx, js, next)
+			}
+			if v.Bridges != nil {
+				return errors.New("only a shared network has host bridges")
+			}
 			if current.Kind == "private" {
 				if v.MTU != nil {
 					return errors.New("MTU updates apply only to cluster VLAN networks")
@@ -6632,6 +6694,9 @@ func (e *ManagedEngine) apply(ctx context.Context, j *managedJournal, js []manag
 			if current.Kind == "private" {
 				return errors.New("private networks require a private transport mapping")
 			}
+			if current.Kind == "shared" {
+				return errors.New("edit a shared network's bridges to change its hosts")
+			}
 			row := *v.HostUplink
 			if row.HostID != current.HostID {
 				// The cluster master records another host's row; nothing on this host changes.
@@ -6672,6 +6737,9 @@ func (e *ManagedEngine) apply(ctx context.Context, j *managedJournal, js []manag
 			}
 			remaining = slices.DeleteFunc(remaining, func(n protocol.NetworkRegistration) bool { return n.ID == current.ID })
 			return RemovePrivateNetwork(ctx, current, remaining, current.HostID)
+		}
+		if current.Kind == "shared" {
+			return nil
 		}
 		return removeGuestBridge(ctx, current, e.networkDir)
 	case "media-remove":
@@ -6731,6 +6799,12 @@ func (e *ManagedEngine) apply(ctx context.Context, j *managedJournal, js []manag
 				return err
 			}
 			return ApplyPrivateNetwork(ctx, *c.Network, existing, c.Network.HostID)
+		}
+		if c.Network.Kind == "shared" {
+			return checkSharedNetwork(ctx, js, *c.Network)
+		}
+		if err := sharedNetworkConflict(js, *c.Network); err != nil {
+			return err
 		}
 		if c.Network.Kind == "vlan" {
 			return ensureGuestBridge(ctx, *c.Network, e.networkDir)
@@ -8410,6 +8484,11 @@ func registrationConflict(js []managedJournal, c protocol.Command) error {
 		// journal, but the host tore the bridge down, so it must not hold the namespace
 		// against a fresh registration of the same uplink and VLAN.
 		if c.Network != nil && old.Command.Network != nil && removedNetworks[old.Command.Network.ID] {
+			continue
+		}
+		// A shared network's bridges change after it is registered, so sharedNetworkConflict
+		// compares those in use now.
+		if c.Network != nil && old.Command.Network != nil && (c.Network.Kind == "shared" || old.Command.Network.Kind == "shared") {
 			continue
 		}
 		if c.Network != nil && old.Command.Network != nil && old.Command.Network.Source == c.Network.Source && (old.Command.Network.Kind == "network") == (c.Network.Kind == "network") {
@@ -11413,7 +11492,7 @@ func (e *ManagedEngine) RegisterDefaults(ctx context.Context, cluster, host stri
 	var commands []protocol.Command
 	for _, n := range DefaultNetworks(nics) {
 		if slices.ContainsFunc(js, func(j managedJournal) bool {
-			return j.Command.Network != nil && j.Command.Network.Kind != "network" && j.Command.Network.Source == n.Source
+			return j.Command.Network != nil && j.Command.Network.Kind != "network" && j.Command.Network.Kind != "shared" && j.Command.Network.Source == n.Source
 		}) {
 			continue
 		}

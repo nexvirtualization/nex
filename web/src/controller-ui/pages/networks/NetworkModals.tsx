@@ -27,6 +27,10 @@ import { sentence, statusLabel } from "../../../labels";
 import type { ShellContext } from "../../../shell-types";
 import type { Cluster, Data, Host } from "../../../types";
 import { hostDownReason } from "../../../vm-state";
+import type { Host as ManagedHost, HostBridge } from "../../../managed";
+import { isDockerBridge, sharedAccess, sharedNetworkBody, sharedNetworkChanges } from "../../../shared-network";
+import { networkUsable } from "../../../vm-create-model";
+import { SharedBridgePicker } from "./SharedNetwork";
 
 export type Network = Data["networks"][number];
 export type VM = Data["vms"][number];
@@ -131,9 +135,9 @@ export function resourceGeneration(value?: number): number {
   return (value || 0) > 0 ? (value as number) : 1;
 }
 
-// Only Core-managed cluster networks (VLAN and private) can be renamed, mapped, or removed centrally.
+// Only Core-managed cluster networks can be renamed, mapped, or removed centrally.
 export function networkRemovable(n: Network): boolean {
-  return n.kind === "vlan" || n.kind === "private";
+  return n.kind === "vlan" || n.kind === "private" || n.kind === "shared";
 }
 
 export function networkRemovalReady(n: Network): boolean {
@@ -203,12 +207,6 @@ export function stableRequestID(
     store[scope] = { key, id: crypto.randomUUID() };
   }
   return store[scope].id;
-}
-
-// Docker-owned container bridges are never VM networks or private-network transports.
-export function isDockerBridge(name?: string): boolean {
-  const value = (name || "").trim();
-  return value === "docker0" || value === "docker_gwbridge" || value.startsWith("br-");
 }
 
 export function privateTransportValue(
@@ -324,45 +322,6 @@ export function networkMemberState(
   return a.uplink_present ? "ready" : "pending";
 }
 
-export function networkUsable(n: Network, hostID: string, hosts: Host[] = []): boolean {
-  if (n.status !== "succeeded") return false;
-  if (n.kind === "private") {
-    const master = hosts.find((h) => h.id === n.host_id);
-    const target = hosts.find((h) => h.id === hostID);
-    const membership = hostManagedExtra(master)?.membership;
-    if (
-      !master ||
-      !target ||
-      !readyHost(master) ||
-      !readyHost(target) ||
-      membership?.master_host_id !== master.id ||
-      membership.cluster_id !== n.cluster_id
-    ) {
-      return false;
-    }
-    return (
-      n.member_access?.some(
-        (a) =>
-          a.host_id === hostID &&
-          a.network_id === n.id &&
-          a.generation === n.generation &&
-          a.membership_generation === membership.generation &&
-          (a.state === "ready" || a.state === "degraded") &&
-          a.policy_verified &&
-          Boolean(a.endpoint_digest) &&
-          a.effective_mtu === n.private?.mtu,
-      ) === true
-    );
-  }
-  if (n.kind !== "vlan") return n.host_id === hostID;
-  if (n.host_id === hostID) return true;
-  return (
-    n.member_access?.some(
-      (a) => a.host_id === hostID && a.uplink_present && !a.error && Boolean(a.bridge),
-    ) === true
-  );
-}
-
 // Stale or revoked hosts always report Unknown for network readiness.
 export function networkHostAccess(
   n: Network,
@@ -391,7 +350,7 @@ export function networkHostAccess(
           access?.error || "Waiting for this host's private network paths to be checked.",
         );
       }
-      if (networkUsable(n, host.id, hosts)) {
+      if (networkUsable(n, host.id, hosts as unknown as ManagedHost[])) {
         return access.state === "degraded"
           ? row("warn", "Degraded", "degraded", `Private network · MTU ${access.effective_mtu}`)
           : row("ok", "Accessible", "ready", `Private network · MTU ${access.effective_mtu}`);
@@ -410,7 +369,11 @@ export function networkHostAccess(
             access.error || "This host's private network paths have not been checked yet.",
           );
     }
-    if (n.kind !== "vlan" && host.id !== n.host_id) {
+    if (n.kind === "shared") {
+      if (!n.bridges) return row("unknown", "Unknown", "unknown", "Host bridge details are unavailable.");
+      if (!n.bridges.some((b) => b.host_id === host.id)) return row("neutral", "Not included", "stopped");
+    }
+    if (n.kind !== "vlan" && n.kind !== "shared" && host.id !== n.host_id) {
       return row("neutral", "No access", "stopped", `Host network on ${owner}; it exists only there.`);
     }
     if (host.revoked || host.connection !== "fresh") {
@@ -421,8 +384,9 @@ export function networkHostAccess(
         "The host is not reporting, so its network state is not current.",
       );
     }
-    const a = n.kind === "vlan" ? n.member_access?.find((item) => item.host_id === host.id) : undefined;
-    if (!a && host.id === n.host_id) {
+    const a = n.kind === "shared" ? sharedAccess(n, host.id, hosts)
+      : n.kind === "vlan" ? n.member_access?.find((item) => item.host_id === host.id) : undefined;
+    if (!a && host.id === n.host_id && n.kind !== "shared") {
       return n.status === "succeeded"
         ? row("ok", "Accessible", "ready", "Confirmed by this host when the network was registered.")
         : row("unknown", "Unknown", "unknown", "The host has not confirmed this network yet.");
@@ -441,6 +405,9 @@ export function networkHostAccess(
     }
     if (!uplink && a.error?.endsWith("map an uplink")) {
       return row("warn", "Needs uplink", "needs_attention", a.error);
+    }
+    if (a.error === "awaiting member reconciliation") {
+      return row("warn", "Checking", "pending", "Waiting for a current check from this host.");
     }
     const state = networkMemberState(n, a);
     if (state === "ready") {
@@ -472,7 +439,7 @@ export function networkHealthSummary(
   unavailable = false,
 ): NetworkHealthSummary {
   const activeHosts = hosts.filter((h) => !h.revoked);
-  const lights = networkHostAccess(n, activeHosts, unavailable).filter(
+  const lights = networkHostAccess(n, n.kind === "shared" && !n.bridges ? [] : activeHosts, unavailable).filter(
     (a) => a.tone !== "neutral",
   );
   const readyCount = lights.filter((a) => a.tone === "ok").length;
@@ -535,6 +502,17 @@ export function networkHealthSummary(
       unknownCount,
     };
   }
+  if (warn.length && warn.every((a) => a.label === "Checking")) {
+    return {
+      tone: "neutral",
+      statusKey: "pending",
+      label: `Checking ${count(warn)}`,
+      error: "",
+      readyCount,
+      totalCount,
+      unknownCount,
+    };
+  }
   if (warn.length) {
     return {
       tone: "warn",
@@ -559,10 +537,15 @@ export function networkHealthSummary(
 
 export function networkKindLabel(n: Network): string {
   if (n.kind === "private") return "Private VXLAN";
+  if (n.kind === "shared") return "Shared";
   if (n.kind === "vlan") return n.vlan ? `VLAN ${n.vlan}` : "Untagged VLAN";
   if (n.kind === "bridge") return "Host bridge";
   if (n.kind === "network") return "Libvirt network";
   return n.kind || "Network";
+}
+
+export function networkKindColor(n: Network): string {
+  return n.kind === "private" ? "violet" : n.kind === "shared" ? "teal" : n.kind === "vlan" ? "nexBlue" : "gray";
 }
 
 export function networkSubtitle(n: Network, hosts: Host[]): string {
@@ -578,6 +561,7 @@ export function networkSubtitle(n: Network, hosts: Host[]): string {
   if (n.kind === "vlan") {
     return `${n.vlan ? `VLAN ${n.vlan}` : "Untagged VLAN"}${n.uplink ? ` · ${n.uplink}` : ""} · ${span}`;
   }
+  if (n.kind === "shared") return n.bridges ? `Shared network · ${n.bridges.length} of ${span}` : "Shared network";
   const owner = hosts.find((h) => h.id === n.host_id)?.hostname || n.host_id;
   const kind = n.kind === "bridge" ? "Bridge" : n.kind === "network" ? "Libvirt network" : n.kind || "Host network";
   return owner ? `${kind} · ${owner}` : kind;
@@ -610,12 +594,12 @@ export function managedBondAvailable(hosts: Host[]): boolean {
   return active.length > 0 && active.every((h) => readyHost(h));
 }
 
-export function vlanMasterBlocker(hosts: Host[], masterHostID: string): string {
+export function newNetworkMasterBlocker(hosts: Host[], masterHostID: string): string {
   const master = hosts.find((h) => h.id === masterHostID);
   if (!master) return "The cluster master is not known to Nex Controller.";
   return readyHost(master)
     ? ""
-    : `${hostDownReason(master)} Adding a VLAN needs the cluster master.`;
+    : `${hostDownReason(master)} Adding this network needs the cluster master.`;
 }
 
 export function bondRequestRejected(failure: unknown): boolean {
@@ -843,7 +827,7 @@ function InlineBondEditor({ hosts, initial, busy, onSave, onCancel }: InlineBond
 
 // Network registration and editing
 
-type CreateNetworkMode = "vlan" | "private" | "host";
+type CreateNetworkMode = "vlan" | "shared" | "private" | "host";
 
 export type NetworkFormModalProps = {
   opened: boolean;
@@ -897,6 +881,7 @@ export function NetworkFormModal({
   const [vlanID, setVlanID] = useState<number | string>(100);
   const [masterUplink, setMasterUplink] = useState("");
   const [memberUplinks, setMemberUplinks] = useState<Record<string, string>>({});
+  const [sharedBridges, setSharedBridges] = useState<HostBridge[]>([]);
   const [privateMTU, setPrivateMTU] = useState<number | string>(1450);
   const [privateTransports, setPrivateTransports] = useState<Record<string, string>>({});
   const [inlineBond, setInlineBond] = useState<BondIntent | null>(null);
@@ -914,9 +899,10 @@ export function NetworkFormModal({
   const editSnapshotRef = useRef<{
     id: string;
     name: string;
+    bridges: HostBridge[];
     body: { cluster_id: string; expected_generation: number };
   } | null>(null);
-  const renameRequestsRef = useRef<Record<string, { key: string; id: string }>>({});
+  const editRequestsRef = useRef<Record<string, { key: string; id: string }>>({});
 
   const activeCluster: Cluster | undefined = useMemo(
     () => data.clusters.find((c) => c.id === targetClusterID),
@@ -947,9 +933,11 @@ export function NetworkFormModal({
     if (mode === "edit" && network) {
       setTargetClusterID(network.cluster_id);
       setName(network.name);
+      setSharedBridges(network.bridges || []);
       editSnapshotRef.current = {
         id: network.id,
         name: network.name,
+        bridges: network.bridges || [],
         body: networkRemoveBody(network, network.cluster_id),
       };
       return;
@@ -1002,6 +990,7 @@ export function NetworkFormModal({
       "";
     setHostNetHostID(defaultReadyHost);
     setHostNetSource("");
+    setSharedBridges([]);
     setInlineBond(null);
     setEditingBond(false);
   }, [opened, mode, targetClusterID, masterHostID]);
@@ -1032,8 +1021,8 @@ export function NetworkFormModal({
     () => privateNetworkAvailable(clusterHosts, masterHostID),
     [clusterHosts, masterHostID],
   );
-  const vlanBlocker = useMemo(
-    () => (createMode === "vlan" && !inlineBond ? vlanMasterBlocker(clusterHosts, masterHostID) : ""),
+  const masterBlocker = useMemo(
+    () => (createMode === "shared" || (createMode === "vlan" && !inlineBond) ? newNetworkMasterBlocker(clusterHosts, masterHostID) : ""),
     [createMode, inlineBond, clusterHosts, masterHostID],
   );
 
@@ -1141,8 +1130,8 @@ export function NetworkFormModal({
           };
 
         } else {
-          if (vlanBlocker) {
-            setError(vlanBlocker);
+          if (masterBlocker) {
+            setError(masterBlocker);
             return;
           }
           if (!masterUplink) {
@@ -1165,6 +1154,16 @@ export function NetworkFormModal({
             ...(hostUplinks.length > 0 ? { host_uplinks: hostUplinks } : {}),
           };
         }
+      } else if (createMode === "shared") {
+        if (masterBlocker) {
+          setError(masterBlocker);
+          return;
+        }
+        if (!sharedBridges.length) {
+          setError("Tick a bridge on at least one host.");
+          return;
+        }
+        payload = sharedNetworkBody(trimmedName, targetClusterID, masterHostID, sharedBridges);
       } else if (createMode === "private") {
         if (!privateSupported) {
           setError("A private network requires the cluster master and at least one active host.");
@@ -1267,17 +1266,25 @@ export function NetworkFormModal({
     await sendRegistration(saved);
   }
 
+  const editShared = mode === "edit" && network?.kind === "shared";
+  const editBody = (snapshot: NonNullable<typeof editSnapshotRef.current>) => {
+    if (!validResourceName(name)) return null;
+    if (editShared) return sharedNetworkChanges(snapshot, name, sharedBridges);
+    return renameChanged(snapshot.name, name) ? networkRenameBody(snapshot.body, name) : null;
+  };
+
   async function submitEdit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const snapshot = editSnapshotRef.current;
     if (!network || !snapshot || busy || unavailable || manageWhy) return;
-    if (!renameChanged(snapshot.name, name)) {
-      setError("Enter a different valid network name to rename.");
+    const body = editBody(snapshot);
+    if (!body) return;
+    if (editShared && !sharedBridges.length) {
+      setError("Tick a bridge on at least one host.");
       return;
     }
-    const body = networkRenameBody(snapshot.body, name);
-    const scope = `network:${snapshot.id}:rename`;
-    const request_id = stableRequestID(renameRequestsRef.current, scope, body);
+    const scope = `network:${snapshot.id}:edit`;
+    const request_id = stableRequestID(editRequestsRef.current, scope, body);
 
     setBusy(true);
     setError("");
@@ -1286,10 +1293,10 @@ export function NetworkFormModal({
         request_id,
         ...body,
       });
-      delete renameRequestsRef.current[scope];
+      delete editRequestsRef.current[scope];
       await reload();
       onNotify(
-        `Rename requested for ${snapshot.name}.`,
+        editShared ? `Changes to ${snapshot.name} requested.` : `Rename requested for ${snapshot.name}.`,
         { tone: "success" },
       );
       onClose();
@@ -1310,19 +1317,20 @@ export function NetworkFormModal({
       ready: Boolean(network.id) && network.status === "succeeded",
       hostDown: editMasterDown,
     });
-    const canSubmitRename =
+    const canSubmitEdit =
       removable &&
       !manageWhy &&
       !editBlocker &&
-      renameChanged(editSnapshotRef.current?.name || network.name, name);
+      Boolean(editSnapshotRef.current && editBody(editSnapshotRef.current));
 
     return (
       <Modal
         opened={opened}
         onClose={busy ? () => {} : onClose}
         title={`Edit network · ${network.name}`}
+        zIndex={300} // above the drawer it can be opened from
         centered
-        size="md"
+        size={editShared ? "lg" : "md"}
         radius="md"
         closeOnClickOutside={!busy}
         closeOnEscape={!busy}
@@ -1338,9 +1346,11 @@ export function NetworkFormModal({
               </InlineAlert>
             ) : (
               <>
-                <Text size="xs" c="dimmed">
-                  The cluster master records the new name and every member host converges on its next pass. Existing VMs, applications, VLAN tags, and VXLAN settings stay uninterrupted.
-                </Text>
+                {!editShared && (
+                  <Text size="xs" c="dimmed">
+                    The cluster master records the new name and every member host converges on its next pass. Existing VMs, applications, VLAN tags, and VXLAN settings stay uninterrupted.
+                  </Text>
+                )}
 
                 <TextInput
                   label="Network name"
@@ -1353,36 +1363,53 @@ export function NetworkFormModal({
                   data-autofocus
                 />
 
-                <Paper withBorder radius="sm" p="sm" bg="var(--nex-surface-subtle)">
-                  <Stack gap={6}>
-                    <Group justify="space-between" wrap="wrap">
-                      <Text size="xs" fw={600}>
+                {editShared ? (
+                  <SharedBridgePicker
+                    hosts={data.hosts.filter(
+                      (h) => h.cluster_id === network.cluster_id && (!h.revoked || network.bridges?.some((b) => b.host_id === h.id)),
+                    )}
+                    networks={clusterNetworks}
+                    vms={data.vms}
+                    edited={network}
+                    value={sharedBridges}
+                    disabled={busy || Boolean(manageWhy) || Boolean(editBlocker)}
+                    onChange={(next) => {
+                      setSharedBridges(next);
+                      setError("");
+                    }}
+                  />
+                ) : (
+                  <Paper withBorder radius="sm" p="sm" bg="var(--nex-surface-subtle)">
+                    <Stack gap={6}>
+                      <Group justify="space-between" wrap="wrap">
+                        <Text size="xs" fw={600}>
+                          {network.kind === "private"
+                            ? "Per-host transport mappings"
+                            : "Per-host member uplinks"}
+                        </Text>
+                        {onOpenHostMappings && (
+                          <Button
+                            type="button"
+                            size="compact-xs"
+                            variant="light"
+                            color="nexBlue"
+                            onClick={() => {
+                              onClose();
+                              onOpenHostMappings(network);
+                            }}
+                          >
+                            {network.kind === "private" ? "Edit host mappings" : "Edit member uplinks"}
+                          </Button>
+                        )}
+                      </Group>
+                      <Text size="xs" c="dimmed">
                         {network.kind === "private"
-                          ? "Per-host transport mappings"
-                          : "Per-host member uplinks"}
+                          ? "Host transport interfaces and addresses can be updated anytime in the Network Inspector without removing this network. VNI and guest MTU are fixed at creation."
+                          : "Member host uplinks can be changed anytime in the Network Inspector even while VMs are attached. To change the VLAN ID or cluster master uplink, remove and re-add the network."}
                       </Text>
-                      {onOpenHostMappings && (
-                        <Button
-                          type="button"
-                          size="compact-xs"
-                          variant="light"
-                          color="nexBlue"
-                          onClick={() => {
-                            onClose();
-                            onOpenHostMappings(network);
-                          }}
-                        >
-                          {network.kind === "private" ? "Edit host mappings" : "Edit member uplinks"}
-                        </Button>
-                      )}
-                    </Group>
-                    <Text size="xs" c="dimmed">
-                      {network.kind === "private"
-                        ? "Host transport interfaces and addresses can be updated anytime in the Network Inspector without removing this network. VNI and guest MTU are fixed at creation."
-                        : "Member host uplinks can be changed anytime in the Network Inspector even while VMs are attached. To change the VLAN ID or cluster master uplink, remove and re-add the network."}
-                    </Text>
-                  </Stack>
-                </Paper>
+                    </Stack>
+                  </Paper>
+                )}
               </>
             )}
 
@@ -1407,9 +1434,9 @@ export function NetworkFormModal({
                   type="submit"
                   color="nexBlue"
                   loading={busy}
-                  disabled={!canSubmitRename}
+                  disabled={!canSubmitEdit}
                 >
-                  Save name
+                  {editShared ? "Save" : "Save name"}
                 </Button>
               )}
             </Group>
@@ -1486,7 +1513,7 @@ export function NetworkFormModal({
             <Box style={{ overflowX: "auto", maxWidth: "100%" }}>
               <SegmentedControl
                 fullWidth
-                style={{ minWidth: 360 }}
+                style={{ minWidth: 480 }}
                 size="xs"
                 value={createMode}
                 disabled={busy}
@@ -1498,6 +1525,7 @@ export function NetworkFormModal({
                 }}
                 data={[
                   { label: "Cluster VLAN", value: "vlan" },
+                  { label: "Shared Network", value: "shared" },
                   {
                     label: "Private VXLAN",
                     value: "private",
@@ -1516,7 +1544,9 @@ export function NetworkFormModal({
                 ? "e.g. App Overlay"
                 : createMode === "vlan"
                   ? "e.g. VLAN 100 · Servers"
-                  : "e.g. Management Bridge"
+                  : createMode === "shared"
+                    ? "e.g. VLAN1"
+                    : "e.g. Management Bridge"
             }
             required
             maxLength={100}
@@ -1533,15 +1563,29 @@ export function NetworkFormModal({
             data-autofocus
           />
 
+          {masterBlocker && (
+            <InlineAlert tone="warn">
+              <Text size="xs">{masterBlocker}</Text>
+            </InlineAlert>
+          )}
+
+          {createMode === "shared" && (
+            <SharedBridgePicker
+              hosts={clusterHosts}
+              networks={clusterNetworks}
+              vms={data.vms}
+              value={sharedBridges}
+              disabled={busy}
+              onChange={(next) => {
+                setSharedBridges(next);
+                setError("");
+              }}
+            />
+          )}
+
           {/* Cluster VLAN fields */}
           {createMode === "vlan" && (
             <Stack gap="sm">
-              {vlanBlocker && (
-                <InlineAlert tone="warn">
-                  <Text size="xs">{vlanBlocker}</Text>
-                </InlineAlert>
-              )}
-
               <NumberInput
                 label="VLAN ID"
                 description="0 creates an untagged cluster bridge on the selected uplink; 1–4094 tags traffic with 802.1Q."
@@ -1984,7 +2028,7 @@ export function NetworkFormModal({
                 editingBond ||
                 unavailable ||
                 Boolean(manageWhy) ||
-                Boolean(vlanBlocker) ||
+                Boolean(masterBlocker) ||
                 Boolean(duplicateName) ||
                 !clusterHosts.some((h) => readyHost(h))
               }
@@ -2111,7 +2155,9 @@ export function DeleteNetworkModal({
       description={
         isDiscard
           ? `Discard the failed network registration ${network.name}? This only clears the failed request; no host is changed. Task and audit history are kept.`
-          : `Remove ${network.name} (${networkKindLabel(network)}) from cluster ${cluster?.name || network.cluster_id}? It is removed from every host that uses it.`
+          : network.kind === "shared"
+            ? `Remove ${network.name} from cluster ${cluster?.name || network.cluster_id}? Every host keeps its bridge and its address.`
+            : `Remove ${network.name} (${networkKindLabel(network)}) from cluster ${cluster?.name || network.cluster_id}? It is removed from every host that uses it.`
       }
       targetName={network.name}
       targetNoun="network"

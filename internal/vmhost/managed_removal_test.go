@@ -262,7 +262,7 @@ func TestEmptyNetworkUpdateRejected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected Execute persistence error: %v", err)
 	}
-	if res.Status != "failed" || !strings.Contains(res.Error, "name or MTU") {
+	if res.Status != "failed" || !strings.Contains(res.Error, "name, MTU or host bridges") {
 		t.Fatalf("expected Execute to reject empty network-update, got %+v", res)
 	}
 }
@@ -332,8 +332,8 @@ func TestOnlyVLANNetworksAreRemovable(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	refuse(t, e, removeNetwork("op-remove", n, 1), "only cluster VLAN networks can be removed")
-	refuse(t, e, renameNetwork("op-rename", n, 1, "Other"), "only cluster VLAN networks can be removed")
+	refuse(t, e, removeNetwork("op-remove", n, 1), "only cluster networks can be changed or removed")
+	refuse(t, e, renameNetwork("op-rename", n, 1, "Other"), "only cluster networks can be changed or removed")
 	if applied := appliedNetworks(t, e); len(applied) != 1 || applied[0].Tombstone {
 		t.Fatalf("host-automatic network must survive: %+v", applied)
 	}

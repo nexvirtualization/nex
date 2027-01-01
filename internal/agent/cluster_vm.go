@@ -3720,6 +3720,9 @@ func ClusterVMHandler(s *Store) http.Handler {
 				if refusal == nil && restoreClaimsChanged(current.Spec, *req.VM) {
 					refusal = restoreClaimRefusal(s, currentMembership, *req.VM, restoreCatchingUp)
 				}
+				if refusal == nil && !placementReservationMatches(record, req.OperationID, req.VM) {
+					refusal = sharedNetworkAdmission(s, currentMembership, member.HostID, current.Spec, *req.VM)
+				}
 				if errors.As(refusal, new(restoreClaimsUnavailable)) {
 					http.Error(w, refusal.Error(), http.StatusServiceUnavailable)
 					return
@@ -3810,6 +3813,9 @@ func ClusterVMHandler(s *Store) http.Handler {
 				refusal := clusterNICClaimsRefusal(state, *req.VM)
 				if refusal == nil {
 					refusal = restoreClaimRefusal(s, currentMembership, *req.VM, restoreCatchingUp)
+				}
+				if refusal == nil && !ok {
+					refusal = sharedNetworkAdmission(s, currentMembership, member.HostID, protocol.VMCreateSpec{}, *req.VM)
 				}
 				if errors.As(refusal, new(restoreClaimsUnavailable)) {
 					http.Error(w, refusal.Error(), http.StatusServiceUnavailable)
@@ -5172,6 +5178,11 @@ func clusterVMLocalUpdatePlacementWithDisk(s *Store, id, action, operationID str
 					return err
 				}
 			}
+			if placement != nil && !placementReservationMatches(record, operationID, next) {
+				if err := sharedNetworkAdmission(s, membership, s.State.HostID, current.Spec, *next); err != nil {
+					return err
+				}
+			}
 		}
 		claim, claimErr := detachedDiskClaim(state, previous, diskDetach, diskAttach)
 		if claimErr != nil {
@@ -5296,6 +5307,11 @@ func clusterVMLocalPlacementBound(s *Store, id, action, operationID string, expe
 			}
 			if err := restoreClaimRefusal(s, membership, *vm, restoreCatchingUp); err != nil {
 				return err
+			}
+			if placement != nil && !ok {
+				if err := sharedNetworkAdmission(s, membership, s.State.HostID, protocol.VMCreateSpec{}, *vm); err != nil {
+					return err
+				}
 			}
 		}
 		if ok && r.PendingRecovery != nil {

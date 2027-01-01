@@ -10,6 +10,7 @@ import (
 	"path"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -42,10 +43,21 @@ type ResourceLifecycleRequest struct {
 	// the member detects its uplink again.
 	HostUplink     *HostUplink     `json:"host_uplink,omitempty"`
 	PrivateBinding *PrivateBinding `json:"private_binding,omitempty"`
+	// Bridges replaces a shared network's whole host list; update only. Absent leaves it alone.
+	Bridges []HostBridge `json:"bridges,omitzero"`
 }
 
 // ValidateResourceLifecycle checks the shape Controller and Core enforce identically.
 func ValidateResourceLifecycle(v ResourceLifecycleRequest) error {
+	if v.Bridges != nil && len(v.Bridges) == 0 {
+		return errSharedNetworkNeedsHost
+	}
+	return ValidateResourceLifecycleRecord(v)
+}
+
+// ValidateResourceLifecycleRecord also accepts Core's empty bridge list after
+// the last included host was ejected. Operator requests always need a host.
+func ValidateResourceLifecycleRecord(v ResourceLifecycleRequest) error {
 	if v.Resource != "network" && v.Resource != "media" {
 		return errors.New("resource lifecycle applies to a network or media")
 	}
@@ -57,15 +69,23 @@ func ValidateResourceLifecycle(v ResourceLifecycleRequest) error {
 	}
 	switch v.Action {
 	case "remove":
-		if v.Name != "" || v.MTU != nil || v.HostUplink != nil || v.PrivateBinding != nil {
+		if v.Name != "" || v.MTU != nil || v.HostUplink != nil || v.PrivateBinding != nil || v.Bridges != nil {
 			return errors.New("resource removal must not carry a name, link settings or uplink")
 		}
 	case "update":
 		if v.Resource != "network" || v.HostUplink != nil || v.PrivateBinding != nil {
 			return errors.New("only a network can be updated")
 		}
-		if v.Name == "" && v.MTU == nil {
-			return errors.New("a network update needs a name or MTU")
+		if v.Name == "" && v.MTU == nil && v.Bridges == nil {
+			return errors.New("a network update needs a name, MTU or host bridges")
+		}
+		if v.Bridges != nil {
+			if v.MTU != nil {
+				return errors.New("a shared network uses each bridge's own MTU")
+			}
+			if err := validateBridgeRows(v.Bridges); err != nil {
+				return err
+			}
 		}
 		if v.Name != "" && !ValidResourceName(v.Name) {
 			return errors.New("network name must be 1 to 200 characters (fewer with accented or non-Latin letters), with no slashes or control characters")
@@ -74,7 +94,7 @@ func ValidateResourceLifecycle(v ResourceLifecycleRequest) error {
 			return fmt.Errorf("a network MTU must be 0 (default) or between %d and %d", MinNICMTU, MaxNICMTU)
 		}
 	case "map":
-		if v.Resource != "network" || v.Name != "" || v.MTU != nil || (v.HostUplink == nil) == (v.PrivateBinding == nil) {
+		if v.Resource != "network" || v.Name != "" || v.MTU != nil || v.Bridges != nil || (v.HostUplink == nil) == (v.PrivateBinding == nil) {
 			return errors.New("a network map needs exactly one uplink or private transport binding")
 		}
 		if v.HostUplink != nil {
@@ -257,9 +277,129 @@ type NetworkRegistration struct {
 	// HostUplinks is the master's record of the NIC that carries this cluster VLAN on each other
 	// host; kind vlan on the master only. Members receive their own row resolved into Uplink.
 	HostUplinks []HostUplink `json:"host_uplinks,omitempty"`
+	// Bridges lists the hosts in a shared network and the existing bridge each one uses; kind
+	// shared only. Every host holds the whole list and its own bridge in Source, which is empty
+	// on a host the network does not include.
+	Bridges []HostBridge `json:"bridges,omitzero"`
 	// Tombstone marks a network the host durably removed, so a Controller drops its mirror
 	// row and never re-adopts the registration it still holds in an older report.
 	Tombstone bool `json:"tombstone,omitempty"`
+}
+
+// HostBridge names the bridge one host already has for a shared network. Nex never creates,
+// changes or removes it.
+type HostBridge struct {
+	HostID string `json:"host_id"`
+	Bridge string `json:"bridge"`
+}
+
+var bridgeName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}$`)
+
+// ValidBridgeName reports whether name can be a bridge a guest network uses.
+func ValidBridgeName(name string) bool { return bridgeName.MatchString(name) }
+
+var (
+	dockerBridge  = regexp.MustCompile(`^(docker0|docker_gwbridge|br-[0-9a-f]{12})$`)
+	privateBridge = regexp.MustCompile(`^npb[0-9a-f]{10}$`)
+)
+
+// ReservedBridge says why no shared network may use the bridge called name with these ports in it:
+// it is Docker's, or Nex built it for a private network or a cluster VLAN. Empty when one may.
+func ReservedBridge(name string, ports []string) string {
+	if dockerBridge.MatchString(name) {
+		return "belongs to Docker"
+	}
+	nexBuilt := privateBridge.MatchString(name)
+	for _, port := range ports {
+		uplink, tag := port, 0
+		if parent, suffix, tagged := strings.Cut(port, "."); tagged {
+			if n, err := strconv.Atoi(suffix); err == nil {
+				uplink, tag = parent, n
+			}
+		}
+		nexBuilt = nexBuilt || name == GuestBridge(uplink, tag)
+	}
+	if nexBuilt {
+		return "was made by Nex for another network"
+	}
+	return ""
+}
+
+// BridgeObserved refuses a shared network's bridge unless the host called name reports it with a
+// network card, bond or VLAN in it, and it is nobody else's.
+func BridgeObserved(nics []NIC, name, bridge string) error {
+	found, connected := false, false
+	var ports []string
+	for _, nic := range nics {
+		found = found || nic.Name == bridge && nic.Kind == "bridge"
+		if nic.Master == bridge {
+			ports = append(ports, nic.Name)
+			connected = connected || nic.Kind == "physical" || nic.Kind == "bond" || nic.Kind == "vlan"
+		}
+	}
+	if !found {
+		return fmt.Errorf("host %s has no bridge named %s; choose a bridge it reports", name, bridge)
+	}
+	if reason := ReservedBridge(bridge, ports); reason != "" {
+		return fmt.Errorf("bridge %s on host %s %s; choose another bridge", bridge, name, reason)
+	}
+	if !connected {
+		return fmt.Errorf("bridge %s on host %s has no network card in it; choose another bridge", bridge, name)
+	}
+	return nil
+}
+
+var errSharedNetworkNeedsHost = errors.New("a shared network needs a bridge on at least one host")
+
+// ValidateHostBridges checks a shared network's host list: at least one host, one bridge each.
+func ValidateHostBridges(bridges []HostBridge) error {
+	if len(bridges) == 0 {
+		return errSharedNetworkNeedsHost
+	}
+	return validateBridgeRows(bridges)
+}
+
+func validateBridgeRows(bridges []HostBridge) error {
+	seen := map[string]bool{}
+	for _, row := range bridges {
+		if row.HostID == "" || !ValidBridgeName(row.Bridge) {
+			return errors.New("each shared network host needs a host ID and a bridge name of up to 15 characters")
+		}
+		if seen[row.HostID] {
+			return errors.New("a shared network uses one bridge on each host")
+		}
+		seen[row.HostID] = true
+	}
+	return nil
+}
+
+// LocalBridge returns the bridge that carries shared network n on host, empty when the network
+// does not include that host.
+func LocalBridge(n NetworkRegistration, host string) string {
+	for _, row := range n.Bridges {
+		if row.HostID == host {
+			return row.Bridge
+		}
+	}
+	return ""
+}
+
+// ValidateSharedNetwork checks a kind "shared" registration's shape on both Controller and Core.
+func ValidateSharedNetwork(n NetworkRegistration) error {
+	if n.Kind != "shared" || n.Uplink != "" || n.VLAN != 0 || n.MTU != 0 || n.Private != nil || len(n.HostUplinks) != 0 {
+		return errors.New("a shared network carries only a name and its host bridges")
+	}
+	// Ejecting the last included host leaves an explicit empty list in inventory.
+	if n.Bridges == nil || n.Generation <= 1 && len(n.Bridges) == 0 {
+		return errSharedNetworkNeedsHost
+	}
+	if err := validateBridgeRows(n.Bridges); err != nil {
+		return err
+	}
+	if n.Source != LocalBridge(n, n.HostID) {
+		return errors.New("a shared network's source must be this host's own bridge")
+	}
+	return nil
 }
 
 // HostUplink maps one cluster host to the local NIC or bond that carries a cluster VLAN there.
@@ -1002,10 +1142,10 @@ func ValidateVLAN(n NetworkRegistration) error {
 }
 
 // IsClusterSharedNetwork identifies guest networks the cluster master owns and members must
-// materialize. VLAN registrations are cluster-wide; bridge and libvirt network registrations
+// materialize. VLAN, private and shared registrations are cluster-wide; bridge and libvirt network registrations
 // stay host-local (including each host's automatic untagged defaults).
 func IsClusterSharedNetwork(n NetworkRegistration) bool {
-	return n.Kind == "vlan" || n.Kind == "private"
+	return n.Kind == "vlan" || n.Kind == "private" || n.Kind == "shared"
 }
 
 // NetworkGeneration returns the effective desired generation for member reconcile.

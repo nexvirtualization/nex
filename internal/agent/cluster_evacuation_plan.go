@@ -118,8 +118,9 @@ func (p *evacuationPlanner) stays(record clusterVMRecord) string {
 }
 
 // unreachable is why host cannot run the VM, from what the master already holds: a network that only
-// the VM's own host has (a host-local registration, whose ID no other host knows), or an access error the
-// master observed for that host. A host the master has no observation of is left to the target's own
+// the VM's own host has (a host-local registration, whose ID no other host knows), a shared network
+// that leaves the host out or has not passed its check there, or an access error the master observed
+// for that host. Otherwise a host the master has no observation of is left to the target's own
 // admission, which decides in the end and makes the engine try the next host.
 func (p *evacuationPlanner) unreachable(record clusterVMRecord, host string) error {
 	for _, nic := range record.Spec.NICs {
@@ -147,9 +148,15 @@ func (p *evacuationPlanner) unreachable(record clusterVMRecord, host string) err
 		if i < 0 || !protocol.IsClusterSharedNetwork(p.networks[i]) {
 			continue
 		}
+		if p.networks[i].Kind == "shared" {
+			if err := sharedNetworkRefusal(p.membership, p.networks[i], host); err != nil {
+				return err
+			}
+			continue
+		}
 		for _, access := range p.networks[i].MemberAccess {
-			if access.HostID == host && access.Error != "" && access.Error != "awaiting member reconciliation" {
-				return targetRefusal(errors.New("host " + host + " cannot use network " + p.networks[i].Name + ": " + access.Error))
+			if access.HostID == host && access.Error != "" && access.Error != clusterNetworkAccessAwaiting {
+				return targetRefusal(errors.New("host " + p.hostLabel(host) + " cannot use network " + p.networks[i].Name + ": " + access.Error))
 			}
 		}
 	}
