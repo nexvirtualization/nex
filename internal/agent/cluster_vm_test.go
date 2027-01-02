@@ -668,6 +668,7 @@ func TestClusterVMUpdateOutcomeRequiresMasterConfirmationAfterLocalSuccess(t *te
 	}
 	const vmID = "11111111-1111-4111-8111-111111111111"
 	previous := clusterVMTestSpec(vmID, "host-a")
+	previous.CPU.Model, previous.CPU.Nested = "host-passthrough", ptr(true)
 	if err := clusterVMLocal(s, vmID, "define", nil, true, previous, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -681,6 +682,11 @@ func TestClusterVMUpdateOutcomeRequiresMasterConfirmationAfterLocalSuccess(t *te
 		t.Fatal(err)
 	}
 	command := protocol.Command{OperationID: "update-1", Kind: "vm-update", VM: &next}
+	writeJournaledCommand(t, s, command)
+	// The older client's original command omits the setting Core kept in the managed journal.
+	raw := next
+	raw.CPU.Nested = nil
+	command.VM = &raw
 	s.State.Journal[command.OperationID] = JournalEntry{Command: &command, Status: "needs_attention"}
 	sharedStorage := []protocol.StorageRegistration{{ID: "repo-1", Kind: protocol.StorageKindNFS}}
 	got := confirmClusterVMUpdateOutcomes(context.Background(), s, []protocol.ManagedOutcome{{OperationID: command.OperationID, Kind: command.Kind, ID: vmID, Status: "succeeded"}}, sharedStorage)
@@ -4080,5 +4086,109 @@ func TestReportReleasesVMHeldByRefusedSecureBootChange(t *testing.T) {
 	later.Revision++
 	if err = reserveClusterVMUpdate(&record, "host-a", "update-later", later); err != nil {
 		t.Fatalf("the VM is still locked: %v", err)
+	}
+}
+
+func TestClusterVMCreateOutcomeConfirmsOmittedSettings(t *testing.T) {
+	_, member, server, _ := cpuPeerPair(t)
+	raw := manifestSpec(manifestVMA, member.State.ClusterID, member.State.HostID, "net-lan")
+	raw.CPU.Nested = nil
+	raw.Disks[0].Cache = ""
+	settled := raw
+	protocol.KeepUnsentSettings(nil, &settled)
+	if settled.CPU.Nested == nil || *settled.CPU.Nested || settled.Disks[0].Cache != "none" {
+		t.Fatalf("settled create = nested %v, cache %q", settled.CPU.Nested, settled.Disks[0].Cache)
+	}
+	writeSnapshotTestVMJournalWithDisk(t, member, &settled, filepath.Join(t.TempDir(), "disk.qcow2"))
+	repo := sharedClusterStorage()
+	repo.ClusterID, repo.HostID = member.State.ClusterID, member.State.HostID
+	writeAppliedClusterStorage(t, member, repo)
+	bin := t.TempDir()
+	script := "#!/bin/sh\ncase \" $* \" in\n*' list '*) echo '" + raw.ID + "';;\n*' domstate '*) echo 'shut off';;\n*' snapshot-list '*) :;;\n*' dominfo '*) echo 'Autostart: disable';;\n*' dumpxml '*) echo '<domain><os><nvram>/tmp/test-vars.fd</nvram></os></domain>';;\n*) echo 'unexpected native command' >&2; exit 1;;\nesac\n"
+	if err := os.WriteFile(filepath.Join(bin, "virsh"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	outer := protocol.Command{OperationID: "create-1", Kind: "vm-create", VM: &raw}
+	member.State.Journal[outer.OperationID] = JournalEntry{Command: &outer, Status: "needs_attention", Error: "manifest receipt lost"}
+	attempts := 0
+	server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var inv clusterVMInventory
+		if r.URL.Path != clusterVMPath+"inventory" || json.NewDecoder(r.Body).Decode(&inv) != nil || inv.RecoveryVMID != raw.ID {
+			t.Errorf("wrong recovery confirmation request: %s, %+v", r.URL.Path, inv)
+			w.WriteHeader(400)
+			return
+		}
+		attempts++
+		w.Header().Set(clusterVMRecoveryManifestHeader, raw.ID)
+		w.WriteHeader(http.StatusOK)
+	})
+	got := confirmClusterVMUpdateOutcomes(context.Background(), member, []protocol.ManagedOutcome{{OperationID: outer.OperationID, Kind: "vm-create", ID: raw.ID, Status: "succeeded"}}, []protocol.StorageRegistration{repo})
+	if got[0].Status != "succeeded" || member.State.Journal[outer.OperationID].Status != "succeeded" || attempts != 1 {
+		t.Fatalf("confirmed create = %+v, journal = %s, attempts = %d", got[0], member.State.Journal[outer.OperationID].Status, attempts)
+	}
+}
+
+func TestClusterVMCreateOutcomeConfirmsNormalizedNICsAndOmittedSettings(t *testing.T) {
+	_, member, server, _ := cpuPeerPair(t)
+	raw := manifestSpec(manifestVMA, member.State.ClusterID, member.State.HostID, "net-lan")
+	raw.CPU.Nested = nil
+	raw.Disks[0].Cache = ""
+	raw.NICs = []protocol.VMNIC{{NetworkID: "net-lan", Model: "virtio"}}
+	settled := raw
+	protocol.KeepUnsentSettings(nil, &settled)
+	normalized := settled
+	normalized.NICs = []protocol.VMNIC{{ID: "33333333-3333-4333-8333-333333333333", NetworkID: "net-lan", Model: "virtio", MAC: "52:54:00:12:34:56"}}
+	originalCmd := protocol.Command{OperationID: "create-1", Kind: "vm-create", VM: &settled, NormalizeNICs: true}
+	normalizedCmd := protocol.Command{OperationID: "create-1", Kind: "vm-create", VM: &normalized, NormalizeNICs: true}
+	data, err := json.Marshal(map[string]any{
+		"command":          normalizedCmd,
+		"original_command": originalCmd,
+		"result":           protocol.Result{OperationID: "create-1", Status: "succeeded"},
+		"stage":            "defined",
+		"disks":            []string{filepath.Join(t.TempDir(), "disk.qcow2")},
+		"targets":          []string{"vda"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(member.dir, vmhost.JournalDir)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "create-1.json"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	engine := vmhost.NewManaged(dir)
+	if req, ok := engine.JournaledRequest("create-1"); !ok || !reflect.DeepEqual(req, originalCmd) {
+		t.Fatalf("journaled request = %+v, %t", req, ok)
+	}
+	repo := sharedClusterStorage()
+	repo.ClusterID, repo.HostID = member.State.ClusterID, member.State.HostID
+	writeAppliedClusterStorage(t, member, repo)
+	bin := t.TempDir()
+	domainXML := `<domain><uuid>` + raw.ID + `</uuid><os><nvram>/tmp/test-vars.fd</nvram></os><devices><interface type="network"><mac address="52:54:00:12:34:56"/><alias name="ua-nex-nic-33333333-3333-4333-8333-333333333333"/><address type="pci" domain="0x0000" bus="0x01" slot="0x00" function="0x0"/></interface></devices></domain>`
+	script := "#!/bin/sh\ncase \" $* \" in\n*' list '*) echo '" + raw.ID + "';;\n*' domstate '*) echo 'shut off';;\n*' snapshot-list '*) :;;\n*' dominfo '*) echo 'Autostart: disable';;\n*' dumpxml '*) printf '%s\\n' '" + domainXML + "';;\n*) echo 'unexpected native command' >&2; exit 1;;\nesac\n"
+	if err := os.WriteFile(filepath.Join(bin, "virsh"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	outer := protocol.Command{OperationID: "create-1", Kind: "vm-create", VM: &raw, NormalizeNICs: true}
+	member.State.Journal[outer.OperationID] = JournalEntry{Command: &outer, Status: "needs_attention", Error: "manifest receipt lost"}
+	attempts := 0
+	server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var inv clusterVMInventory
+		if r.URL.Path != clusterVMPath+"inventory" || json.NewDecoder(r.Body).Decode(&inv) != nil || inv.RecoveryVMID != raw.ID {
+			t.Errorf("wrong recovery confirmation request: %s, %+v", r.URL.Path, inv)
+			w.WriteHeader(400)
+			return
+		}
+		attempts++
+		w.Header().Set(clusterVMRecoveryManifestHeader, raw.ID)
+		w.WriteHeader(http.StatusOK)
+	})
+	got := confirmClusterVMUpdateOutcomes(context.Background(), member, []protocol.ManagedOutcome{{OperationID: outer.OperationID, Kind: "vm-create", ID: raw.ID, Status: "succeeded"}}, []protocol.StorageRegistration{repo})
+	if got[0].Status != "succeeded" || member.State.Journal[outer.OperationID].Status != "succeeded" || attempts != 1 {
+		t.Fatalf("confirmed normalized create = %+v, journal = %s, attempts = %d", got[0], member.State.Journal[outer.OperationID].Status, attempts)
 	}
 }

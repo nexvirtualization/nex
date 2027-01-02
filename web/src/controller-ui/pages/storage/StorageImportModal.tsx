@@ -49,10 +49,13 @@ import type { API, Cluster, Host } from "../../../types";
 import { networkUsable } from "../../../vm-create-model";
 import {
   storageBlockedReason,
+  storageImportVMsBlocker,
   storageKindMeta,
   storageOwnerFresh,
   storageSourceLabel,
-} from "./StorageModals";
+} from "../../../storage-model";
+
+export { storageImportVMsBlocker };
 
 // Import planning and network mapping
 
@@ -183,31 +186,6 @@ export function importPlacement(
     );
   }
   return body;
-}
-
-/**
- * Plain blocker reason preventing POST storage/{id}/import-vms, or "" when allowed.
- * Matches RBAC permission (storage.manage), master freshness and, for iSCSI, the master's iSCSI tools.
- */
-export function storageImportVMsBlocker(
-  store: Storage,
-  master: Host | undefined,
-  manageWhy: string,
-): string {
-  if (manageWhy) return manageWhy;
-  if (!master || master.revoked || master.connection !== "fresh") {
-    return "Reconnect the cluster master before importing VMs.";
-  }
-  if (
-    store.kind === "iscsi" &&
-    !(
-      master.capabilities?.includes("iscsi-shared-lvm") &&
-      master.capabilities.includes("storage-iscsi-inspect-v1")
-    )
-  ) {
-    return "The cluster master's iSCSI tools are not ready, so it cannot import VMs from iSCSI storage yet.";
-  }
-  return "";
 }
 
 // Placement supports dragging or keyboard selection.

@@ -537,6 +537,8 @@ type VMCPU struct {
 	Limit []CPUFeature `json:"limit,omitempty"`
 	// Keep leaves the features as they are when the cluster's hosts change.
 	Keep bool `json:"keep,omitempty"`
+	// Nil leaves nested virtualization up to the CPU model.
+	Nested *bool `json:"nested,omitempty"`
 }
 
 // VMMemory is the ceiling in both modes: dedicated preallocates and locks it while running;
@@ -560,15 +562,22 @@ type VMDisk struct {
 	Cache     string `json:"cache,omitempty"`
 }
 
-// ApplyDiskCache fills the cache mode a request left empty: a disk already in cur keeps its
-// stored mode, so an edit that leaves it out never reads as a change, and a disk that is new
-// gets "none". It leaves the caller's disk slice untouched.
-func ApplyDiskCache(cur *VMCreateSpec, next *VMCreateSpec) {
+// KeepUnsentSettings preserves omitted nested virtualization and disk cache settings on edits.
+// New VMs default nested virtualization to off, and new disks default to "none". The request's
+// disk slice stays untouched.
+func KeepUnsentSettings(cur *VMCreateSpec, next *VMCreateSpec) {
 	stored := map[string]string{}
 	if cur != nil {
+		if next.CPU.Nested == nil && cur.CPU.Nested != nil {
+			v := *cur.CPU.Nested
+			next.CPU.Nested = &v
+		}
 		for _, d := range cur.Disks {
 			stored[d.Name] = d.Cache
 		}
+	} else if next.CPU.Nested == nil {
+		v := false
+		next.CPU.Nested = &v
 	}
 	next.Disks = slices.Clone(next.Disks)
 	for i, d := range next.Disks {
@@ -758,6 +767,13 @@ type VMTombstone struct {
 // Core refuses the whole edit before any effect, and the form disables the field while running.
 type VMChange string
 
+func sameOptionalBool(a, b *bool) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
 // NeedsStop lists what changing cur into next requires the VM to be shut off for, and refuses
 // what no edit may change. Disks match by name and interfaces by MAC (derived ones resolved
 // from the VM identity), so a reordered list is not a change. Additions and removals of disks
@@ -772,7 +788,11 @@ func NeedsStop(cur, next VMCreateSpec) ([]VMChange, error) {
 		}
 	}
 	add(cur.Name != next.Name, "the name")
-	add(cur.CPU.Count != next.CPU.Count || cur.CPU.Sockets != next.CPU.Sockets || cur.CPU.Cores != next.CPU.Cores || cur.CPU.Threads != next.CPU.Threads || cur.CPU.Model != next.CPU.Model || !slices.Equal(cur.CPU.Features, next.CPU.Features) || cur.CPU.VendorID != next.CPU.VendorID || cur.CPU.Keep != next.CPU.Keep, "the CPU configuration")
+	add(cur.CPU.Count != next.CPU.Count || cur.CPU.Sockets != next.CPU.Sockets ||
+		cur.CPU.Cores != next.CPU.Cores || cur.CPU.Threads != next.CPU.Threads ||
+		cur.CPU.Model != next.CPU.Model || !slices.Equal(cur.CPU.Features, next.CPU.Features) ||
+		cur.CPU.VendorID != next.CPU.VendorID || cur.CPU.Keep != next.CPU.Keep ||
+		!sameOptionalBool(cur.CPU.Nested, next.CPU.Nested), "the CPU configuration")
 	add(cur.Memory != next.Memory, "the memory")
 	add(cur.Boot.Firmware != next.Boot.Firmware || cur.Boot.Machine != next.Boot.Machine, "the firmware or machine type")
 	add(cur.Boot.SecureBootEnabled() != next.Boot.SecureBootEnabled(), "Secure Boot")
@@ -947,6 +967,9 @@ func ValidateCPUVendor(model, vendorID string) error {
 // specification. Identity, resource references, cluster-wide MAC uniqueness and host capacity
 // belong to their owners and are not checked here.
 func ValidateVMSpec(v VMCreateSpec) error {
+	if v.CPU.Nested != nil && *v.CPU.Nested && v.CPU.Model != "host-passthrough" {
+		return errors.New("Nested virtualization needs the Host passthrough CPU model.")
+	}
 	if err := ValidateCPUFeatures(v.CPU.Model, v.CPU.Features); err != nil {
 		return err
 	}

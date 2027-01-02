@@ -562,13 +562,100 @@ func diskCaches(v VMCreateSpec) map[string]string {
 	return out
 }
 
-func TestApplyDiskCacheKeepsStoredAndDefaultsNewDisks(t *testing.T) {
+func TestNestedVirtualization(t *testing.T) {
+	const message = "Nested virtualization needs the Host passthrough CPU model."
+	cur := validSpec()
+	cur.CPU.Nested = ptr(true)
+	for _, model := range []string{"host-passthrough", "host-model", "max", "qemu64", "Skylake-Client"} {
+		next := cur
+		next.CPU.Model = model
+		next.CPU.Nested = nil
+		if err := ValidateVMSpec(next); err != nil {
+			t.Fatalf("%s omitted: %v", model, err)
+		}
+		KeepUnsentSettings(&cur, &next)
+		if next.CPU.Nested == nil || !*next.CPU.Nested {
+			t.Fatal("an older client cleared nested virtualization")
+		}
+		if next.CPU.Nested == cur.CPU.Nested {
+			t.Fatal("KeepUnsentSettings aliased cur.CPU.Nested")
+		}
+		*next.CPU.Nested = false
+		if !*cur.CPU.Nested {
+			t.Fatal("mutating next.CPU.Nested mutated cur.CPU.Nested")
+		}
+		*next.CPU.Nested = true
+		err := ValidateVMSpec(next)
+		if model == "host-passthrough" {
+			if err != nil {
+				t.Fatal(err)
+			}
+		} else if err == nil || err.Error() != message {
+			t.Fatalf("%s with nesting: %v", model, err)
+		}
+		next.CPU.Nested = ptr(false)
+		KeepUnsentSettings(&cur, &next)
+		if *next.CPU.Nested || ValidateVMSpec(next) != nil {
+			t.Fatalf("%s refused explicit off", model)
+		}
+	}
+
+	// Pre-existing VMs with nil Nested stay nil on edits when omitted.
+	legacy := validSpec()
+	legacyEdit := legacy
+	KeepUnsentSettings(&legacy, &legacyEdit)
+	if legacyEdit.CPU.Nested != nil {
+		t.Fatalf("pre-existing VM with nil Nested became %v on edit", *legacyEdit.CPU.Nested)
+	}
+
+	// New VMs default omitted Nested to false while preserving explicit true or false.
+	createdDefault := validSpec()
+	KeepUnsentSettings(nil, &createdDefault)
+	if createdDefault.CPU.Nested == nil || *createdDefault.CPU.Nested {
+		t.Fatalf("new VM omitted Nested = %v, want false", createdDefault.CPU.Nested)
+	}
+	createdTrue := validSpec()
+	createdTrue.CPU.Nested = ptr(true)
+	KeepUnsentSettings(nil, &createdTrue)
+	if createdTrue.CPU.Nested == nil || !*createdTrue.CPU.Nested {
+		t.Fatalf("new VM explicit true Nested = %v, want true", createdTrue.CPU.Nested)
+	}
+	createdFalse := validSpec()
+	createdFalse.CPU.Nested = ptr(false)
+	KeepUnsentSettings(nil, &createdFalse)
+	if createdFalse.CPU.Nested == nil || *createdFalse.CPU.Nested {
+		t.Fatalf("new VM explicit false Nested = %v, want false", createdFalse.CPU.Nested)
+	}
+}
+
+func TestNestedVirtualizationNeedsStop(t *testing.T) {
+	var old VMCreateSpec
+	if err := json.Unmarshal([]byte(`{"cpu":{"count":4,"model":"host-passthrough"}}`), &old); err != nil || old.CPU.Nested != nil {
+		t.Fatalf("old CPU = %+v, %v", old.CPU, err)
+	}
+	off, on := old, old
+	off.CPU.Nested, on.CPU.Nested = ptr(false), ptr(true)
+	for _, pair := range [][2]VMCreateSpec{{old, off}, {off, old}, {old, on}, {on, old}, {off, on}, {on, off}} {
+		if got, err := NeedsStop(pair[0], pair[1]); err != nil || !slices.Equal(got, []VMChange{"the CPU configuration"}) {
+			t.Fatalf("nested change = %v, %v", got, err)
+		}
+	}
+	sameOff, sameOn := old, old
+	sameOff.CPU.Nested, sameOn.CPU.Nested = ptr(false), ptr(true)
+	for _, pair := range [][2]VMCreateSpec{{old, old}, {off, sameOff}, {on, sameOn}} {
+		if got, err := NeedsStop(pair[0], pair[1]); err != nil || len(got) != 0 {
+			t.Fatalf("same value = %v, %v", got, err)
+		}
+	}
+}
+
+func TestKeepUnsentSettingsKeepsStoredAndDefaultsNewDisks(t *testing.T) {
 	cur := validSpec()
 	cur.Disks = []VMDisk{{Name: "a", Cache: "writethrough"}, {Name: "legacy"}}
 	next := cur
 	next.Disks = []VMDisk{{Name: "a"}, {Name: "legacy"}, {Name: "new"}}
 	original := next.Disks
-	ApplyDiskCache(&cur, &next)
+	KeepUnsentSettings(&cur, &next)
 	want := map[string]string{"a": "writethrough", "legacy": "", "new": "none"}
 	if got := diskCaches(next); !maps.Equal(got, want) {
 		t.Fatalf("caches = %v, want %v", got, want)
@@ -577,19 +664,19 @@ func TestApplyDiskCacheKeepsStoredAndDefaultsNewDisks(t *testing.T) {
 		t.Fatalf("the caller's disks were modified: %v", original)
 	}
 	again := next
-	ApplyDiskCache(&cur, &again)
+	KeepUnsentSettings(&cur, &again)
 	if got := diskCaches(again); !maps.Equal(got, want) {
 		t.Fatalf("a second apply changed the result: %v", got)
 	}
 	explicit := cur
 	explicit.Disks = []VMDisk{{Name: "a", Cache: "writeback"}, {Name: "new", Cache: "unsafe"}}
-	ApplyDiskCache(&cur, &explicit)
+	KeepUnsentSettings(&cur, &explicit)
 	if got := diskCaches(explicit); got["a"] != "writeback" || got["new"] != "unsafe" {
 		t.Fatalf("an explicit value must win: %v", got)
 	}
 	created := cur
 	created.Disks = []VMDisk{{Name: "first"}, {Name: "second", Cache: "directsync"}}
-	ApplyDiskCache(nil, &created)
+	KeepUnsentSettings(nil, &created)
 	if got := diskCaches(created); got["first"] != "none" || got["second"] != "directsync" {
 		t.Fatalf("a new VM's disks default to none unless set: %v", got)
 	}

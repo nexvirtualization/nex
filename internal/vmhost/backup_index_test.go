@@ -4,15 +4,18 @@ package vmhost
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 )
@@ -120,6 +123,7 @@ func TestIndexedCaptureWritesOnlyChangedBlocks(t *testing.T) {
 		}
 		qemuTool(t, "", "qemu-img", "check", "-q", path)
 		qemuTool(t, "", "qemu-img", "compare", "-f", "qcow2", "-F", "qcow2", path, disk)
+		checkOpenIndexedDisk(t, e, c, path)
 		return path
 	}
 	full := capture("p0", "", nil)
@@ -224,6 +228,119 @@ func TestStreamedBackupImages(t *testing.T) {
 			}
 			qemuTool(t, "", "qemu-img", "check", "-q", dest)
 			qemuTool(t, "", "qemu-img", "compare", "-f", "qcow2", "-F", "qcow2", dest, src)
+			checkOpenIndexedDisk(t, e, c, dest)
+		})
+	}
+}
+
+// Compare both capture paths on every full and incremental image checked by QEMU.
+func checkOpenIndexedDisk(t *testing.T, e *ManagedEngine, c IndexedCapture, path string) {
+	t.Helper()
+	want, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Point += "-stream"
+	c.Dest = nil
+	img, err := e.OpenIndexedDisk(t.Context(), c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer img.Close()
+	if !e.HasBackupIndex(c.VMID, c.Scope, c.Point, []BackupDiskSource{c.Disk}) || img.Size() != int64(len(want)) {
+		t.Fatalf("%s: missing index or incorrect image size %d", c.Point, img.Size())
+	}
+	// A retry crossing the header, an out-of-order read and a full session restart.
+	for _, off := range []int{0, backupIndexBlock - 17, len(want) - 123, 8191, 0} {
+		buf := make([]byte, min(backupIndexBlock+100, len(want)-off))
+		if n, err := img.ReadAt(buf, int64(off)); err != nil || n != len(buf) || !bytes.Equal(buf, want[off:off+n]) {
+			t.Fatalf("%s: retry at %d returned %d bytes, %v", c.Point, off, n, err)
+		}
+	}
+	got := make([]byte, len(want))
+	if n, err := img.ReadAt(got, 0); err != nil || n != len(want) || !bytes.Equal(got, want) {
+		t.Fatalf("%s: streamed image differs from capture (%d bytes, %v)", c.Point, n, err)
+	}
+	if img.(*indexedDisk).hashed != img.Size() {
+		t.Fatal("sequential upload left bytes to re-read")
+	}
+	if digest, err := img.Digest(t.Context()); err != nil || digest != fmt.Sprintf("%x", sha256.Sum256(want)) {
+		t.Fatalf("%s: wrong digest %s, %v", c.Point, digest, err)
+	}
+	if err := img.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOpenIndexedDiskDigestAndClose(t *testing.T) {
+	requireQemuNBD(t)
+	dir := t.TempDir()
+	e := NewManaged(dir)
+	disk := BackupDiskSource{Target: "vda", Source: filepath.Join(dir, "src"), Bytes: 4 << 20}
+	qemuTool(t, "", "qemu-img", "create", "-q", "-f", "qcow2", disk.Source, "4M")
+	qemuTool(t, "", "qemu-io", "-c", "write -P 7 0 4M", disk.Source)
+	for _, mode := range []string{"unread", "partial", "header", "table", "cancel"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			img, err := e.OpenIndexedDisk(ctx, IndexedCapture{VMID: "vm", Scope: "repo", Point: mode, Disk: disk})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer img.Close()
+			d := img.(*indexedDisk)
+			serverDir := d.src.server.dir
+			r0, err := d.runs.at(0)
+			if err != nil || len(d.src.clients) != 1 || d.runs.Len() != 1 || r0.count != 64 || cap(d.runs.mem) != len(d.runs.mem) {
+				t.Fatal("expected one reader and one clipped contiguous run")
+			}
+			if n, err := img.ReadAt(make([]byte, 10), img.Size()-1); n != 1 || err != io.EOF {
+				t.Fatalf("short read: %d, %v", n, err)
+			}
+			switch mode {
+			case "cancel":
+				cancel()
+				var wg sync.WaitGroup
+				wg.Go(func() { img.Close() })
+				wg.Go(func() { img.ReadAt(make([]byte, 100), backupIndexBlock) })
+				wg.Go(func() {
+					if _, err := img.Digest(ctx); err == nil {
+						t.Error("cancelled digest succeeded")
+					}
+				})
+				wg.Wait()
+			case "header", "table":
+				offset := int64(0)
+				if mode == "table" {
+					offset = backupIndexBlock + disk.Bytes // first L2 entry
+				}
+				if _, err := d.metadata.WriteAt([]byte{0}, offset); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := img.Digest(ctx); err == nil || !strings.Contains(err.Error(), "changed") {
+					t.Fatalf("corrupt image: %v", err)
+				}
+			default:
+				if mode == "partial" {
+					if _, err := img.ReadAt(make([]byte, backupIndexBlock+123), 0); err != nil {
+						t.Fatal(err)
+					}
+				}
+				digest, err := img.Digest(ctx)
+				h := sha256.New()
+				if _, readErr := io.Copy(h, io.NewSectionReader(img, 0, img.Size())); readErr != nil || err != nil || digest != fmt.Sprintf("%x", h.Sum(nil)) {
+					t.Fatalf("unread tail digest %s, %v, %v", digest, err, readErr)
+				}
+			}
+			if err := img.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(serverDir); !os.IsNotExist(err) {
+				t.Fatalf("NBD server directory after close: %v", err)
+			}
+			if _, err := d.metadata.Stat(); !errors.Is(err, os.ErrClosed) {
+				t.Fatalf("metadata after close: %v", err)
+			}
 		})
 	}
 }
@@ -405,5 +522,186 @@ func TestHasBackupIndexStreamVerifiesIntegrity(t *testing.T) {
 	}
 	if e.HasBackupIndex("vm", "scope", "point", []BackupDiskSource{disk}) {
 		t.Fatal("truncated index accepted")
+	}
+}
+
+func TestNBDExportCloseExtraClientsHandlesDisconnectError(t *testing.T) {
+	c0, p0 := net.Pipe()
+	t.Cleanup(func() { c0.Close(); p0.Close() })
+	c1, p1 := net.Pipe()
+	p1.Close() // writing disconnect to c1 fails with io.ErrClosedPipe
+	c2, p2 := net.Pipe()
+	p2.Close()
+
+	var stops [3]int
+	e := &nbdExport{
+		clients: []nbdReader{
+			{conn: c0, stop: func() bool { stops[0]++; return true }},
+			{conn: c1, stop: func() bool { stops[1]++; return true }},
+			{conn: c2, stop: func() bool { stops[2]++; return true }},
+		},
+	}
+	err := e.closeExtraClients()
+	if err == nil {
+		t.Fatal("expected disconnect error from closed peer")
+	}
+	if len(e.clients) != 1 {
+		t.Fatalf("clients remaining = %d, want 1", len(e.clients))
+	}
+	if stops[0] != 0 || stops[1] != 1 || stops[2] != 1 {
+		t.Fatalf("stop counts = %v, want [0 1 1]", stops)
+	}
+	if _, writeErr := c1.Write([]byte{0}); writeErr == nil {
+		t.Fatal("client 1 conn was not closed")
+	}
+	if _, writeErr := c2.Write([]byte{0}); writeErr == nil {
+		t.Fatal("client 2 conn was not closed")
+	}
+}
+
+func TestOpenIndexedDiskSpilledRuns(t *testing.T) {
+	requireQemuNBD(t)
+	prev := maxMemRuns
+	maxMemRuns = 2
+	t.Cleanup(func() { maxMemRuns = prev })
+
+	dir := t.TempDir()
+	src, dest := filepath.Join(dir, "disk"), filepath.Join(dir, "backup")
+	const size = 4 << 20
+	qemuTool(t, "", "qemu-img", "create", "-q", "-f", "qcow2", src, strconv.FormatInt(size, 10))
+	// Write non-adjacent blocks to create more runs than maxMemRuns.
+	qemuTool(t, "", "qemu-io",
+		"-c", "write -P 1 0 64k",
+		"-c", "write -P 2 256k 128k",
+		"-c", "write -P 3 1M 64k",
+		"-c", "write -P 4 2M 128k",
+		"-c", "write -P 5 3M 64k",
+		src,
+	)
+	e := NewManaged(filepath.Join(dir, "state"))
+	c := IndexedCapture{
+		VMID:  "vm",
+		Scope: "scope",
+		Point: "spilled",
+		Disk:  BackupDiskSource{Target: "vda", Source: src, Bytes: size},
+		Dest:  testBackupStream(t, dest),
+	}
+	if err := e.CaptureIndexedDisk(t.Context(), c); err != nil {
+		t.Fatal(err)
+	}
+	want, err := os.ReadFile(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c.Point = "spilled-open"
+	c.Dest = nil
+	img, err := e.OpenIndexedDisk(t.Context(), c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer img.Close()
+	d := img.(*indexedDisk)
+	if d.runs.file == nil || d.runs.mem != nil || d.runs.Len() != 5 {
+		t.Fatalf("expected 5 spilled runs on disk, got file=%v mem=%d len=%d", d.runs.file != nil, len(d.runs.mem), d.runs.Len())
+	}
+	runsFile := d.runs.file
+	for _, off := range []int{0, backupIndexBlock, len(want) - 100, 3*backupIndexBlock + 7} {
+		buf := make([]byte, min(backupIndexBlock+50, len(want)-off))
+		if n, err := img.ReadAt(buf, int64(off)); err != nil || n != len(buf) || !bytes.Equal(buf, want[off:off+n]) {
+			t.Fatalf("random read at %d: %d bytes, %v", off, n, err)
+		}
+	}
+	got := make([]byte, len(want))
+	if n, err := img.ReadAt(got, 0); err != nil || n != len(want) || !bytes.Equal(got, want) {
+		t.Fatalf("full readback mismatch: %d bytes, %v", n, err)
+	}
+	if digest, err := img.Digest(t.Context()); err != nil || digest != fmt.Sprintf("%x", sha256.Sum256(want)) {
+		t.Fatalf("digest mismatch: %s, %v", digest, err)
+	}
+	if err := img.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runsFile.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("spilled runs file after close: %v", err)
+	}
+}
+
+func TestOpenIndexedDiskPrefetchSequentialRandomAndError(t *testing.T) {
+	requireQemuNBD(t)
+	dir := t.TempDir()
+	src, dest := filepath.Join(dir, "disk"), filepath.Join(dir, "backup")
+	const size = 6 << 20 // spans multiple 2 MiB NBD chunks
+	qemuTool(t, "", "qemu-img", "create", "-q", "-f", "qcow2", src, strconv.FormatInt(size, 10))
+	qemuTool(t, "", "qemu-io", "-c", "write -P 11 0 2M", "-c", "write -P 22 2M 2M", "-c", "write -P 33 4M 2M", src)
+
+	e := NewManaged(filepath.Join(dir, "state"))
+	c := IndexedCapture{
+		VMID:  "vm",
+		Scope: "scope",
+		Point: "prefetch-ref",
+		Disk:  BackupDiskSource{Target: "vda", Source: src, Bytes: size},
+		Dest:  testBackupStream(t, dest),
+	}
+	if err := e.CaptureIndexedDisk(t.Context(), c); err != nil {
+		t.Fatal(err)
+	}
+	want, err := os.ReadFile(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c.Point = "prefetch-open"
+	c.Dest = nil
+	img, err := e.OpenIndexedDisk(t.Context(), c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer img.Close()
+	d := img.(*indexedDisk)
+
+	// Sequential small reads cross multiple chunks with background prefetching.
+	got := make([]byte, len(want))
+	for off := 0; off < len(want); off += 32 << 10 {
+		end := min(off+(32<<10), len(want))
+		if n, err := img.ReadAt(got[off:end], int64(off)); err != nil || n != end-off {
+			t.Fatalf("sequential read at %d: %d, %v", off, n, err)
+		}
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatal("sequential prefetched readback mismatch")
+	}
+	if digest, err := img.Digest(t.Context()); err != nil || digest != fmt.Sprintf("%x", sha256.Sum256(want)) {
+		t.Fatalf("digest mismatch: %s, %v", digest, err)
+	}
+
+	// Inject a prefetch error for a range we do not request; another range must still succeed.
+	d.mu.Lock()
+	d.waitPrefetch()
+	d.end = 0
+	d.ready = indexedChunk{reqOff: backupIndexBlock, err: errors.New("injected prefetch failure")}
+	d.mu.Unlock()
+	buf := make([]byte, 128)
+	if n, err := img.ReadAt(buf, 0); err != nil || n != len(buf) || !bytes.Equal(buf, want[:len(buf)]) {
+		t.Fatalf("unrelated range failed after prefetch error: %d, %v", n, err)
+	}
+
+	// Inject a prefetch error for the requested range; it surfaces once and clears on retry.
+	d.mu.Lock()
+	d.waitPrefetch()
+	d.end = 0
+	injected := errors.New("injected prefetch failure")
+	d.ready = indexedChunk{reqOff: backupIndexBlock, err: injected}
+	d.mu.Unlock()
+	if _, err := img.ReadAt(buf, backupIndexBlock); !errors.Is(err, injected) {
+		t.Fatalf("expected injected prefetch error, got %v", err)
+	}
+	if n, err := img.ReadAt(buf, backupIndexBlock); err != nil || n != len(buf) || !bytes.Equal(buf, want[backupIndexBlock:backupIndexBlock+len(buf)]) {
+		t.Fatalf("retry after prefetch error failed: %d, %v", n, err)
+	}
+
+	// Close while a prefetch is in flight must wait cleanly with zero race or leak.
+	if err := img.Close(); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -975,7 +975,7 @@ func ValidateBackupStreams(m protocol.BackupManifest, streams []BackupStream) er
 		return errors.New("backup disk count does not match")
 	}
 	for i, stream := range streams {
-		if stream.Capture == nil || stream.Target != m.Disks[i].Target || stream.Target+".qcow2" != m.Disks[i].Filename {
+		if (stream.Capture == nil && stream.Open == nil) || stream.Target != m.Disks[i].Target || stream.Target+".qcow2" != m.Disks[i].Filename {
 			return errors.New("unexpected backup disk")
 		}
 	}

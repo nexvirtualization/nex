@@ -323,6 +323,7 @@ for (const action of ["cancel", "transport"]) {
   assert.equal(putCalls()[0][0], "vms/vm-fw-1");
   assert.equal(putCalls()[0][2].nics[0].disable_rx_checksum_offload, true);
   assert.equal(putCalls()[0][2].nics[1].disable_rx_checksum_offload, undefined);
+  assert.equal("nested" in putCalls()[0][2].cpu, false, "unrelated edits leave the CPU model in control");
 
   // Switching interface 1 from VirtIO to e1000 hides its checksum switch and clears disable_rx_checksum_offload.
   const modelSelects = view.nodes().filter(({ props: p }) => p?.label === "Adapter model");
@@ -395,10 +396,126 @@ for (const action of ["cancel", "transport"]) {
   }
   const runningView = mountHardwareEditor(withCPU(saved, { state: "running" }));
   assert.equal(keepSwitch(runningView).props.disabled, true);
+  assert.equal(node(runningView, { label: "Nested virtualization" }).props.disabled, true);
   runningView.unmount();
-  const hostModelView = mountHardwareEditor(makeVM());
-  assert.equal(keepSwitch(hostModelView), undefined);
-  hostModelView.unmount();
+
+  // Older VM (nested omitted) with a saved CPU baseline: uses a three-state Select so operators can set
+  // Off without overwriting the saved baseline, switch to On (host-passthrough), or return to model-decided.
+  {
+    const legacyBaseline = {
+      model: "Haswell-v4",
+      features: [{ name: "aes", policy: "require" }],
+      vendor_id: "GenuineIntel",
+      limit: [{ name: "avx2", policy: "require" }],
+      keep: true,
+    };
+    const sent = [];
+    const legacyView = mountHardwareEditor(withCPU(legacyBaseline), [vmHost], async (...args) => {
+      sent.push(args);
+      return {};
+    });
+    const nested = () => node(legacyView, { label: "Nested virtualization" }).props;
+    const model = () => node(legacyView, { label: "CPU model" }).props;
+    const lastPutCPU = () => JSON.parse(JSON.stringify(sent.filter(([, method]) => method === "PUT").at(-1)[2].cpu));
+
+    assert.equal(nested().value, "model");
+    assert.deepEqual(nested().data.map((d) => d.value), ["model", "off", "on"]);
+    assert.equal(nested().description, "Currently decided by the CPU model.");
+    assert.equal(nested().disabled, false);
+
+    // Choosing "off" sets nested: false while preserving the saved baseline model, features, vendor_id, limit and keep.
+    nested().onChange("off");
+    legacyView.flush();
+    assert.equal(nested().value, "off");
+    assert.equal(nested().description, "Lets this VM run its own VMs. Uses the Host passthrough CPU.");
+    assert.equal(model().value, "__saved-baseline");
+    await legacyView.nodes().find(({ type }) => type === "form").props.onSubmit(event);
+    await legacyView.settle();
+    assert.deepEqual(lastPutCPU(), { count: 2, ...legacyBaseline, nested: false });
+
+    // Choosing "on" switches to host-passthrough with nested: true; changing CPU model away moves Select to "off".
+    nested().onChange("on");
+    legacyView.flush();
+    assert.equal(nested().value, "on");
+    assert.equal(model().value, "host-passthrough");
+    await legacyView.nodes().find(({ type }) => type === "form").props.onSubmit(event);
+    await legacyView.settle();
+    assert.deepEqual(lastPutCPU(), { count: 2, model: "host-passthrough", nested: true });
+
+    model().onChange("host-model");
+    legacyView.flush();
+    assert.equal(model().value, "host-model");
+    assert.equal(nested().value, "off");
+
+    // Choosing "model" again removes nested so PUT omits it.
+    nested().onChange("model");
+    legacyView.flush();
+    assert.equal(nested().value, "model");
+    assert.equal(nested().description, "Currently decided by the CPU model.");
+    await legacyView.nodes().find(({ type }) => type === "form").props.onSubmit(event);
+    await legacyView.settle();
+    const omittedCPU = lastPutCPU();
+    assert.equal("nested" in omittedCPU, false);
+    assert.equal(omittedCPU.model, "host-model");
+    legacyView.unmount();
+  }
+
+  // Newer VM (saved nested: false or nested: true): renders a Switch, preserves model on off, selects
+  // host-passthrough on on, clears nested when switching away from host-passthrough, and disables while running.
+  {
+    const sent = [];
+    const offView = mountHardwareEditor(withCPU({ model: "host-model", nested: false }), [vmHost], async (...args) => {
+      sent.push(args);
+      return {};
+    });
+    assert.equal(keepSwitch(offView), undefined);
+    const nested = () => node(offView, { label: "Nested virtualization" }).props;
+    const model = () => node(offView, { label: "CPU model" }).props;
+    assert.equal(nested().data, undefined, "saved boolean nested uses Switch, not Select");
+    assert.equal(nested().description, "Lets this VM run its own VMs. Uses the Host passthrough CPU.");
+    assert.equal(nested().checked, false);
+    assert.equal(nested().disabled, false);
+
+    nested().onChange({ currentTarget: { checked: true } });
+    offView.flush();
+    assert.equal(model().value, "host-passthrough");
+    assert.equal(nested().checked, true);
+
+    nested().onChange({ currentTarget: { checked: false } });
+    offView.flush();
+    assert.equal(model().value, "host-passthrough");
+    assert.equal(nested().checked, false);
+
+    nested().onChange({ currentTarget: { checked: true } });
+    offView.flush();
+    model().onChange("host-model");
+    offView.flush();
+    assert.equal(nested().checked, false);
+    await offView.nodes().find(({ type }) => type === "form").props.onSubmit(event);
+    await offView.settle();
+    assert.deepEqual(JSON.parse(JSON.stringify(sent.find(([, method]) => method === "PUT")[2].cpu)), {
+      count: 2,
+      model: "host-model",
+      nested: false,
+    });
+    offView.unmount();
+
+    const onView = mountHardwareEditor(withCPU({ model: "host-passthrough", nested: true }));
+    const onSwitch = () => node(onView, { label: "Nested virtualization" }).props;
+    assert.equal(onSwitch().data, undefined);
+    assert.equal(onSwitch().checked, true);
+    assert.equal(onSwitch().disabled, false);
+    onSwitch().onChange({ currentTarget: { checked: false } });
+    onView.flush();
+    assert.equal(onSwitch().checked, false);
+    assert.equal(node(onView, { label: "CPU model" }).props.value, "host-passthrough");
+    onView.unmount();
+
+    const runningNewView = mountHardwareEditor(withCPU({ model: "host-passthrough", nested: true }, { state: "running" }));
+    assert.equal(node(runningNewView, { label: "Nested virtualization" }).props.checked, true);
+    assert.equal(node(runningNewView, { label: "Nested virtualization" }).props.disabled, true);
+    runningNewView.unmount();
+  }
 }
 
 // ISO names repeat across folders and repositories, so a deletion names the exact file it removes.

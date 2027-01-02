@@ -13323,7 +13323,7 @@
               "$ref": "#/components/schemas/CPUFeature"
             },
             "maxItems": 512,
-            "description": "Optional fixed native CPU features, requiring a named model. New generic qemu64/kvm64 definitions (including versioned forms) with omitted or empty features are resolved by Core on the executing host before admission, retaining the selected name and persisting the result for retries and adoption. Unrelated offline members do not block this resolution; explicit cluster baseline discovery still requires all members, and migration validates the destination. Existing definitions and pre-upgrade pending commands are unchanged. Other named models and host modes retain native semantics. Duplicate names are rejected; no operator feature switches or OS-specific injection are introduced."
+            "description": "Optional fixed native CPU features, requiring a named model. New generic qemu64/kvm64 definitions (including versioned forms) with omitted or empty features are resolved by Core on the executing host before admission, retaining the selected name and persisting the result for retries and adoption. Unrelated offline members do not block this resolution; explicit cluster baseline discovery still requires all members, and migration validates the destination. Existing definitions and pre-upgrade pending commands are unchanged. Other named models and host modes retain native semantics. Duplicate names are rejected."
           },
           "vendor_id": {
             "type": "string",
@@ -13346,6 +13346,17 @@
           "keep": {
             "type": "boolean",
             "description": "Leave the fixed CPU features as they are when the cluster's hosts change. Changing it requires a stopped VM."
+          },
+          "nested": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "If omitted or null, defaults to false on creation and keeps the saved setting on edits (pre-existing VMs without a saved choice stay model-decided until set). True requires host-passthrough and blocks live moves from AMD hosts; false hides VT-x and AMD-V on any model. Shut down the VM before changing this setting."
           }
         },
         "required": [

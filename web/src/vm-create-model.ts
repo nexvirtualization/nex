@@ -180,16 +180,29 @@ export function leftOutWarning(draft: VMDraft, h?: Host): string {
 
 export function selectCPU(cpu: VMCPU, selection: string, h?: Host): VMCPU {
   if (selection === "__saved-baseline") return cpu;
+  const next = { ...cpu, limit: undefined, keep: undefined };
+  if (next.nested && selection !== "host-passthrough") next.nested = false;
   if (selection === "__cluster-baseline") {
     const baseline = availableBaseline(h);
     return baseline
-      ? { ...cpu, limit: undefined, keep: undefined, model: baseline.model, features: (baseline.features || []).map(f => ({ ...f })), vendor_id: baseline.vendor_id }
-      : { ...cpu, limit: undefined, keep: undefined, model: "", features: undefined, vendor_id: undefined };
+      ? { ...next, model: baseline.model, features: (baseline.features || []).map(f => ({ ...f })), vendor_id: baseline.vendor_id }
+      : { ...next, model: "", features: undefined, vendor_id: undefined };
   }
   const genericCPU = /^qemu64(?:-v[1-9][0-9]*)?$/.test(selection);
   const fixedVendor = genericCPU ? availableBaseline(h)?.vendor_id : undefined;
-  return { ...cpu, limit: undefined, keep: undefined, model: selection, features: undefined, vendor_id: fixedVendor };
+  return { ...next, model: selection, features: undefined, vendor_id: fixedVendor };
 }
+
+export function selectNested(cpu: VMCPU, nested: boolean | undefined, h?: Host): VMCPU {
+  if (nested === undefined) {
+    const { nested: _, ...rest } = cpu;
+    return rest;
+  }
+  const next = nested ? selectCPU(cpu, "host-passthrough", h) : cpu;
+  return { ...next, nested };
+}
+
+export const nestedHelp = "Lets this VM run its own VMs. Uses the Host passthrough CPU.";
 
 export function cpuSelectionIssue(cpu: VMCPU): string {
   if (!cpu.model) return "Choose the cluster CPU baseline or a CPU model.";
@@ -315,7 +328,7 @@ export function blankDraft(): VMDraft {
     name: "",
     description: "",
     guest_os: "linux",
-    cpu: { count: 2, sockets: 0, cores: 0, threads: 0, model: "host-passthrough" },
+    cpu: { count: 2, sockets: 0, cores: 0, threads: 0, model: "host-passthrough", nested: false },
     memory: { mode: "dedicated", size_mib: 2048 },
     disks: [{ storage_id: "", name: "disk1", size_gib: 20, bus: "virtio", thin: true, boot_order: 1, cache: "none" }],
     nics: [],

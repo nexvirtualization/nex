@@ -14,12 +14,22 @@ import (
 	"github.com/nexvirtualization/nex/internal/protocol"
 )
 
-// BackupStream captures one frozen disk. The image size and digest are known
-// only after the repository has returned every byte.
+// BackupImage serves a packed qcow2 in any order while its snapshot is held.
+// Digest checks the streamed bytes against the capture before publication.
+type BackupImage interface {
+	io.ReaderAt
+	io.Closer
+	Size() int64
+	Digest(context.Context) (string, error)
+}
+
+// BackupStream captures one frozen disk. Destinations that need the header
+// first use Open and must close the image before releasing the snapshot.
 type BackupStream struct {
 	Target   string
 	MaxBytes int64
 	Capture  func(context.Context, io.WriterAt) error
+	Open     func(context.Context) (BackupImage, error)
 }
 
 // BackupStreamOptions controls part size, upload concurrency and the verification stage.
@@ -29,9 +39,6 @@ type BackupStreamOptions struct {
 	Multipart   bool
 	Concurrency int
 	VerifyStage string
-	// Upload sends the completed staging file while Send verifies it independently.
-	// The caller may publish only after Send returns the verified digest.
-	Upload func(context.Context, int64) error
 }
 
 // firstPart is 8 MiB (2*hashBlock) so p.first doubles as the pair of 4 MiB buffers passed to
@@ -273,47 +280,11 @@ func (s BackupStream) Send(ctx context.Context, put func(part int32, offset int6
 		return 0, "", err
 	}
 	progress := TransferProgressFrom(ctx)
-	var closeOnce sync.Once
-	var closeErr error
-	closeBody := func() error {
-		closeOnce.Do(func() { closeErr = body.Close() })
-		return closeErr
-	}
-	runCtx := ctx
-	verify := progress
-	var uploaded chan struct{}
-	var cancel context.CancelCauseFunc
-	if opt.Upload == nil {
-		progress.BeginStage(protocol.BackupProgressVerify, opt.VerifyStage, p.size)
-	} else {
-		// The first failure (upload, verify, or parent cancellation) cancels the sibling and becomes context.Cause(runCtx).
-		runCtx, cancel = context.WithCancelCause(ctx)
-		defer cancel(nil)
-		verify = progress.beginVerifiedUpload(p.size)
-		uploaded = make(chan struct{})
-		stop := context.AfterFunc(runCtx, func() { _ = closeBody() })
-		defer stop()
-		go func() {
-			err := opt.Upload(runCtx, p.size)
-			if err != nil {
-				cancel(err)
-			}
-			close(uploaded)
-		}()
-	}
-	p.ctx = runCtx
-	digest, err := p.verify(&managedContextReader{runCtx, verify.Reader(body)}, func() { _ = closeBody() })
-	p.first = nil
-	p.sums = nil
+	progress.BeginStage(protocol.BackupProgressVerify, opt.VerifyStage, p.size)
+	closeBody := sync.OnceValue(body.Close)
+	p.ctx = ctx
+	digest, err := p.verify(&managedContextReader{ctx, progress.Reader(body)}, func() { _ = closeBody() })
 	err = errors.Join(err, closeBody())
-	if uploaded != nil {
-		progress.finishVerification()
-		if err != nil {
-			cancel(err)
-		}
-		<-uploaded
-		err = context.Cause(runCtx)
-	}
 	if err != nil {
 		return 0, "", err
 	}

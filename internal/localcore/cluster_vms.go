@@ -803,15 +803,15 @@ func (s *Service) clusterVMCreate(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func validateVMEditSpec(id string, cur protocol.VMCreateSpec, v vmChangeRequest) (protocol.VMCreateSpec, []string, error) {
+func validateRawVMEditSpec(id string, cur protocol.VMCreateSpec, v vmChangeRequest) (protocol.VMCreateSpec, error) {
 	if v.ID != "" && v.ID != id {
-		return protocol.VMCreateSpec{}, nil, fmt.Errorf("VM id in body does not match path")
+		return protocol.VMCreateSpec{}, fmt.Errorf("VM id in body does not match path")
 	}
 	if v.ClusterID != cur.ClusterID || v.HostID != cur.HostID {
-		return protocol.VMCreateSpec{}, nil, fmt.Errorf("editing does not move a VM to another cluster or host")
+		return protocol.VMCreateSpec{}, fmt.Errorf("editing does not move a VM to another cluster or host")
 	}
 	if v.StartAfterCreate {
-		return protocol.VMCreateSpec{}, nil, fmt.Errorf("start_after_create is only valid when creating a VM")
+		return protocol.VMCreateSpec{}, fmt.Errorf("start_after_create is only valid when creating a VM")
 	}
 	if len(v.Tags) > 0 {
 		v.Tags = slices.Clone(v.Tags)
@@ -823,15 +823,20 @@ func validateVMEditSpec(id string, cur protocol.VMCreateSpec, v vmChangeRequest)
 	spec.Revision = cur.Revision + 1
 	spec.Folder = cur.Folder // the VM keeps its folder
 	if err := protocol.ValidateVMSpec(spec); err != nil {
-		return protocol.VMCreateSpec{}, nil, err
+		return protocol.VMCreateSpec{}, err
 	}
 	if spec.CPU.Count > 64 || spec.Memory.SizeMiB > 262144 {
-		return protocol.VMCreateSpec{}, nil, fmt.Errorf("vCPU count (max 64) or memory (max 262144 MiB) exceeds limit")
+		return protocol.VMCreateSpec{}, fmt.Errorf("vCPU count (max 64) or memory (max 262144 MiB) exceeds limit")
 	}
-	// Compare as Core will apply it, but forward the request as sent: filling it from the record
-	// here would change a retried request once the edit has succeeded.
+	return spec, nil
+}
+
+func settleVMEditSpec(cur, spec protocol.VMCreateSpec) (protocol.VMCreateSpec, []string, error) {
 	settled := spec
-	protocol.ApplyDiskCache(&cur, &settled)
+	protocol.KeepUnsentSettings(&cur, &settled)
+	if err := protocol.ValidateVMSpec(settled); err != nil {
+		return protocol.VMCreateSpec{}, nil, err
+	}
 	changes, err := protocol.NeedsStop(cur, settled)
 	if err != nil {
 		return protocol.VMCreateSpec{}, nil, err
@@ -840,7 +845,19 @@ func validateVMEditSpec(id string, cur protocol.VMCreateSpec, v vmChangeRequest)
 	for _, ch := range changes {
 		stops = append(stops, string(ch))
 	}
-	return spec, stops, nil
+	return settled, stops, nil
+}
+
+func validateVMEditSpec(id string, cur protocol.VMCreateSpec, v vmChangeRequest) (protocol.VMCreateSpec, protocol.VMCreateSpec, []string, error) {
+	spec, err := validateRawVMEditSpec(id, cur, v)
+	if err != nil {
+		return protocol.VMCreateSpec{}, protocol.VMCreateSpec{}, nil, err
+	}
+	settled, stops, err := settleVMEditSpec(cur, spec)
+	if err != nil {
+		return protocol.VMCreateSpec{}, protocol.VMCreateSpec{}, nil, err
+	}
+	return spec, settled, stops, nil
 }
 
 func pendingMigrationBlocks(m *protocol.ClusterVMMigration) bool {
@@ -870,7 +887,7 @@ func (s *Service) clusterVMEditCheck(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "VM not found")
 		return
 	}
-	_, stops, err := validateVMEditSpec(id, rec.Spec, v)
+	_, _, stops, err := validateVMEditSpec(id, rec.Spec, v)
 	if err != nil {
 		fail(w, http.StatusBadRequest, err.Error())
 		return
@@ -917,12 +934,21 @@ func (s *Service) clusterVMUpdate(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "VM not found")
 		return
 	}
-	spec, stops, err := validateVMEditSpec(id, rec.Spec, v)
+	spec, err := validateRawVMEditSpec(id, rec.Spec, v)
 	if err != nil {
 		fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if !s.hostCommandKnown(r.Context(), a, rec.HostID, v.RequestID) {
+	known := s.hostCommandKnown(r.Context(), a, rec.HostID, v.RequestID)
+	// A retry must match the host's original request, even if a later edit changed the CPU.
+	settled := spec
+	if !known {
+		var stops []string
+		settled, stops, err = settleVMEditSpec(rec.Spec, spec)
+		if err != nil {
+			fail(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		if blocker := placementHostBlocker(a, membership, rec.HostID); blocker != "" {
 			fail(w, http.StatusConflict, blocker)
 			return
@@ -954,8 +980,6 @@ func (s *Service) clusterVMUpdate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	settled := spec
-	protocol.ApplyDiskCache(&rec.Spec, &settled)
 	normalizeNICs := !protocol.USBOnlyUpdate(rec.Spec, settled) &&
 		(!protocol.VMNICClaimsEqual(rec.Spec, spec) ||
 			slices.ContainsFunc(rec.Spec.NICs, func(nic protocol.VMNIC) bool { return nic.ID == "" }))

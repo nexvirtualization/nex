@@ -1305,8 +1305,16 @@ func confirmClusterVMUpdateOutcomesTracked(ctx context.Context, s *Store, outcom
 			if !required || entry.Status != "needs_attention" || entry.Command == nil || entry.Command.Kind != outcome.Kind || managedCommandVMID(entry.Command) != outcome.ID {
 				continue
 			}
-			native, ok := vmhost.NewManaged(filepath.Join(s.dir, vmhost.JournalDir)).JournaledCommand(outcome.OperationID)
-			if !ok || !reflect.DeepEqual(native, *command) {
+			native, ok := vmhost.NewManaged(filepath.Join(s.dir, vmhost.JournalDir)).JournaledRequest(outcome.OperationID)
+			matched := ok && reflect.DeepEqual(native, *command)
+			if ok && !matched && outcome.Kind == "vm-create" && command.VM != nil {
+				expected := *command
+				vm := *expected.VM
+				protocol.KeepUnsentSettings(nil, &vm)
+				expected.VM = &vm
+				matched = reflect.DeepEqual(native, expected)
+			}
+			if !matched {
 				continue
 			}
 			if err := publishClusterVMInventory(ctx, s, false, outcome.ID); err != nil {
@@ -1336,7 +1344,6 @@ func confirmClusterVMUpdateOutcomesTracked(ctx context.Context, s *Store, outcom
 			outcome.Error = "The cluster master has not confirmed this VM change yet."
 			continue
 		}
-		specs[outcome.OperationID] = spec
 		// A terminal local result was already reported only after this same
 		// confirmation. Re-checking it would incorrectly turn an older completed
 		// revision into uncertainty after a later legitimate update.
@@ -1344,6 +1351,18 @@ func confirmClusterVMUpdateOutcomesTracked(ctx context.Context, s *Store, outcom
 			continue
 		}
 		engine := vmhost.NewManaged(filepath.Join(s.dir, vmhost.JournalDir))
+		// The outer journal keeps the original edit for retries. Confirm the settings
+		// inherited by this operation, even if the VM has since changed.
+		if entry.Command.Kind == "vm-update" {
+			native, ok := engine.JournaledRequest(outcome.OperationID)
+			if ok && native.Kind == "vm-update" && native.VM != nil &&
+				native.VM.ID == spec.ID && native.VM.Revision == spec.Revision {
+				settled := *spec
+				protocol.KeepUnsentSettings(native.VM, &settled)
+				spec = &settled
+			}
+		}
+		specs[outcome.OperationID] = spec
 		var previousSpec *protocol.VMCreateSpec
 		var failedEvidence *vmhost.VMUpdateEvidence
 		var evidenceErr error

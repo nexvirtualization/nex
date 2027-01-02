@@ -19,23 +19,22 @@ import (
 // TransferProgress observes the stages and bytes moved by one backup or restore run on this host. It is
 // never persisted. A nil tracker ignores everything, so code run without one is unchanged.
 type TransferProgress struct {
-	mu           sync.Mutex
-	now          func() time.Time
-	operation    string
-	phase        string
-	stage        string
-	done         int64
-	total        int64
-	updated      time.Time // last activity or start of the phase or stage
-	counted      time.Time // last count change, independent of request activity
-	sampled      int64     // done at the last rate sample
-	sampledAt    time.Time
-	rate         float64
-	started      time.Time
-	elapsed      map[string]time.Duration
-	verification *TransferProgress // local read-back while the main counter follows Drive
-	step         progressStep
-	percent      float64 // of the whole run; never goes back
+	mu        sync.Mutex
+	now       func() time.Time
+	operation string
+	phase     string
+	stage     string
+	done      int64
+	total     int64
+	updated   time.Time // last activity or start of the phase or stage
+	counted   time.Time // last count change, independent of request activity
+	sampled   int64     // done at the last rate sample
+	sampledAt time.Time
+	rate      float64
+	started   time.Time
+	elapsed   map[string]time.Duration
+	step      progressStep
+	percent   float64 // of the whole run; never goes back
 }
 
 // progressStep is the part of a run's percentage its current work fills.
@@ -105,10 +104,11 @@ func (p *TransferProgress) begin(phase, stage string, done, total int64) {
 		p.elapsed[p.phase] = p.duration(p.phase, now)
 	}
 	p.started = now
-	p.phase, p.stage, p.total, p.done = phase, stage, total, min(done, 1<<50)
-	if total == 0 {
+	// The local snapshot scan rate says nothing about upload speed.
+	if total == 0 || p.phase == protocol.BackupProgressCapture && phase == protocol.BackupProgressUpload {
 		p.rate = 0
-	} // Otherwise the last rate stands until this phase has its own.
+	}
+	p.phase, p.stage, p.total, p.done = phase, stage, total, min(done, 1<<50)
 	p.updated = now
 	p.counted = p.updated
 	p.sampled, p.sampledAt = p.done, p.updated
@@ -123,46 +123,6 @@ func (p *TransferProgress) duration(phase string, now time.Time) time.Duration {
 		d += now.Sub(p.started)
 	}
 	return d
-}
-
-func (p *TransferProgress) beginVerifiedUpload(size int64) *TransferProgress {
-	if p == nil {
-		return nil
-	}
-	p.Begin(protocol.BackupProgressUpload, 0, size)
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.rate = 0
-	v := NewTransferProgress(p.operation)
-	v.now = p.now
-	v.Begin(protocol.BackupProgressVerify, 0, size)
-	p.verification = v
-	return v
-}
-
-func (p *TransferProgress) finishVerification() {
-	if p == nil {
-		return
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	v := p.verification
-	if v == nil {
-		return
-	}
-	v.mu.Lock()
-	phase := v.phase
-	elapsed := v.duration(phase, p.now())
-	done := v.done
-	updated := v.updated
-	v.mu.Unlock()
-	p.elapsed[phase] += elapsed
-	p.step.moved += done
-	p.updatePercent(0)
-	if updated.After(p.updated) {
-		p.updated = updated
-	}
-	p.verification = nil
 }
 
 // Add counts n more bytes of the current phase.
@@ -188,7 +148,7 @@ func (p *TransferProgress) set(done int64) {
 	now := p.now()
 	p.step.moved += done - p.done
 	p.done, p.updated, p.counted = done, now, now
-	p.updatePercent(0)
+	p.updatePercent()
 	elapsed := now.Sub(p.sampledAt)
 	if elapsed < time.Second {
 		return
@@ -202,8 +162,8 @@ func (p *TransferProgress) set(done int64) {
 	p.sampled, p.sampledAt = p.done, now
 }
 
-func (p *TransferProgress) updatePercent(extra int64) {
-	moved, of := p.step.moved+extra, p.step.bytes
+func (p *TransferProgress) updatePercent() {
+	moved, of := p.step.moved, p.step.bytes
 	if of <= 0 {
 		moved, of = p.done, p.total
 	}
@@ -268,8 +228,7 @@ func (p *TransferProgress) Snapshot() (protocol.BackupProgress, bool) {
 	}
 	now := p.now()
 	rate := min(int64(p.rate), 1<<50)
-	// A live request or a simultaneous verification need not mean Drive
-	// confirmed any more bytes.
+	// A live request does not mean Drive confirmed more bytes.
 	last := p.updated
 	if p.phase == protocol.BackupProgressUpload {
 		last = p.counted
@@ -283,22 +242,8 @@ func (p *TransferProgress) Snapshot() (protocol.BackupProgress, bool) {
 	}
 	sample := protocol.BackupProgress{OperationID: p.operation, Phase: p.phase, Stage: p.stage, DoneBytes: p.done, TotalBytes: total,
 		BytesPerSecond: rate, ObservedAt: p.updated.UTC()}
-	verify := p.duration(protocol.BackupProgressVerify, now)
-	if v := p.verification; v != nil {
-		other, _ := v.Snapshot()
-		p.updatePercent(other.DoneBytes)
-		verify += time.Duration(other.VerifySeconds) * time.Second
-		if p.done == p.total {
-			sample = other
-		} else {
-			sample.Verifying = true
-			if other.ObservedAt.After(sample.ObservedAt) {
-				sample.ObservedAt = other.ObservedAt
-			}
-		}
-	}
 	sample.CaptureSeconds = int64(p.duration(protocol.BackupProgressCapture, now) / time.Second)
-	sample.VerifySeconds = int64(verify / time.Second)
+	sample.VerifySeconds = int64(p.duration(protocol.BackupProgressVerify, now) / time.Second)
 	sample.UploadSeconds = int64(p.duration(protocol.BackupProgressUpload, now) / time.Second)
 	percent := 0
 	if p.step.to > 0 {

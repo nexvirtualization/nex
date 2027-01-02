@@ -88,9 +88,25 @@ func clusterVMHostCPUCompatible(ctx context.Context, s *Store, sourceCPU, machin
 	return errors.New(memberHostName(s, s.State.HostID) + "'s processor " + err.Error() + ", which this running VM uses; stop the VM to move it, or use a cluster CPU baseline")
 }
 
+func nestedLiveMoveRefusal(cpu protocol.VMCPU, vendor string) error {
+	if cpu.Nested != nil && *cpu.Nested && vendor == "AMD" {
+		return errors.New("This VM uses nested virtualization, which can't move live on AMD. Shut it down to move it.")
+	}
+	return nil
+}
+
 // clusterVMAdmitCompat is the target's part of an admit step that precedes any change: the CPU
 // check of a live move.
 func clusterVMAdmitCompat(ctx context.Context, s *Store, step clusterVMMigrateStep, reply *clusterVMMigrateReply) error {
+	if step.Live && step.Spec.CPU.Nested != nil && *step.Spec.CPU.Nested {
+		vendor, err := clusterCPUVendor(step.SourceCPU)
+		if err != nil {
+			return errors.New("Can't read the processor of the host running this VM. Try again.")
+		}
+		if err := nestedLiveMoveRefusal(step.Spec.CPU, vendor); err != nil {
+			return err
+		}
+	}
 	if step.SourceCPU == "" {
 		return nil
 	}

@@ -8,10 +8,9 @@ import (
 	"github.com/nexvirtualization/nex/internal/vmhost"
 )
 
-// settleVMDiskCache fills the cache modes a vm-create or vm-update left empty, as Core stores them:
-// a disk keeps its stored mode, and a new disk gets "none". A redelivered request settles against
+// settleVMSettings fills omitted CPU and disk settings. A redelivered request settles against
 // what its first attempt journaled, so it replays even if the VM changed in between.
-func settleVMDiskCache(engine *vmhost.ManagedEngine, cmd *protocol.Command) error {
+func settleVMSettings(engine *vmhost.ManagedEngine, cmd *protocol.Command) error {
 	if cmd.VM == nil || (cmd.Kind != "vm-create" && cmd.Kind != "vm-update") {
 		return nil
 	}
@@ -26,7 +25,7 @@ func settleVMDiskCache(engine *vmhost.ManagedEngine, cmd *protocol.Command) erro
 		current = &spec
 	}
 	vm := *cmd.VM
-	protocol.ApplyDiskCache(current, &vm)
+	protocol.KeepUnsentSettings(current, &vm)
 	cmd.VM = &vm
-	return nil
+	return protocol.ValidateVMSpec(vm)
 }

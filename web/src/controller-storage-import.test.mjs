@@ -5,8 +5,10 @@ import React from "react";
 import { bundleExports, fullAccess } from "./test-helpers.mjs";
 import { mountUI, uiNodes } from "./ui-state-test-helpers.mjs";
 
-const { RegisterStorageModal, StorageDrawer, StoragePage, recoveryRecordText, storageAccess } = await bundleExports(`
-  export { RegisterStorageModal } from "./controller-ui/pages/storage/StorageModals";
+const { ISOLibrary, RegisterStorageModal, UploadISOModal, FilterChip, StorageDrawer, StoragePage, recoveryRecordText, storageAccess } = await bundleExports(`
+  export { ISOLibrary } from "./controller-ui/pages/storage/ISOLibrary";
+  export { RegisterStorageModal, UploadISOModal } from "./controller-ui/pages/storage/StorageModals";
+  export { FilterChip } from "./controller-ui/pages/storage/StorageListParts";
   export { StorageDrawer, recoveryRecordText } from "./controller-ui/pages/storage/StorageDrawer";
   export { StoragePage } from "./controller-ui/pages/storage/StoragePage";
   export { storageAccess } from "./storage-model";
@@ -351,20 +353,37 @@ for (const [found, message, tone] of [
   assert.equal(degraded.nodes().filter((n) => [].concat(n.props.children ?? []).includes(reason)).length, 1);
   degraded.unmount();
   const downloading = { ...member, inventory: { managed: { iso_downloads: [{ operation_id: "op-iso", received_bytes: 42 * 1024 ** 2 }] } } };
-  for (const view of ["cards", "table"]) {
+  const fn = (t) => (typeof t === "function" ? t : typeof t?.type === "function" ? t.type : null);
+  const componentName = (t) => fn(t)?.name?.replace(/\d+$/, "");
+  const child = (view, name) => {
+    const found = view.nodes().find((n) => componentName(n.type) === name);
+    assert.ok(found, `Missing ${name}`);
+    return mountUI(fn(found.type), found.props);
+  };
+  for (const group of ["scope", "type", "none"]) {
     const scoped = StoragePage({
       ctx: { ...ctx, data: { ...ctx.data, storage: [blocked], hosts: [master, downloading] } }, clusterID: cluster.id, searchQuery: "", routeParams: new URLSearchParams(),
       conditions: [], onNotify() {}, onNavigate() {}, onOpenDrawer() {}, drawerTarget: null,
     });
     const page = mountUI(scoped.type, scoped.props);
-    page.nodes().find((n) => n.props.data?.some?.((d) => d.value === view)).props.onChange(view);
+    const ungrouped = child(page, "RepositoryList");
+    ungrouped.nodes().find((n) => n.props.data?.some?.((d) => d.value === group)).props.onChange(group);
+    ungrouped.unmount();
     page.flush();
-    assert.ok(find(page, { status: "degraded" }), view);
-    assert.ok(page.nodes().some((n) => text(n) === reason), view);
+    const list = child(page, "RepositoryList");
+    assert.equal(list.nodes().filter((n) => componentName(n.type) === "RepositoryTableRow").length, 1, group);
+    const row = child(list, "RepositoryTableRow");
+    assert.ok(find(row, { status: "degraded" }), group);
+    assert.ok(row.nodes().some((n) => text(n) === reason), group);
+    row.unmount();
+    list.unmount();
     // A download with no known size shows what arrived, never a percentage or a full bar.
-    const card = page.nodes().find((n) => n.props.download);
+    const library = child(page, "ISOLibrary");
     page.unmount();
-    const download = mountUI(card.type, card.props);
+    const live = child(library, "LiveDownload");
+    library.unmount();
+    const download = child(live, "Transfer");
+    live.unmount();
     assert.ok(download.nodes().some((n) => text(n) === "In progress") && download.nodes().some((n) => text(n) === "42 MiB"));
     assert.equal(download.nodes().some((n) => "value" in n.props), false);
     download.unmount();
@@ -640,6 +659,308 @@ for (const [found, message, tone] of [
     assert.equal(notices.at(-1), wanted);
   }
   files.unmount();
+}
+
+// UploadISOModal validates files dropped onto the page when passed via initialFile.
+{
+  const isoStore = {
+    id: "iso-store-1", cluster_id: cluster.id, host_id: master.id, name: "ISOs", kind: "nfs",
+    status: "succeeded", generation: 1, capabilities: { iso: true },
+    access: { status: "healthy", readable: true, writable: true, available_bytes: 10 * 1024 ** 3 },
+  };
+  const mountUpload = (initialFile) => mountUI(UploadISOModal, {
+    opened: true, onClose() {}, storage: [isoStore], hosts: [master], clusters: [cluster],
+    access: fullAccess, upload: null, startIsoUpload: async () => ({}), initialFile,
+    reload: async () => {}, unavailable: false, onNotify() {},
+  });
+
+  // Valid .iso at the exact minimum size (32774 bytes) is accepted and enables submit.
+  const valid = mountUpload({ name: "debian-12.iso", size: 32774, lastModified: 1700000000000 });
+  assert.equal(find(valid, { tone: "error" }), undefined);
+  assert.ok(valid.nodes().some((n) => text(n).startsWith("debian-12.iso · ")));
+  assert.equal(node(valid, { type: "submit" }).props.disabled, false);
+  valid.unmount();
+
+  // Wrong extension or size below 32774 bytes is rejected with a validation error.
+  for (const bad of [
+    { name: "notes.txt", size: 65536, lastModified: 1 },
+    { name: "tiny.iso", size: 32773, lastModified: 1 },
+  ]) {
+    const rejected = mountUpload(bad);
+    const alert = find(rejected, { tone: "error" });
+    assert.ok(alert, bad.name);
+    assert.equal(text(alert), "Choose an ISO image ending in .iso of at least 32 KiB.");
+    assert.equal(node(rejected, { type: "submit" }).props.disabled, true);
+    assert.equal(rejected.nodes().some((n) => text(n).startsWith(`${bad.name} · `)), false);
+    rejected.unmount();
+  }
+}
+
+// FilterChip shows missing active filters with 0 count via missingLabel and disables when empty.
+{
+  let props = {
+    label: "Type",
+    options: [{ value: "nfs", label: "External NFS", count: 2 }],
+    value: ["zfs"],
+    missingLabel: (kind) => (kind === "zfs" ? "ZFS Pool" : kind),
+    onChange() {},
+  };
+  let bump;
+  const view = mountUI(() => {
+    [, bump] = React.useState(0);
+    return FilterChip(props);
+  }, {});
+  const chip = () => node(view, { type: "button", className: "st-chip" });
+  assert.equal(chip().props.disabled, false);
+  assert.equal(chip().props["data-active"], true);
+  assert.equal(text(chip()), "Type: ZFS Pool");
+  const group = view.nodes().find((n) => Array.isArray(n.props.value) && typeof n.props.onChange === "function");
+  assert.deepEqual(group.props.value, ["zfs"]);
+  const missingBox = view.nodes().find((n) => n.props.value === "zfs" && n.props.label);
+  assert.ok(missingBox, "missing active value appears as a checkbox option");
+  const missingText = uiNodes(missingBox.props.label).map(text).join("") +
+    [].concat(missingBox.props.label.props.children ?? []).filter((c) => typeof c === "string").join("");
+  assert.ok(missingText.includes("ZFS Pool") && missingText.includes("0"), missingText);
+
+  // Empty options and no active selection disable the chip and keep the popover closed.
+  props = { label: "Host", options: [], value: [], onChange() {} };
+  bump((n) => n + 1);
+  view.flush();
+  assert.equal(chip().props.disabled, true);
+  assert.equal(chip().props.onClick, undefined);
+  assert.equal(chip().props["data-active"], undefined);
+  assert.equal(text(chip()), "Host");
+  assert.equal(view.nodes().find((n) => "opened" in n.props).props.opened, false);
+  view.unmount();
+}
+
+// StoragePage UI interactions: row expansion, attention pill filtering/tab switching, Show ISOs gating, and ISO drag-and-drop.
+{
+  const now = new Date().toISOString();
+  const fn = (t) => (typeof t === "function" ? t : typeof t?.type === "function" ? t.type : null);
+  const componentName = (t) => fn(t)?.name?.replace(/\d+$/, "");
+  const mountChild = (view, name, index = 0) => {
+    const matches = view.nodes().filter((n) => componentName(n.type) === name);
+    assert.ok(matches[index], `Missing ${name}[${index}]`);
+    return mountUI(fn(matches[index].type), matches[index].props);
+  };
+
+  const healthyStore = {
+    id: "store-iso", cluster_id: cluster.id, host_id: master.id, name: "Shared ISOs", kind: "nfs",
+    path: "/mnt/isos", status: "succeeded", generation: 1,
+    capabilities: { vm_disk: true, iso: true, shared: true },
+    source: { nfs: { server: "nas.local", export: "/export/isos" } },
+    access: { status: "healthy", readable: true, writable: true, observed_at: now, total_bytes: 1000, available_bytes: 600 },
+    member_access: [
+      { repository_id: "store-iso", host_id: member.id, generation: 1, identity: "id", readable: true, writable: true, qemu_writable: true, locking: true, observed_at: now },
+    ],
+  };
+  const pendingStore = {
+    id: "", operation_id: "op-new", cluster_id: cluster.id, host_id: master.id, name: "Setting up ISO", kind: "local",
+    path: "/srv/new", status: "running", generation: 0,
+    capabilities: { iso: true },
+    access: { status: "healthy", readable: true, writable: true, observed_at: now },
+  };
+  const flaggedStore = {
+    id: "store-pending", cluster_id: cluster.id, host_id: member.id, name: "Data", kind: "local",
+    path: "/srv/data", status: "succeeded", generation: 1,
+    access: { status: "healthy", readable: true, writable: true, observed_at: now, total_bytes: 1000, available_bytes: 500 },
+    recovery_manifest: { written_at: now, vms: 1, pending: [{ vm_id: "p-1", name: "old-app" }] },
+  };
+  const vm = {
+    id: "vm-1", name: "web-01", cluster_id: cluster.id, host_id: master.id, state: "running", freshness: "fresh",
+    spec: { disks: [{ name: "vda", storage_id: healthyStore.id, size_gib: 20 }] },
+  };
+  const iso = {
+    id: "iso-1", cluster_id: cluster.id, host_id: master.id, storage_id: healthyStore.id,
+    name: "debian-12.iso", file: "linux/debian-12.iso", size_bytes: 512 * 1024 ** 2, status: "succeeded",
+  };
+
+  const navigations = [];
+  const baseCtx = {
+    data: {
+      clusters: [cluster], hosts: [master, member], storage: [healthyStore, pendingStore, flaggedStore],
+      vms: [vm], operations: [], media: [iso], networks: [],
+    },
+    access: fullAccess, busy: false, unavailable: false, upload: null,
+    reload: async () => {}, dialogs: { recheckStorage() {} },
+  };
+
+  // Repository row expansion renders RepositoryDetails, and Show ISOs is gated on store.id.
+  let routeParams = new URLSearchParams();
+  let pageProps = {
+    ctx: baseCtx, clusterID: cluster.id, searchQuery: "", onSearchChange() {}, routeParams,
+    conditions: [], onNotify() {}, onNavigate: (page, params) => navigations.push([page, params]),
+    onOpenDrawer() {}, drawerTarget: null,
+  };
+  let bumpPage;
+  const page = mountUI(() => {
+    [, bumpPage] = React.useState(0);
+    const el = StoragePage(pageProps);
+    return el.type(el.props);
+  }, {});
+
+  // ISOs tab badge reflects scopedMedia.length even when on the Repositories tab.
+  const isoTab = page.nodes().find((n) => n.props.value === "isos" && n.props.leftSection);
+  assert.ok(uiNodes(isoTab.props.children).some((n) => text(n) === "1"), "ISOs tab badge shows scoped media count");
+  // ISOLibrary receives empty rows while on the Repositories tab.
+  const idleIsoPanel = page.nodes().find((n) => componentName(n.type) === "ISOLibrary");
+  assert.deepEqual(idleIsoPanel.props.rows, []);
+
+  // Inspect rows: find the healthy ISO-capable store and the initializing store without an id.
+  let list = mountChild(page, "RepositoryList");
+  const rowElements = list.nodes().filter((n) => componentName(n.type) === "RepositoryTableRow");
+  assert.equal(rowElements.length, 3);
+  const healthyEl = rowElements.find((n) => n.props.row.store.id === healthyStore.id);
+  const pendingEl = rowElements.find((n) => n.props.row.store.operation_id === pendingStore.operation_id);
+
+  // Show ISOs appears for healthyStore (has id + iso capability) and is hidden for pendingStore (empty id).
+  const healthyRowClosed = mountUI(fn(healthyEl.type), healthyEl.props);
+  assert.equal(healthyRowClosed.nodes().some((n) => componentName(n.type) === "RepositoryDetails"), false);
+  assert.ok(healthyRowClosed.nodes().some((n) => componentName(n.type) === "MenuAction" && n.props.label === "Show ISOs"));
+  const expandButton = node(healthyRowClosed, { className: "st-name" });
+  assert.equal(expandButton.props["aria-expanded"], false);
+  expandButton.props.onClick();
+  healthyRowClosed.unmount();
+
+  const pendingRow = mountUI(fn(pendingEl.type), pendingEl.props);
+  assert.equal(
+    pendingRow.nodes().some((n) => componentName(n.type) === "MenuAction" && n.props.label === "Show ISOs"),
+    false,
+    "Show ISOs is omitted when store.id is empty",
+  );
+  pendingRow.unmount();
+  list.unmount();
+
+  // After toggling expansion, RepositoryTableRow renders RepositoryDetails with VM, host access, source, and ISO summary.
+  page.flush();
+  list = mountChild(page, "RepositoryList");
+  const healthyElExpanded = list.nodes().find((n) => componentName(n.type) === "RepositoryTableRow" && n.props.row.store.id === healthyStore.id);
+  assert.equal(healthyElExpanded.props.expanded, true);
+  const healthyRowOpen = mountUI(fn(healthyElExpanded.type), healthyElExpanded.props);
+  assert.equal(node(healthyRowOpen, { className: "st-name" }).props["aria-expanded"], true);
+  const details = mountChild(healthyRowOpen, "RepositoryDetails");
+  const detailTexts = details.nodes().map(text);
+  assert.ok(detailTexts.includes("web-01"), "expanded details list attached VM");
+  assert.ok(detailTexts.includes("alpha-01.example.test"), "expanded details list owner host access");
+  assert.ok(detailTexts.includes("alpha-02.example.test"), "expanded details list member host access");
+  assert.ok(detailTexts.includes("nas.local:/export/isos"), "expanded details list repository source");
+  assert.ok(details.nodes().some((n) => text(n).startsWith("1 ISO, ")), "expanded details link to ISO count");
+  details.unmount();
+  healthyRowOpen.unmount();
+  list.unmount();
+
+  // Attention pill: starting on ISOs tab, clicking the pill switches to Repositories and filters to the matching row.
+  pageProps = { ...pageProps, routeParams: new URLSearchParams("tab=isos") };
+  bumpPage((n) => n + 1);
+  page.flush();
+  const activeIsoPanel = page.nodes().find((n) => componentName(n.type) === "ISOLibrary");
+  assert.equal(activeIsoPanel.props.rows.length, 1, "ISOLibrary receives computed rows when ISOs tab is active");
+
+  const attentionBtn = () => page.nodes().find((n) => n.props.className === "st-attention");
+  assert.equal(attentionBtn().props["aria-pressed"], false);
+  attentionBtn().props.onClick();
+  page.flush();
+  assert.deepEqual(navigations.at(-1), ["storage", { tab: "repositories", cluster: cluster.id }]);
+
+  // Simulate navigation completing to Repositories tab; pill is pressed and list is filtered to flaggedStore.
+  pageProps = { ...pageProps, routeParams: new URLSearchParams("tab=repositories") };
+  bumpPage((n) => n + 1);
+  page.flush();
+  assert.equal(attentionBtn().props["aria-pressed"], true);
+  list = mountChild(page, "RepositoryList");
+  const filteredRows = list.nodes().filter((n) => componentName(n.type) === "RepositoryTableRow");
+  assert.deepEqual(filteredRows.map((n) => n.props.row.store.id), [flaggedStore.id]);
+  list.unmount();
+
+  // Clicking the active attention pill again clears the filter.
+  attentionBtn().props.onClick();
+  page.flush();
+  assert.equal(attentionBtn().props["aria-pressed"], false);
+  list = mountChild(page, "RepositoryList");
+  assert.equal(list.nodes().filter((n) => componentName(n.type) === "RepositoryTableRow").length, 3);
+  list.unmount();
+  page.unmount();
+
+  // ISOLibrary drag-and-drop: valid single file, multi-file rejection, blocked-upload rejection, and non-file drag.
+  const makeDragEvent = (types, files = []) => {
+    let prevented = false;
+    return {
+      dataTransfer: { types, files, dropEffect: "" },
+      preventDefault() { prevented = true; },
+      get prevented() { return prevented; },
+    };
+  };
+  const mountLibrary = (uploadBlocker) => {
+    const uploaded = [], rejected = [];
+    const view = mountUI(ISOLibrary, {
+      rows: [], downloads: [], ctx: baseCtx, query: "", filters: { repository: [], status: [] },
+      onFilters() {}, onClear() {}, sort: { by: "name", desc: false }, onSort() {},
+      uploadBlocker,
+      onUpload: (file) => uploaded.push(file),
+      onDelete() {},
+      onReject: (reason) => rejected.push(reason),
+    });
+    const zone = () => node(view, { className: "st-isos" });
+    return { view, zone, uploaded, rejected };
+  };
+
+  {
+    const { view, zone, uploaded, rejected } = mountLibrary("");
+    const isoFile = { name: "debian.iso", size: 65536 };
+
+    // Non-file drags are ignored.
+    const textDrag = makeDragEvent(["text/plain"]);
+    zone().props.onDragOver(textDrag);
+    zone().props.onDrop(textDrag);
+    view.flush();
+    assert.equal(textDrag.prevented, false);
+    assert.equal(zone().props["data-dropping"], undefined);
+    assert.deepEqual(uploaded, []);
+    assert.deepEqual(rejected, []);
+
+    // Dragging a file sets copy dropEffect and dropping a single file calls onUpload.
+    const over = makeDragEvent(["Files"]);
+    zone().props.onDragOver(over);
+    view.flush();
+    assert.equal(over.prevented, true);
+    assert.equal(over.dataTransfer.dropEffect, "copy");
+    assert.equal(zone().props["data-dropping"], true);
+
+    const dropOne = makeDragEvent(["Files"], [isoFile]);
+    zone().props.onDrop(dropOne);
+    view.flush();
+    assert.equal(dropOne.prevented, true);
+    assert.equal(zone().props["data-dropping"], undefined);
+    assert.deepEqual(uploaded, [isoFile]);
+    assert.deepEqual(rejected, []);
+
+    // Dropping multiple files rejects with a clear message and does not call onUpload.
+    const dropMany = makeDragEvent(["Files"], [isoFile, { name: "other.iso", size: 65536 }]);
+    zone().props.onDrop(dropMany);
+    view.flush();
+    assert.equal(uploaded.length, 1);
+    assert.deepEqual(rejected, ["Drop one ISO image at a time."]);
+    view.unmount();
+  }
+
+  {
+    const blocker = "Storage inventory is unavailable.";
+    const { view, zone, uploaded, rejected } = mountLibrary(blocker);
+    const over = makeDragEvent(["Files"]);
+    zone().props.onDragOver(over);
+    view.flush();
+    assert.equal(over.prevented, true);
+    assert.equal(over.dataTransfer.dropEffect, "copy");
+    assert.equal(zone().props["data-dropping"], undefined, "blocked upload does not highlight drop target");
+
+    const dropBlocked = makeDragEvent(["Files"], [{ name: "debian.iso", size: 65536 }]);
+    zone().props.onDrop(dropBlocked);
+    view.flush();
+    assert.deepEqual(uploaded, []);
+    assert.deepEqual(rejected, [blocker]);
+    view.unmount();
+  }
 }
 
 console.log("Local and ZFS imports send Core's confirmation forms; the drawer shows record status");

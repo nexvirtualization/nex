@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -805,6 +806,23 @@ func TestVMsParityMemberUpdateReplayAfterRevisionBump(t *testing.T) {
 		t.Fatalf("member edit exact retry after revision bump = %d %s, want 200", w.Code, w.Body)
 	}
 
+	// A later edit enabled nesting. Only a new request inherits it.
+	applied.Revision++
+	applied.CPU.Model, applied.CPU.Nested = "host-passthrough", new(true)
+	seedClusterVMsFile(t, cfg.AgentStateDir, map[string]map[string]any{
+		vmID: {"cluster_id": "cluster-1", "vm_id": vmID, "host_id": "host-2", "state": "stopped", "spec": applied},
+	})
+	w = callLocal(s, http.MethodPut, "/api/local/v1/cluster/vms/"+vmID, reqBody, cookie, csrf, "https://core.test")
+	if w.Code != http.StatusOK {
+		t.Fatalf("retry after nesting changed = %d %s", w.Code, w.Body)
+	}
+	fresh := reqBody
+	fresh.RequestID = "edit-member-2"
+	w = callLocal(s, http.MethodPut, "/api/local/v1/cluster/vms/"+vmID, fresh, cookie, csrf, "https://core.test")
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "Nested virtualization needs") {
+		t.Fatalf("new edit kept nesting on a different CPU = %d %s", w.Code, w.Body)
+	}
+
 	// Mutated retry with the same request_id must still return 409 Conflict.
 	mutated := reqBody
 	mutated.Name = "member-vm-different"
@@ -950,11 +968,67 @@ func TestVMEditCheckKeepsStoredDiskCacheForOlderClients(t *testing.T) {
 	edit.Disks = slices.Clone(cur.Disks)
 	edit.Disks[0].Cache = "" // an older client does not send the field
 	edit.Description = "web front end"
-	spec, stops, err := validateVMEditSpec(cur.ID, cur, vmChangeRequest{VMCreateSpec: edit})
+	spec, settled, stops, err := validateVMEditSpec(cur.ID, cur, vmChangeRequest{VMCreateSpec: edit})
 	if err != nil || len(stops) != 0 {
 		t.Fatalf("an edit without the cache field reads as a change: %v %v", stops, err)
 	}
-	if spec.Disks[0].Cache != "" {
-		t.Fatalf("the forwarded request was rewritten: %+v", spec.Disks[0])
+	if spec.Disks[0].Cache != "" || settled.Disks[0].Cache != "none" {
+		t.Fatalf("the forwarded request was rewritten or settled cache was lost: spec=%+v settled=%+v", spec.Disks[0], settled.Disks[0])
+	}
+}
+
+func TestVMsParityInvalidMemberEditSkipsPeerRPC(t *testing.T) {
+	s, cfg := testService(t)
+	if err := os.MkdirAll(filepath.Join(cfg.AgentStateDir, vmhost.JournalDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	master := clusterTestStore(t, cfg.AgentStateDir, "host-1", "cluster-1")
+	if err := agent.EnsureClusterMembership(master); err != nil {
+		t.Fatal(err)
+	}
+	_, memberTLS := joinPeerMember(t, master, "host-2")
+	var peerCalls atomic.Int32
+	memberSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		peerCalls.Add(1)
+		http.Error(w, "unexpected peer RPC", http.StatusInternalServerError)
+	}))
+	memberSrv.TLS = memberTLS
+	memberSrv.StartTLS()
+	defer memberSrv.Close()
+	setMemberPeerOrigin(t, cfg.AgentStateDir, "host-2", memberSrv.URL)
+	if err := master.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	vmID := "22222222-2222-4222-8222-222222222222"
+	base := sampleVMSpec("cluster-1", "host-2", "member-vm")
+	base.ID = vmID
+	base.Revision = 1
+	seedClusterVMsFile(t, cfg.AgentStateDir, map[string]map[string]any{
+		vmID: {"cluster_id": "cluster-1", "vm_id": vmID, "host_id": "host-2", "state": "stopped", "spec": base},
+	})
+
+	cookie, csrf := loginLocal(t, s)
+	cases := []struct {
+		name   string
+		mutate func(*protocol.VMCreateSpec)
+	}{
+		{"id mismatch", func(v *protocol.VMCreateSpec) { v.ID = "44444444-4444-4444-8444-444444444444" }},
+		{"host move", func(v *protocol.VMCreateSpec) { v.HostID = "host-1" }},
+		{"start_after_create", func(v *protocol.VMCreateSpec) { v.StartAfterCreate = true }},
+		{"nested without passthrough", func(v *protocol.VMCreateSpec) { v.CPU.Model = "host-model"; v.CPU.Nested = new(true) }},
+		{"vcpu limit", func(v *protocol.VMCreateSpec) { v.CPU.Count = 65 }},
+	}
+	for i, tc := range cases {
+		edit := base
+		tc.mutate(&edit)
+		req := vmChangeRequest{RequestID: "invalid-edit-" + string(rune('a'+i)), VMCreateSpec: edit}
+		w := callLocal(s, http.MethodPut, "/api/local/v1/cluster/vms/"+vmID, req, cookie, csrf, "https://core.test")
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("%s: status = %d %s, want 400", tc.name, w.Code, w.Body)
+		}
+	}
+	if got := peerCalls.Load(); got != 0 {
+		t.Fatalf("invalid member edits made %d peer RPCs, want 0", got)
 	}
 }

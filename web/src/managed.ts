@@ -91,7 +91,7 @@ export type Media = Registration & {
   file?: string;
 };
 export type CPUFeature = { name: string; policy: "require" | "disable" };
-export type VMCPU = { count: number; sockets: number; cores: number; threads: number; model: string; features?: CPUFeature[] | null; vendor_id?: string; limit?: CPUFeature[] | null; keep?: boolean };
+export type VMCPU = { count: number; sockets: number; cores: number; threads: number; model: string; features?: CPUFeature[] | null; vendor_id?: string; limit?: CPUFeature[] | null; keep?: boolean; nested?: boolean | null };
 export type VMSpec = {
   revision?: number;
   description: string;

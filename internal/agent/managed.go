@@ -541,7 +541,7 @@ func runManagedCommand(ctx context.Context, engine *vmhost.ManagedEngine, member
 			privateReplay = exists
 		}
 	}
-	refusal := settleVMDiskCache(engine, &cmd)
+	refusal := settleVMSettings(engine, &cmd)
 	if earlier, ok, err := engine.InterruptedUpdate(ctx, cmd); err != nil && !errors.Is(err, vmhost.ErrOperationIDReused) {
 		// Task records Core cannot read say nothing about this change, which may have been made.
 		log.Printf("VM change %s is not checked against the host's saved tasks: %v", cmd.OperationID, err)

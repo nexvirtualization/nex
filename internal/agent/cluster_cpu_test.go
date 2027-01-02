@@ -974,6 +974,28 @@ func TestClusterCPUUnfitted(t *testing.T) {
 	}
 }
 
+func TestClusterCPUUnfittedIgnoresDisabledNestingFeatures(t *testing.T) {
+	baseline := protocol.CPUBaseline{Features: cpuFeatures("sse2", "require")}
+	nestingOnly := cpuFeatures("sse2", "require", "vmx", "require", "vmx-ept", "require", "svm", "require", "npt", "require")
+	withAVX2 := cpuFeatures("sse2", "require", "vmx", "require", "avx2", "require")
+	specs := []protocol.VMCreateSpec{
+		{ID: "off-nesting", Name: "off-nesting", CPU: protocol.VMCPU{Model: "qemu64", Features: nestingOnly, Nested: new(false)}},
+		{ID: "off-avx2", Name: "off-avx2", CPU: protocol.VMCPU{Model: "qemu64", Features: withAVX2, Nested: new(false)}},
+		{ID: "nil-nesting", Name: "nil-nesting", CPU: protocol.VMCPU{Model: "qemu64", Features: nestingOnly}},
+		{ID: "on-nesting", Name: "on-nesting", CPU: protocol.VMCPU{Model: "qemu64", Features: nestingOnly, Nested: new(true)}},
+	}
+	vms := []protocol.VM{
+		{ID: "off-nesting", State: "running"},
+		{ID: "off-avx2", State: "running"},
+		{ID: "nil-nesting", State: "running"},
+		{ID: "on-nesting", State: "running"},
+	}
+	want := []string{"nil-nesting", "off-avx2", "on-nesting"}
+	if got := clusterCPUUnfitted(specs, vms, baseline); !reflect.DeepEqual(got, want) {
+		t.Fatalf("unfitted = %v, want %v", got, want)
+	}
+}
+
 // A start from off fits the stopped VM's CPU before it boots, through the same durable update
 // as the cross-vendor pin.
 func TestClusterVMCPUPinFitsFeatures(t *testing.T) {

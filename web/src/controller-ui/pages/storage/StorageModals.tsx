@@ -44,7 +44,6 @@ import { ConfirmModal, InlineAlert, StatusBadge, statusTone } from "../..";
 import { allows, clusterPlace, refusal, type Access } from "../../../access";
 import { capitalize, confirmMatches, heldRequestID, sentence } from "../../../labels";
 import type {
-  ISCSIPathStatus,
   Media,
   Storage,
   StorageInitialization,
@@ -53,43 +52,60 @@ import type {
 } from "../../../managed";
 import type { Upload } from "../../../shell-types";
 import {
-  poolNeedsAttention,
+  defaultLocalStorage,
+  isSharedStorage,
+  iscsiPathSummary,
+  iscsiPortal,
   storageAccess,
   storageBlockedReason,
+  storageBrowsable,
+  storageCheckedLabel,
+  storageHostAccessRows,
+  storageKindMeta,
   storageLifecycleReady,
   storageObservationFresh,
   storageOwnerFresh,
+  storageScopeKind,
   storageServesData,
   storageSharedLVM,
+  storageSourceLabel,
+  zfsFailedDevices,
+  zfsPoolSummary,
+  type HostAccessRow,
+  type HostAccessTone,
 } from "../../../storage-model";
 import type { API, Cluster, Host, Operation } from "../../../types";
 import { formatBytes, formatDate, formatRate as formatRateBase, formatTimeLeft } from "../../format";
 import { useShareBrowser } from "./ShareBrowser";
 
 export {
+  defaultLocalStorage,
   formatBytes,
   formatTimeLeft,
+  isSharedStorage,
+  iscsiPathSummary,
+  iscsiPortal,
   storageAccess as storageAccessStatus,
   storageBlockedReason,
+  storageBrowsable,
+  storageCheckedLabel,
+  storageHostAccessRows,
+  storageKindMeta,
   storageLifecycleReady,
   storageObservationFresh,
   storageOwnerFresh,
+  storageScopeKind,
   storageServesData,
   storageSharedLVM,
+  storageSourceLabel,
+  zfsFailedDevices,
+  zfsPoolSummary,
+  type HostAccessRow,
+  type HostAccessTone,
 };
 
 
 export type StorageKind = "local" | "nfs" | "zfs" | "smb" | "iscsi";
-
-export type HostAccessTone = "ok" | "warn" | "bad" | "unknown" | "neutral";
-
-export type HostAccessRow = {
-  host: Host;
-  tone: HostAccessTone;
-  label: string;
-  detail: string;
-  paths?: { tone: HostAccessTone; text: string };
-};
 
 export type ZFSDevice = {
   by_id: string;
@@ -164,199 +180,6 @@ export function formatRate(bytesPerSecond?: number | null): string {
   return !bytesPerSecond || !Number.isFinite(bytesPerSecond) || bytesPerSecond <= 0
     ? "0 B/s"
     : formatRateBase(bytesPerSecond, "0 B/s");
-}
-
-export function isSharedStorage(s: Storage): boolean {
-  return s.kind === "nfs" || s.kind === "smb" || storageSharedLVM(s);
-}
-
-export function storageScopeKind(s: Storage): "Shared" | "Per host" | "One host" {
-  if (isSharedStorage(s)) return "Shared";
-  return s.kind === "zfs" && s.zfs_provisioned && s.zfs_scope === "cluster" ? "Per host" : "One host";
-}
-
-export function defaultLocalStorage(s: Pick<Storage, "kind" | "path">): boolean {
-  return (!s.kind || s.kind === "local") && s.path === "/var/lib/libvirt/images";
-}
-
-export function storageBrowsable(s: { kind?: string }): boolean {
-  return s.kind !== "iscsi";
-}
-
-export function storageSourceLabel(s: Storage): string {
-  const source = s.source;
-  if (source?.nfs) {
-    return `${source.nfs.server}:${source.nfs.export}${source.nfs.directory ? `/${source.nfs.directory}` : ""}`;
-  }
-  if (source?.smb) {
-    return `//${source.smb.server}/${source.smb.share}${source.smb.directory ? `/${source.smb.directory}` : ""}`;
-  }
-  if (source?.zfs) {
-    return source.zfs.dataset === source.zfs.pool ||
-      source.zfs.dataset.startsWith(`${source.zfs.pool}/`)
-      ? source.zfs.dataset
-      : `${source.zfs.pool}/${source.zfs.dataset}`;
-  }
-  if (source?.iscsi) {
-    return `${source.iscsi.target_iqn} · LUN ${source.iscsi.lun}${source.iscsi.volume_group ? ` · VG ${source.iscsi.volume_group}` : ""}`;
-  }
-  return s.path || "Source unavailable";
-}
-
-export function storageCheckedLabel(value?: string): string {
-  if (!value) return "Not checked";
-  const date = new Date(value);
-  return Number.isNaN(date.valueOf()) || date.getUTCFullYear() <= 1
-    ? "Not checked"
-    : `Checked ${date.toLocaleString()}`;
-}
-
-export function storageKindMeta(kind?: string): { label: string; color: string } {
-  switch (kind) {
-    case "iscsi":
-      return { label: "Shared iSCSI", color: "nexBlue" };
-    case "nfs":
-      return { label: "External NFS", color: "cyan" };
-    case "smb":
-      return { label: "SMB3 Share", color: "teal" };
-    case "zfs":
-      return { label: "ZFS Pool", color: "violet" };
-    default:
-      return { label: "Local", color: "gray" };
-  }
-}
-
-// iscsiPortal returns Core's canonical host:port form (lowercase host, port 3260 when
-// omitted), or "" when raw is not a plain host[:port].
-export function iscsiPortal(raw: string): string {
-  const [host, port = "3260", ...rest] = raw.trim().split(":");
-  const n = Number(port);
-  return rest.length || !/^[A-Za-z0-9.-]+$/.test(host) || !/^\d+$/.test(port) || n < 1 || n > 65535
-    ? ""
-    : `${host.toLowerCase()}:${n}`;
-}
-
-// iscsiPathSummary describes one host's reported paths to a multipath repository. A host that
-// reports no paths is unknown, never assumed healthy.
-export function iscsiPathSummary(s: Storage, reported?: ISCSIPathStatus[]): HostAccessRow["paths"] {
-  const iscsi = s.source?.iscsi;
-  if (!iscsi?.additional_portals?.length) return undefined;
-  if (!reported?.length) return { tone: "unknown", text: "Paths unknown" };
-  const portals = [iscsi.portal, ...iscsi.additional_portals];
-  const down = portals
-    .map((portal) => ({
-      portal,
-      state:
-        reported.find((p) => (iscsiPortal(p.portal) || p.portal) === (iscsiPortal(portal) || portal))
-          ?.state || "missing",
-    }))
-    .filter((p) => p.state !== "active");
-  const active = portals.length - down.length;
-  if (!down.length) return { tone: "ok", text: `${active} of ${portals.length} paths active` };
-  const lost = down.map((p) => `${p.portal} ${p.state}`).join(", ");
-  return active
-    ? { tone: "warn", text: `Degraded: ${active} of ${portals.length} paths · ${lost}` }
-    : { tone: "bad", text: `No paths active · ${lost}` };
-}
-
-export function storagePathsDegraded(s: Storage, hosts: Host[]): boolean {
-  return storageHostAccessRows(s, hosts).some((r) => r.paths?.tone === "warn" || r.paths?.tone === "bad");
-}
-
-function memberAccessState(
-  s: Storage,
-  access: NonNullable<Storage["member_access"]>[number],
-): string {
-  if (access.repository_id !== s.id || access.generation !== s.generation || !access.identity) {
-    return "pending";
-  }
-  if (access.error) return access.error;
-  if (!storageObservationFresh(access.observed_at)) return "stale";
-  return access.readable && access.writable && access.qemu_writable && access.locking
-    ? "accessible"
-    : "not accessible";
-}
-
-export function storageHostAccessRows(s: Storage, hosts: Host[]): HostAccessRow[] {
-  const clusterHosts = hosts.filter((h) => h.cluster_id === s.cluster_id && !h.revoked);
-  const owner = hosts.find((h) => h.id === s.host_id)?.hostname || s.host_id;
-  const provisioned = s.kind === "zfs" && s.zfs_provisioned;
-
-  return clusterHosts.map((host) => {
-    const paths = iscsiPathSummary(
-      s,
-      host.id === s.host_id
-        ? s.access?.iscsi_paths
-        : s.member_access?.find((item) => item.host_id === host.id)?.iscsi_paths,
-    );
-    const row = (tone: HostAccessTone, label: string, detail = ""): HostAccessRow => ({
-      host,
-      tone,
-      label,
-      detail,
-      paths: paths && (tone === "unknown" ? { tone: "unknown", text: "Paths unknown" } : paths),
-    });
-    if (
-      host.id !== s.host_id &&
-      (provisioned ? s.zfs_scope !== "cluster" : !isSharedStorage(s))
-    ) {
-      return row("neutral", "No access", `Local to ${owner}; this storage is not shared.`);
-    }
-    if (host.revoked || host.connection !== "fresh") {
-      return row("unknown", "Unknown", "The host is not reporting, so its access is not current.");
-    }
-    if (provisioned) {
-      const a = s.zfs_host_access?.find((item) => item.host_id === host.id);
-      if (!a) return row("unknown", "Unknown", "No ZFS access reported for this host.");
-      if (a.error) return row("bad", "Error", a.error);
-      if (!storageObservationFresh(a.observed_at)) {
-        return row("unknown", "Unknown", `Last report is not current · ${storageCheckedLabel(a.observed_at)}.`);
-      }
-      const free = a.available_bytes === undefined ? "" : ` · ${formatBytes(a.available_bytes)} free`;
-      return a.readable && a.writable
-        ? row("ok", "Accessible", storageCheckedLabel(a.observed_at) + free)
-        : row(
-            "bad",
-            "No access",
-            `${a.readable ? "Readable" : "Not readable"} · ${a.writable ? "writable" : "not writable"} · ${storageCheckedLabel(a.observed_at)}.`,
-          );
-    }
-    if (host.id === s.host_id) {
-      const a = s.access;
-      if (a?.status === "unavailable") {
-        return row("bad", "No access", a.error || storageCheckedLabel(a.observed_at));
-      }
-      if (!a || !storageServesData(a.status)) {
-        return row("unknown", "Unknown", a?.error || "Core has not reported current access.");
-      }
-      if (!a.readable || !a.writable) {
-        return row(
-          "bad",
-          "No access",
-          `${a.readable ? "Readable" : "Not readable"} · ${a.writable ? "writable" : "not writable"} · ${storageCheckedLabel(a.observed_at)}.`,
-        );
-      }
-      return a.status === "degraded"
-        ? row("warn", "Degraded", storageCheckedLabel(a.observed_at))
-        : row("ok", "Accessible", storageCheckedLabel(a.observed_at));
-    }
-    const member = s.member_access?.find((item) => item.host_id === host.id);
-    if (!member) {
-      return row("unknown", "Unknown", "The cluster master has not reported this host's access.");
-    }
-    const state = memberAccessState(s, member);
-    if (state === "accessible") return row("ok", "Accessible", storageCheckedLabel(member.observed_at));
-    if (state === "pending") {
-      return row("warn", "Pending", "Waiting for this host to check the current registration.");
-    }
-    if (state === "stale") {
-      return row("unknown", "Unknown", `Last report is not current · ${storageCheckedLabel(member.observed_at)}.`);
-    }
-    if (state === "not accessible") {
-      return row("bad", "No access", "This host failed a read, write, VM disk or locking check on this storage.");
-    }
-    return row("bad", "Error", state);
-  });
 }
 
 export function storageScopeBadge(
@@ -470,42 +293,10 @@ export function zfsLastScrub(scan: ZFSPoolStatus["scan"]): string {
   return `Last scrubbed ${ended || "on an unknown date"}. ${found}`;
 }
 
-export function zfsFailedDevices(pool?: ZFSPoolStatus) {
-  return (pool?.devices || [])
-    .filter((device) => device.state !== "ONLINE")
-    .map((device) => ({
-      device: device.path || device.name,
-      state: device.state,
-      parent: device.parent,
-    }));
-}
-
 export function zfsReplaceableDevices(pool?: ZFSPoolStatus) {
   return zfsFailedDevices(pool).filter(
     (device) => device.parent !== "replacing" && device.parent !== "spare",
   );
-}
-
-export function zfsPoolSummary(pool: ZFSPoolStatus): { text: string; attention: boolean } {
-  const failed = zfsFailedDevices(pool);
-  const failedNames = new Set(failed.map((item) => item.device));
-  const parts = [
-    `Pool ${pool.state.toLowerCase()}`,
-    ...failed.map((item) => `${item.device} ${item.state.toLowerCase()}`),
-  ];
-  for (const device of pool.devices || []) {
-    const errors: string[] = [];
-    if (device.read_errors && device.read_errors !== "0") errors.push(`${device.read_errors} read errors`);
-    if (device.write_errors && device.write_errors !== "0") errors.push(`${device.write_errors} write errors`);
-    if (device.checksum_errors && device.checksum_errors !== "0") {
-      errors.push(`${device.checksum_errors} checksum errors`);
-    }
-    if (!errors.length) continue;
-    const name = device.path || device.name;
-    if (failedNames.has(name)) parts.push(...errors);
-    else parts.push(name, ...errors);
-  }
-  return { text: parts.join(" · "), attention: poolNeedsAttention(pool) };
 }
 
 export function zfsLayoutValid(layout: string, devices: number): boolean {
@@ -4026,6 +3817,8 @@ export type UploadISOModalProps = {
   access: Access;
   upload: Upload | null;
   startIsoUpload: <T>(path: string, file: File) => Promise<T>;
+  /** A file dropped on the page, checked and chosen when the dialog opens. */
+  initialFile?: File | null;
   reload: () => Promise<void>;
   unavailable: boolean;
   onNotify: (message: string, tone?: "info" | "success" | "warning" | "error") => void;
@@ -4040,6 +3833,7 @@ export function UploadISOModal({
   access,
   upload,
   startIsoUpload,
+  initialFile = null,
   reload,
   unavailable,
   onNotify,
@@ -4072,13 +3866,12 @@ export function UploadISOModal({
     }
     if (!uploadWasOpenedRef.current) {
       uploadWasOpenedRef.current = true;
-      setFile(null);
-      setError("");
+      chooseFile(initialFile);
     }
     setStorageID((prev) =>
       isoStores.some((s) => s.id === prev) ? prev : isoStores[0]?.id || "",
     );
-  }, [opened, isoStores]);
+  }, [opened, isoStores, initialFile]);
 
   const uploading = upload?.state === "uploading";
 

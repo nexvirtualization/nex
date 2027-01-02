@@ -215,13 +215,35 @@ func (e *nbdReader) request(kind uint16, offset int64, into []byte) error {
 	return err
 }
 
+func (e *nbdReader) close() error {
+	var err error
+	if e.conn != nil {
+		err = e.request(nbdCmdDisconnect, 0, nil)
+	}
+	if e.stop != nil {
+		e.stop()
+	}
+	if e.conn != nil {
+		_ = e.conn.Close()
+	}
+	return err
+}
+
+func (e *nbdExport) closeExtraClients() error {
+	var err error
+	for len(e.clients) > 1 {
+		last := len(e.clients) - 1
+		err = errors.Join(err, e.clients[last].close())
+		e.clients = e.clients[:last]
+	}
+	return err
+}
+
 func (e *nbdExport) close() error {
 	var err error
 	for i := range e.clients {
-		c := &e.clients[i]
-		err = errors.Join(err, c.request(nbdCmdDisconnect, 0, nil))
-		c.stop()
-		c.conn.Close()
+		err = errors.Join(err, e.clients[i].close())
 	}
+	e.clients = nil
 	return errors.Join(err, e.server.wait())
 }

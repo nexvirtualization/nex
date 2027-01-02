@@ -37,9 +37,11 @@ import {
   hostResources,
   issueStep,
   leftOutWarning,
+  nestedHelp,
   readyHost,
   removeDisk,
   renumberBoot,
+  selectNested,
   stepIssue,
   storageFree,
   suggestName,
@@ -155,7 +157,8 @@ export function CreateVMModal({ opened, onClose, ctx, defaultClusterID, defaultH
     setPlacement(null);
     setPlacementLoading(false);
     setHeld(pending);
-    const merged: VMDraft = { ...blankDraft(), ...restored };
+    const defaults = blankDraft();
+    const merged: VMDraft = { ...defaults, ...restored, cpu: { ...defaults.cpu, ...restored.cpu } };
     const preferredHost = !pending && defaultHostID && data.hosts.some((h) => h.id === defaultHostID && h.cluster_id === id) ? defaultHostID : "";
     setDraft(preferredHost ? withHost(merged, preferredHost, clusterResources(data, id)) : merged);
     setCpuChosen(Boolean(restored.cpu?.model));
@@ -691,6 +694,16 @@ export function CreateVMModal({ opened, onClose, ctx, defaultClusterID, defaultH
             <Select aria-label="Processor model" value={fixedCPU(draft.cpu) ? "__saved-baseline" : draft.cpu.model} allowDeselect={false}
               data={cpuChoices(draft, selectedHost)} error={showIssue && issues.cpuModel}
               onChange={(v) => { if (v) { setCpuChosen(v !== "__cluster-baseline" && v !== "__saved-baseline"); setDraft((d) => withCPUModel(d, v, selectedHost)); } }} />
+            <Switch label="Nested virtualization" description={nestedHelp} checked={Boolean(draft.cpu.nested)}
+              onChange={(e) => {
+                const nested = e.currentTarget.checked;
+                if (nested) setCpuChosen(true);
+                setDraft((d) => ({
+                  ...d,
+                  cpu: selectNested(d.cpu, nested, selectedHost),
+                  ...(nested ? { left_out: undefined, left_out_generation: undefined } : {}),
+                }));
+              }} />
             {baselineWarn && <p className="gw-note">{baselineWarn}</p>}
             {leftOut && <p className="gw-issue" role="status">{leftOut}</p>}
             <p className="gw-note">{cpuMigrationHelp}</p>

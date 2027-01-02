@@ -6,10 +6,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -297,67 +297,47 @@ func TestBackupStreamRejectsIncompleteOrOversizedOutput(t *testing.T) {
 	}
 }
 
-func TestBackupStreamOverlapsVerificationAndUpload(t *testing.T) {
-	const size = 2 * backupIndexBlock
-	data := bytes.Repeat([]byte{42}, size)
-	stream := BackupStream{MaxBytes: size, Capture: func(ctx context.Context, w io.WriterAt) error {
-		if _, err := w.WriteAt(data[backupIndexBlock:], backupIndexBlock); err != nil {
-			return err
-		}
-		_, err := w.WriteAt(data[:backupIndexBlock], 0)
-		return err
-	}}
-	for _, fault := range []string{"none", "verify", "upload", "cancel"} {
-		t.Run(fault, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			defer cancel()
-			p := NewTransferProgress("backup-1")
-			body, writer := io.Pipe()
-			defer writer.Close()
-			put := func(int32, int64, []byte) error { return nil }
-			read := func(int64) (io.ReadCloser, error) { return body, nil }
-			upload := func(uploadCtx context.Context, n int64) error {
-				got, _ := p.Snapshot()
-				if n != size || !got.Verifying || got.Phase != "upload" {
-					t.Errorf("before verification: %+v", got)
-				}
-				if fault == "upload" {
-					return io.ErrShortWrite
-				}
-				if fault == "cancel" {
-					cancel()
-					<-uploadCtx.Done()
-					return uploadCtx.Err()
-				}
-				b := bytes.Clone(data)
-				if fault == "verify" {
-					b[0]++
-				}
-				if _, err := writer.Write(b); err != nil {
-					return err
-				}
-				writer.Close()
-				if fault == "verify" {
-					<-uploadCtx.Done()
-					return uploadCtx.Err()
-				}
-				return nil
-			}
-			n, digest, err := stream.Send(WithTransferProgress(ctx, p), put, read, BackupStreamOptions{Upload: upload})
-			sum := sha256.Sum256(data)
-			switch fault {
-			case "none":
-				if err != nil || n != size || digest != hex.EncodeToString(sum[:]) {
-					t.Fatalf("upload: %d %q %v", n, digest, err)
-				}
-			case "cancel":
-				if !errors.Is(err, context.Canceled) || n != 0 || digest != "" {
-					t.Fatalf("cancel: %d %q %v", n, digest, err)
-				}
-			default:
-				if ctx.Err() != nil || err == nil || n != 0 || digest != "" || fault == "upload" && !errors.Is(err, io.ErrShortWrite) || fault == "verify" && !strings.Contains(err.Error(), "different data") {
-					t.Fatalf("%s: %d %q %v", fault, n, digest, err)
-				}
+func TestValidateBackupStreams(t *testing.T) {
+	spec := json.RawMessage(`{"id":"vm-1"}`)
+	specSum := sha256.Sum256(spec)
+	diskIDSum := hex.EncodeToString(make([]byte, sha256.Size))
+	manifest := protocol.BackupManifest{
+		Version:            protocol.BackupManifestVersion,
+		RecoveryPointID:    "point-1",
+		RepositoryID:       "repo-1",
+		ClusterID:          "cluster-1",
+		SourceVMID:         "vm-1",
+		CapturedAt:         time.Now().UTC(),
+		Consistency:        protocol.BackupCaptureOnline,
+		Complete:           true,
+		Success:            1,
+		CapturedSpec:       spec,
+		SpecSHA256:         hex.EncodeToString(specSum[:]),
+		DiskIdentitySHA256: diskIDSum,
+		Disks: []protocol.BackupDiskArtifact{{
+			Target:   "vda",
+			Filename: "vda.qcow2",
+			Format:   "qcow2",
+		}},
+	}
+	noopCapture := func(context.Context, io.WriterAt) error { return nil }
+	noopOpen := func(context.Context) (BackupImage, error) { return nil, nil }
+
+	for _, tc := range []struct {
+		name    string
+		stream  BackupStream
+		wantErr bool
+	}{
+		{"capture-only", BackupStream{Target: "vda", Capture: noopCapture}, false},
+		{"open-only", BackupStream{Target: "vda", Open: noopOpen}, false},
+		{"both", BackupStream{Target: "vda", Capture: noopCapture, Open: noopOpen}, false},
+		{"neither", BackupStream{Target: "vda"}, true},
+		{"wrong-target", BackupStream{Target: "vdb", Open: noopOpen}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateBackupStreams(manifest, []BackupStream{tc.stream})
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("ValidateBackupStreams(%s) = %v, wantErr=%v", tc.name, err, tc.wantErr)
 			}
 		})
 	}

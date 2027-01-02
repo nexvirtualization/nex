@@ -209,7 +209,7 @@ func (e *ManagedEngine) removeBackupIndexes(vmID string) error {
 }
 
 // IndexedCapture reads the frozen disk and its backing chain. The caller holds
-// the snapshot and its volumes until CaptureIndexedDisk returns.
+// the snapshot and its volumes until capture returns or the opened image is closed.
 type IndexedCapture struct {
 	VMID, Scope, Point string
 	Disk               BackupDiskSource
@@ -223,24 +223,35 @@ type IndexedCapture struct {
 }
 
 func (e *ManagedEngine) CaptureIndexedDisk(ctx context.Context, c IndexedCapture) error {
-	size := c.Disk.Bytes
-	if size <= 0 || size > int64(qcowEntries)*qcowEntries*backupIndexBlock || c.Point == "" || c.Dest == nil ||
-		len(c.Backing) > 1023 || (c.Backing == "") != (c.Index == "") || c.Index == "" && c.Changed != nil {
+	if c.Dest == nil {
 		return errors.New("invalid indexed backup capture")
+	}
+	_, err := e.captureIndexedDisk(ctx, c)
+	return err
+}
+
+// OpenIndexedDisk scans the snapshot now and keeps it open for resumable reads.
+func (e *ManagedEngine) OpenIndexedDisk(ctx context.Context, c IndexedCapture) (BackupImage, error) {
+	c.Dest = nil
+	return e.captureIndexedDisk(ctx, c)
+}
+
+func (e *ManagedEngine) captureIndexedDisk(ctx context.Context, c IndexedCapture) (BackupImage, error) {
+	size := c.Disk.Bytes
+	if size <= 0 || size > int64(qcowEntries)*qcowEntries*backupIndexBlock || c.Point == "" ||
+		len(c.Backing) > 1023 || (c.Backing == "") != (c.Index == "") || c.Index == "" && c.Changed != nil {
+		return nil, errors.New("invalid indexed backup capture")
 	}
 	var index backupIndex
 	if c.Index != "" {
 		var err error
 		if index, err = loadBackupIndex(e.backupIndexPath(c.VMID, c.Scope, c.Index, c.Disk.Target), size); err != nil {
-			return err
+			return nil, err
 		}
 	} else {
 		index = newBackupIndex(size)
 	}
-	if err := writeBackupImage(ctx, e.stateDir, c, index); err != nil {
-		return err
-	}
-	return index.save(e.backupIndexPath(c.VMID, c.Scope, c.Point, c.Disk.Target))
+	return e.writeBackupImage(ctx, c, index)
 }
 
 // CaptureBytes plans the reads once while the source is frozen. An incremental
@@ -264,17 +275,18 @@ func (c *IndexedCapture) CaptureBytes(ctx context.Context) (int64, error) {
 	return total, nil
 }
 
-func copyChangedBlocks(ctx context.Context, c IndexedCapture, index backupIndex, image *backupImage) (err error) {
-	total, err := c.CaptureBytes(ctx)
-	if err != nil {
-		return err
-	}
+func copyChangedBlocks(ctx context.Context, c IndexedCapture, index backupIndex, image *backupImage, src *nbdExport, total int64) (err error) {
 	readCtx, cancelRead := context.WithCancelCause(ctx)
 	defer cancelRead(nil)
-	src, err := openNBDExport(readCtx, c.Disk, total)
-	if err != nil {
-		return err
-	}
+	// Interrupt outstanding requests on a failed scan. A successful scan leaves
+	// the export attached to the caller for as long as it needs the snapshot.
+	clients := src.clients
+	stop := context.AfterFunc(readCtx, func() {
+		for i := range clients {
+			clients[i].conn.Close()
+		}
+	})
+	defer stop()
 
 	// Each reader owns one buffer and hashes whole, non-overlapping index
 	// blocks. Only the caller may write the qcow2, in original disk order.
@@ -292,7 +304,6 @@ func copyChangedBlocks(ctx context.Context, c IndexedCapture, index backupIndex,
 		for i := range chunks {
 			chunks[i].wg.Wait()
 		}
-		err = errors.Join(err, src.close())
 	}()
 
 	progress := TransferProgressFrom(ctx)

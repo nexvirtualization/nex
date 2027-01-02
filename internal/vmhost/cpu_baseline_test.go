@@ -3,7 +3,9 @@ package vmhost
 
 import (
 	"context"
+	"encoding/xml"
 	"errors"
+	"fmt"
 	"os"
 	"reflect"
 	"slices"
@@ -224,6 +226,166 @@ func TestManagedCPUFeaturesRenderedAndVerified(t *testing.T) {
 		if err := validateManagedDefinition([]byte(changed), want); err == nil {
 			t.Fatal("changed CPU features accepted")
 		}
+	}
+}
+
+func TestNestedVirtualizationDomainXML(t *testing.T) {
+	for _, tc := range []struct {
+		model, saved, disabled string
+	}{
+		{"host-passthrough", "", "vmx svm"},
+		{"host-model", "", "vmx svm"},
+		{"max", "", "vmx svm"},
+		{"Nehalem", "", "vmx svm"},
+		{"Skylake-Client", "aes vmx vmx-ept vmx-vpid", "vmx vmx-ept vmx-vpid svm"},
+		{"EPYC", "aes svm npt nrip-save gmet x2avic v-tsc-aux bus-lock-threshold idle-hlt-intercept", "svm npt nrip-save gmet x2avic v-tsc-aux bus-lock-threshold idle-hlt-intercept vmx"},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			v := managedTestVM()
+			v.CPU.Model = tc.model
+			for _, name := range strings.Fields(tc.saved) {
+				v.CPU.Features = append(v.CPU.Features, protocol.CPUFeature{Name: name, Policy: "require"})
+			}
+			saved := slices.Clone(v.CPU.Features)
+			render := func(nested *bool, want []cpuFeatureXML) []byte {
+				t.Helper()
+				v.CPU.Nested = nested
+				b, err := testDomainXML(v, []protocol.NetworkRegistration{{Kind: "network", Source: "default"}}, []string{"/disk-0"}, "/iso")
+				if err != nil {
+					t.Fatal(err)
+				}
+				var d managedDomain
+				if err := xml.Unmarshal(b, &d); err != nil || !slices.Equal(d.CPU.Features, want) {
+					t.Fatalf("CPU features = %v, %v, want %v", d.CPU.Features, err, want)
+				}
+				return b
+			}
+			legacy := render(nil, specCPUFeatures(saved))
+			if tc.model == "host-passthrough" && !slices.Equal(render(new(true), nil), legacy) {
+				t.Fatal("enabling nesting changed passthrough XML")
+			}
+			var want []cpuFeatureXML
+			if len(saved) > 0 {
+				want = append(want, cpuFeatureXML{Name: "aes", Policy: "require"})
+			}
+			for _, name := range strings.Fields(tc.disabled) {
+				want = append(want, cpuFeatureXML{Name: name, Policy: "disable"})
+			}
+			off := render(new(false), want)
+			if !slices.Equal(v.CPU.Features, saved) {
+				t.Fatal("rendering changed the saved CPU features")
+			}
+			if validateEditedDefinition(legacy, off) == nil || validateEditedDefinition(off, legacy) == nil {
+				t.Fatal("edit missed a change in nested virtualization")
+			}
+		})
+	}
+}
+
+func TestNestedVirtualizationAtCPUFeatureLimit(t *testing.T) {
+	cpu := protocol.VMCPU{Model: "EPYC", Nested: new(false)}
+	for i := range 512 {
+		cpu.Features = append(cpu.Features, protocol.CPUFeature{Name: fmt.Sprintf("f%d", i), Policy: "require"})
+	}
+	features := domainCPUFeatures(cpu)
+	if len(features) != 514 || !sameCPUFeatures(features, features) {
+		t.Fatal("a full baseline with nesting disabled cannot match its own definition")
+	}
+}
+
+func TestIsNestingCPUFeature(t *testing.T) {
+	for _, name := range []string{"vmx", "vmx-ept", "vmx-vpid", "svm", "npt", "gmet", "idle-hlt-intercept"} {
+		if !IsNestingCPUFeature(name) {
+			t.Errorf("IsNestingCPUFeature(%q) = false, want true", name)
+		}
+	}
+	for _, name := range []string{"aes", "avx2", "sse4.2", "vmx2"} {
+		if IsNestingCPUFeature(name) {
+			t.Errorf("IsNestingCPUFeature(%q) = true, want false", name)
+		}
+	}
+}
+
+func TestNativeVMCPUCompareAppliesNestedVirtualization(t *testing.T) {
+	base := protocol.VMCPU{
+		Model: "EPYC",
+		Features: []protocol.CPUFeature{
+			{Name: "aes", Policy: "require"},
+			{Name: "svm", Policy: "require"},
+			{Name: "gmet", Policy: "require"},
+			{Name: "x2avic", Policy: "require"},
+			{Name: "v-tsc-aux", Policy: "require"},
+			{Name: "bus-lock-threshold", Policy: "require"},
+			{Name: "idle-hlt-intercept", Policy: "require"},
+			{Name: "vmx-ept", Policy: "require"},
+		},
+	}
+	capture := func(t *testing.T, cpu protocol.VMCPU) baselineCPUXML {
+		t.Helper()
+		var got baselineCPUXML
+		err := nativeVMCPUCompare(context.Background(), cpu, "q35", func(_ context.Context, args ...string) ([]byte, error) {
+			if args[0] != "hypervisor-cpu-compare" || !slices.Contains(args, "--error") || !slices.Contains(args, "q35") {
+				t.Fatalf("wrong compare %q", args)
+			}
+			b, err := os.ReadFile(args[1])
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err = parseBaselineCPUWithLimit(b, maxCPUFeatures+2)
+			if err != nil {
+				t.Fatalf("parse compared CPU: %v (%s)", err, b)
+			}
+			return []byte("compatible"), nil
+		})
+		if err != nil {
+			t.Fatalf("nativeVMCPUCompare failed: %v", err)
+		}
+		return got
+	}
+
+	off := base
+	off.Nested = new(false)
+	gotOff := capture(t, off)
+	wantOff := []cpuFeatureXML{
+		{Name: "aes", Policy: "require"},
+		{Name: "bus-lock-threshold", Policy: "disable"},
+		{Name: "gmet", Policy: "disable"},
+		{Name: "idle-hlt-intercept", Policy: "disable"},
+		{Name: "svm", Policy: "disable"},
+		{Name: "v-tsc-aux", Policy: "disable"},
+		{Name: "vmx", Policy: "disable"},
+		{Name: "vmx-ept", Policy: "disable"},
+		{Name: "x2avic", Policy: "disable"},
+	}
+	if gotOff.Model != "EPYC" || !sameCPUFeatures(gotOff.Features, wantOff) {
+		t.Fatalf("nested=false compared %+v, want %+v", gotOff.Features, wantOff)
+	}
+
+	for _, nested := range []*bool{nil, new(true)} {
+		raw := base
+		raw.Nested = nested
+		gotRaw := capture(t, raw)
+		if !sameCPUFeatures(gotRaw.Features, specCPUFeatures(base.Features)) {
+			t.Fatalf("nested=%v compared %+v, want raw features", nested, gotRaw.Features)
+		}
+	}
+
+	full := protocol.VMCPU{Model: "EPYC", Nested: new(false)}
+	for i := range maxCPUFeatures {
+		full.Features = append(full.Features, protocol.CPUFeature{Name: fmt.Sprintf("f%d", i), Policy: "require"})
+	}
+	gotFull := capture(t, full)
+	if len(gotFull.Features) != maxCPUFeatures+2 {
+		t.Fatalf("512-feature baseline with nested=false compared %d features, want %d", len(gotFull.Features), maxCPUFeatures+2)
+	}
+
+	tooMany := full
+	tooMany.Features = append(slices.Clone(full.Features), protocol.CPUFeature{Name: "overflow", Policy: "require"})
+	if err := nativeVMCPUCompare(context.Background(), tooMany, "q35", func(context.Context, ...string) ([]byte, error) {
+		t.Fatal("oversized baseline should fail before virsh")
+		return nil, nil
+	}); err == nil {
+		t.Fatal("513-feature baseline was accepted")
 	}
 }
 

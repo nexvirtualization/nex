@@ -478,3 +478,68 @@ func TestFreshControllerAdoptsReportedVMTags(t *testing.T) {
 		t.Fatalf("adopted %+v", vms)
 	}
 }
+
+func TestUpdateVMNestedVirtualization(t *testing.T) {
+	l := newManagedLab(t)
+	spec := l.spec("nested-guest")
+	spec.CPU.Model = "host-passthrough"
+	spec.CPU.Nested = new(true)
+	var created createdVM
+	read(t, l.create("nested-create", spec, 202), &created)
+	id := created.VMID
+	commands := l.report().Commands
+	if len(commands) != 1 || commands[0].VM == nil || commands[0].VM.CPU.Nested == nil || !*commands[0].VM.CPU.Nested {
+		t.Fatalf("create dispatch lost nested setting: %+v", commands)
+	}
+	applied := *commands[0].VM
+	l.reportState("running", &protocol.ManagedState{VMs: []protocol.VMCreateSpec{applied}}, protocol.Result{OperationID: commands[0].OperationID, Status: "succeeded"})
+
+	// Omitting cpu.nested inherits saved Nested: true, so an unrelated edit on host-passthrough
+	// succeeds without requiring a stop even while the VM is running.
+	omitted := applied
+	omitted.CPU.Nested = nil
+	omitted.Description = "kept nesting"
+	l.update("nested-omit-desc", id, omitted, 202)
+	commands = l.reportState("running", &protocol.ManagedState{VMs: []protocol.VMCreateSpec{applied}}).Commands
+	if len(commands) != 1 || commands[0].Kind != "vm-update" || commands[0].VM == nil || commands[0].VM.CPU.Nested != nil {
+		t.Fatalf("omitted-nested dispatch = %+v", commands)
+	}
+	applied.Revision = commands[0].VM.Revision
+	applied.Description = omitted.Description
+	l.reportState("running", &protocol.ManagedState{VMs: []protocol.VMCreateSpec{applied}}, protocol.Result{OperationID: commands[0].OperationID, Status: "succeeded"})
+
+	// Omitting cpu.nested while switching CPU model away from host-passthrough inherits Nested: true
+	// and is rejected with 400.
+	modelSwitch := applied
+	modelSwitch.CPU.Model = "host-model"
+	modelSwitch.CPU.Nested = nil
+	if r := l.update("nested-omit-model", id, modelSwitch, 400); !strings.Contains(r["error"].(string), "Nested virtualization needs the Host passthrough CPU model.") {
+		t.Fatalf("expected nested model error, got %v", r)
+	}
+
+	// Changing cpu.nested on a running VM is rejected with 409.
+	disable := applied
+	disable.CPU.Nested = new(false)
+	if r := l.update("nested-running-off", id, disable, 409); !strings.Contains(r["error"].(string), "stop the VM first to change the CPU configuration") {
+		t.Fatalf("expected running stop refusal, got %v", r)
+	}
+
+	// Changing cpu.nested on a stopped VM succeeds and dispatches vm-update.
+	l.reportState("shut off", &protocol.ManagedState{VMs: []protocol.VMCreateSpec{applied}})
+	l.update("nested-stopped-off", id, disable, 202)
+	commands = l.reportState("shut off", &protocol.ManagedState{VMs: []protocol.VMCreateSpec{applied}}).Commands
+	if len(commands) != 1 || commands[0].Kind != "vm-update" || commands[0].VM == nil || commands[0].VM.CPU.Nested == nil || *commands[0].VM.CPU.Nested {
+		t.Fatalf("stopped disable dispatch = %+v", commands)
+	}
+	applied = *commands[0].VM
+	l.reportState("shut off", &protocol.ManagedState{VMs: []protocol.VMCreateSpec{applied}}, protocol.Result{OperationID: commands[0].OperationID, Status: "succeeded"})
+
+	// Re-enabling cpu.nested on a stopped VM also succeeds and dispatches vm-update.
+	enable := applied
+	enable.CPU.Nested = new(true)
+	l.update("nested-stopped-on", id, enable, 202)
+	commands = l.reportState("shut off", &protocol.ManagedState{VMs: []protocol.VMCreateSpec{applied}}).Commands
+	if len(commands) != 1 || commands[0].Kind != "vm-update" || commands[0].VM == nil || commands[0].VM.CPU.Nested == nil || !*commands[0].VM.CPU.Nested {
+		t.Fatalf("stopped enable dispatch = %+v", commands)
+	}
+}

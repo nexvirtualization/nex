@@ -242,16 +242,19 @@ func prepareSnapshotBackup(ctx context.Context, s *Store, engine *vmhost.Managed
 		total += n
 		maxBytes := vmhost.BackupCaptureMaxBytes(disk.Bytes, n, cbt.ParentID != "" && capture.Changed == nil)
 		artifacts = append(artifacts, protocol.BackupDiskArtifact{Target: disk.Target, Filename: disk.Target + ".qcow2", Format: "qcow2"})
-		streams = append(streams, vmhost.BackupStream{Target: disk.Target, MaxBytes: maxBytes, Capture: func(captureCtx context.Context, w io.WriterAt) error {
-			capture.Dest = w
-			return engine.CaptureIndexedDisk(captureCtx, capture)
-		}})
+		streams = append(streams, vmhost.BackupStream{
+			Target: disk.Target, MaxBytes: maxBytes,
+			Capture: func(captureCtx context.Context, w io.WriterAt) error {
+				c := capture
+				c.Dest = w
+				return engine.CaptureIndexedDisk(captureCtx, c)
+			},
+			Open: func(captureCtx context.Context) (vmhost.BackupImage, error) {
+				return engine.OpenIndexedDisk(captureCtx, capture)
+			},
+		})
 	}
-	work := 2 * total // capture and verification
-	if _, drive := backend.(gdriveBackupStorage); drive {
-		work += total // upload the verified local disk
-	}
-	vmhost.TransferProgressFrom(ctx).Step(0, 100, work)
+	vmhost.TransferProgressFrom(ctx).Step(0, 100, 2*total)
 	m, err := vmhost.BuildBackupManifest(point, run.RepositoryID, s.State.ClusterID, vm.ID, vm.Name, snap.Consistency, identity, vm, artifacts, snap.Firmware)
 	if err != nil {
 		return empty, nil, err

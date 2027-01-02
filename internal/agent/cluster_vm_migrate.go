@@ -1118,7 +1118,9 @@ func prepareClusterVMMigration(ctx context.Context, s *Store, membership protoco
 // so it boots with a CPU both hosts present identically and can move live afterwards; a start
 // from off gives it one too (ClusterVMCPUPin). A host whose vendor cannot be read leaves the
 // decision to libvirt. A stopped VM's CPU is also fitted to the cluster's current hosts
-// (clusterFitCPU), as a start from off would.
+// (clusterFitCPU), as a start from off would. A live move with nested virtualization on an AMD
+// source host is refused before reading the target's vendor, wrapped in targetRefusal so
+// evacuation and HA treat it as permanent rather than retrying.
 func clusterVMMigrationCPU(ctx context.Context, s *Store, membership protocol.ClusterMembership, id string, p *clusterVMPendingMigration, live bool) (protocol.VMCPU, error) {
 	cpu := p.Next.CPU
 	if baseline, ok := lastClusterCPUBaseline(s); ok && !live {
@@ -1128,12 +1130,20 @@ func clusterVMMigrationCPU(ctx context.Context, s *Store, membership protocol.Cl
 	if cpu.VendorID != "" || !live && !named {
 		return cpu, nil
 	}
+	source, err := clusterMigrationHostVendor(ctx, s, membership, p.SourceHostID)
+	if err != nil {
+		return cpu, nil
+	}
+	if live {
+		if err := nestedLiveMoveRefusal(cpu, source); err != nil {
+			return cpu, targetRefusal(err)
+		}
+	}
 	target, err := clusterMigrationHostVendor(ctx, s, membership, p.TargetHostID)
 	if err != nil {
 		return cpu, nil
 	}
-	source, err := clusterMigrationHostVendor(ctx, s, membership, p.SourceHostID)
-	if err != nil || source == target {
+	if source == target {
 		return cpu, nil
 	}
 	if !live {

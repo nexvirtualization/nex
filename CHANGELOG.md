@@ -5,6 +5,18 @@ Notable changes to Nex, newest first. Versions follow [Semantic Versioning](http
 
 ## [Unreleased]
 
+## [0.11.10-pre1] - 2027-01-02
+
+### Minor Feature
+
+- **Storage.** The Storage page is now one list you can sort, filter and group. Open a repository in the list to see its VMs, host access and source details, and use the buttons on each row for common actions. The ISO list can be sorted and filtered by repository, and you can drop an ISO file on it to start an upload. Storage also has a new icon.
+- **Nested virtualization.** Let a VM run its own VMs with Host passthrough. Update every host first so all hosts can read the VM's shared-storage recovery record.
+- **Google Drive backups.** Core streams VM disks directly from the snapshot, so the host no longer needs space for a copy of the largest disk.
+
+### Bug Fixes
+
+- **VM creation recovery.** Creating a VM on shared storage with network adapters now clears its **Needs attention** state automatically once the host confirms the change with the cluster master.
+
 ## [0.11.9-pre1] - 2027-01-02
 
 ### Minor Feature

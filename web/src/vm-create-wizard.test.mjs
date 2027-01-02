@@ -157,6 +157,28 @@ const resources = { hosts: [hostA], storage: [repo("repo-1")], networks: nets, m
     inventory: { ...hostA.inventory, cpu_baseline: { machine: "q35", error: "Cluster CPU baseline unavailable" } },
   });
   const placed = { ...m.blankDraft(), host_id: "host-a" };
+  assert.equal(placed.cpu.nested, false);
+
+  // selectNested preserves saved baseline fields on false, switches to host-passthrough on true, and omits nested on undefined.
+  {
+    const baselineCPU = {
+      count: 2, sockets: 0, cores: 0, threads: 0, model: "Haswell-v4",
+      features: requireFeatures("aes"), vendor_id: "GenuineIntel", limit: requireFeatures("avx2"), keep: true,
+    };
+    const explicitOff = m.selectNested(baselineCPU, false, hostA);
+    assert.deepEqual(explicitOff, { ...baselineCPU, nested: false });
+    const explicitOn = m.selectNested(explicitOff, true, hostA);
+    assert.equal(explicitOn.model, "host-passthrough");
+    assert.equal(explicitOn.nested, true);
+    assert.equal(explicitOn.features, undefined);
+    assert.equal(explicitOn.vendor_id, undefined);
+    assert.equal(explicitOn.limit, undefined);
+    assert.equal(explicitOn.keep, undefined);
+    const modelDecided = m.selectNested(explicitOn, undefined, hostA);
+    assert.equal("nested" in modelDecided, false);
+    assert.equal(modelDecided.model, "host-passthrough");
+    assert.equal("nested" in m.selectNested({ ...baselineCPU, nested: null }, undefined, hostA), false);
+  }
 
   // Without a baseline, an unchosen draft falls back to host-model and bails out by reference on unchanged polls.
   const noBaseline = m.withHostCPU(placed, hostA, false);
@@ -376,7 +398,7 @@ async function finale(view) {
   // The host reports no cluster CPU baseline, so the CPU defaults to host-model.
   assert.deepEqual(body, {
     host_id: "host-a", name: "win-01", description: "test box", guest_os: "windows",
-    cpu: { count: 4, sockets: 0, cores: 0, threads: 0, model: "host-model" },
+    cpu: { count: 4, sockets: 0, cores: 0, threads: 0, model: "host-model", nested: false },
     memory: { mode: "dedicated", size_mib: 8192 },
     disks: [
       { storage_id: "repo-1", name: "win-01-disk1", size_gib: 40, bus: "virtio", thin: true, boot_order: 2, cache: "none" },
@@ -442,6 +464,21 @@ async function finale(view) {
     return { model, ...(features && { features, machine: boot.machine }), ...(vendor_id && { vendor_id }) };
   };
 
+  const nested = await openTune(reporting(intel, "node-b"));
+  const toggle = () => byLabel(nested.view, "Nested virtualization").props;
+  assert.equal(toggle().checked, false);
+  toggle().onChange({ currentTarget: { checked: true } });
+  nested.view.flush();
+  assert.equal(warning(nested), undefined);
+  chooseCPU(nested, "__cluster-baseline");
+  assert.equal(toggle().checked, false);
+  toggle().onChange({ currentTarget: { checked: true } });
+  nested.view.flush();
+  await report(nested, reporting(newerIntel));
+  assert.equal(toggle().checked, true);
+  assert.deepEqual(await created(nested), { model: "host-passthrough" });
+  assert.equal(nested.posts[0].cpu.nested, true);
+
   // Live report progression: warning tracks excluded hosts on tune and review, survives unreadable reports,
   // and keeps tracking after switching away to host-passthrough and back to the cluster baseline.
   const live = await openTune(reporting(newerIntel, "node-b", "node-c"));
@@ -496,6 +533,7 @@ async function finale(view) {
 // A request left without a final response opens on the retry view and resends the saved request.
 {
   const saved = { ...m.blankDraft(), host_id: "host-a", name: "held-vm", cluster_id: cluster.id };
+  delete saved.cpu.nested;
   session.set(`nex-pending/operator/${cluster.id}`, JSON.stringify({ vm: { id: "req-held", payload: JSON.stringify(saved) } }));
   const { view, posts } = setup();
   await view.settle();
@@ -506,6 +544,7 @@ async function finale(view) {
   assert.equal(posts.length, 1);
   assert.equal(posts[0].request_id, "req-held");
   assert.equal(posts[0].name, "held-vm");
+  assert.equal("nested" in posts[0].cpu, false);
   assert.equal(session.get(`nex-pending/operator/${cluster.id}`), "{}", "an answered request is released");
   view.unmount();
 }
@@ -532,6 +571,19 @@ async function finale(view) {
   assert.ok(find(view, (n) => textOf(n) === "You don't have permission to create VMs in this cluster."));
   assert.equal(find(view, (n) => textOf(n) === "Create VM"), undefined);
   assert.equal(posts.length, 0);
+  view.unmount();
+}
+
+// A failed creation from an older wizard starts a new request when reopened.
+{
+  const draft = m.withHost({ ...m.blankDraft(), name: "web" }, "host-a", resources);
+  delete draft.cpu.nested;
+  session.set("nex-vm-reopen", JSON.stringify({ ...draft, cluster_id: cluster.id }));
+  const { view, posts } = setup();
+  await view.settle();
+  find(view, (n) => textOf(n) === "Create VM").props.onClick();
+  await finale(view);
+  assert.equal(posts[0].cpu.nested, false);
   view.unmount();
 }
 

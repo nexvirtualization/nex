@@ -58,7 +58,8 @@ assert.equal(m.deleteOutcome("a", undefined, new TypeError("Failed to fetch")).s
 // iSCSI portal parsing and multipath status summaries.
 {
   const p = await bundleExports(
-    `export { iscsiPortal, iscsiPathSummary, storageHostAccessRows, storagePathsDegraded } from "./controller-ui/pages/storage/StorageModals";`,
+    `export { iscsiPortal, iscsiPathSummary, storageHostAccessRows } from "./controller-ui/pages/storage/StorageModals";
+     export { attentionItems, flagLabel, repositoryRows } from "./controller-ui/pages/storage/storage-view";`,
     "storage-paths",
   );
   assert.equal(p.iscsiPortal("10.0.1.20"), "10.0.1.20:3260");
@@ -90,8 +91,18 @@ assert.equal(m.deleteOutcome("a", undefined, new TypeError("Failed to fetch")).s
   };
   const rows = p.storageHostAccessRows(repo, hosts);
   assert.deepEqual(rows.map((r) => r.paths?.text), ["Degraded: 1 of 2 paths · 10.0.1.1:3260 missing", "Paths unknown", "Paths unknown"]);
-  assert.equal(p.storagePathsDegraded(repo, hosts), true);
-  assert.equal(p.storagePathsDegraded({ ...repo, source: single.source }, hosts), false);
+  const onePath = { ...repo, source: single.source };
+  assert.ok(p.storageHostAccessRows(onePath, hosts).every((r) => r.paths === undefined));
+
+  // The Storage list flags lost paths, and a member that lost access to storage its owner reports healthy.
+  const list = (store) => p.repositoryRows({ vms: [], hosts, clusters: [{ id: "c", name: "C" }] }, [store], false);
+  assert.deepEqual(list(onePath)[0].attention, []);
+  assert.deepEqual(list(repo)[0].flags.map(p.flagLabel), ["Paths degraded"]);
+  const [member, ...others] = repo.member_access;
+  const refused = list({ ...onePath, member_access: [{ ...member, writable: false }, ...others] });
+  assert.deepEqual(refused[0].flags.map(p.flagLabel), ["Host access problem"]);
+  assert.match(refused[0].reason, /^b: This host failed/);
+  assert.equal(p.attentionItems(refused)[0].label, "1 with a host access problem");
 }
 
 console.log("Storage volume model checks passed");

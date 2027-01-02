@@ -69,12 +69,10 @@ import {
   defaultLocalStorage,
   formatBytes,
   storageAccessStatus,
-  storageBlockedReason,
   storageBrowsable,
   storageCheckedLabel,
   storageHostAccessRows,
   storageKindMeta,
-  storageLifecycleReady,
   storageObservationFresh,
   storageOwnerFresh,
   storageScopeBadge,
@@ -84,7 +82,7 @@ import {
   zfsReplaceableDevices,
   zfsScanProgress,
 } from "./StorageModals";
-import { storageImportVMsBlocker } from "./StorageImportModal";
+import { repositoryBlockers } from "./storage-view";
 
 // File browser types and helpers
 
@@ -1731,19 +1729,18 @@ export function StorageDrawer({
   const replaceWhy = (canErase ? "" : refusal("erase disks")) || manageWhy;
 
   const ownerFresh = storageOwnerFresh(store, ctx.data.hosts);
-  const lifecycleReady = storageLifecycleReady(store);
-  const lifecycleWhy = !ownerFresh
-    ? storageBlockedReason(store, ctx.data.hosts)
-    : !lifecycleReady
-      ? "Wait for this repository to finish setting up."
-      : "";
+  const blockers = repositoryBlockers(store, {
+    data: { clusters: ctx.data.clusters, hosts: ctx.data.hosts },
+    access: ctx.access,
+    unavailable: ctx.unavailable,
+    busy: ctx.busy,
+  });
 
   const kindMeta = storageKindMeta(store.kind);
   const scopeMeta = storageScopeBadge(store, ctx.data.hosts);
   const accessStatus = ownerFresh ? storageAccessStatus(store) : "stale";
   const hostRows = storageHostAccessRows(store, ctx.data.hosts);
   const pendingVMs = store.recovery_manifest?.pending || [];
-  const importVMsBlocker = storageImportVMsBlocker(store, master, manageWhy);
 
   const totalBytes = store.access?.total_bytes ?? 0;
   const freeBytes = store.access?.available_bytes;
@@ -1794,7 +1791,7 @@ export function StorageDrawer({
               {pendingVMs.length > 0 && onImportVMs && (
                 <Tooltip
                   label={
-                    importVMsBlocker ||
+                    blockers.importVMs ||
                     `Import ${pendingVMs.length} awaiting VM${pendingVMs.length === 1 ? "" : "s"}`
                   }
                   withArrow
@@ -1803,48 +1800,38 @@ export function StorageDrawer({
                     size="xs"
                     color="nexBlue"
                     leftSection={<IconImportVms size={14} />}
-                    disabled={ctx.busy || ctx.unavailable || Boolean(importVMsBlocker)}
+                    disabled={Boolean(blockers.importVMs)}
                     onClick={() => onImportVMs(store)}
                   >
                     Import VMs ({pendingVMs.length})
                   </Button>
                 </Tooltip>
               )}
-              <Tooltip label={manageWhy || lifecycleWhy || "Recheck storage access"} withArrow>
+              <Tooltip label={blockers.recheck || "Recheck storage access"} withArrow>
                 <Button
                   size="xs"
                   variant="light"
                   color="nexBlue"
                   leftSection={<IconRefresh size={14} />}
-                  disabled={ctx.busy || ctx.unavailable || Boolean(manageWhy || lifecycleWhy)}
+                  disabled={Boolean(blockers.recheck)}
                   onClick={() => ctx.dialogs.recheckStorage(store.id)}
                 >
                   Recheck access
                 </Button>
               </Tooltip>
-              <Tooltip label={manageWhy || lifecycleWhy || "Edit or rename storage"} withArrow>
+              <Tooltip label={blockers.edit || "Edit or rename storage"} withArrow>
                 <Button
                   size="xs"
                   variant="default"
                   leftSection={<IconEdit size={14} />}
-                  disabled={
-                    ctx.busy ||
-                    ctx.unavailable ||
-                    store.tombstone ||
-                    Boolean(manageWhy || lifecycleWhy)
-                  }
+                  disabled={Boolean(blockers.edit)}
                   onClick={() => onEditStorage(store)}
                 >
                   Edit
                 </Button>
               </Tooltip>
               <Tooltip
-                label={
-                  deleteWhy ||
-                  (defaultLocalStorage(store)
-                    ? "Default host storage cannot be detached."
-                    : lifecycleWhy || "Detach storage configuration")
-                }
+                label={blockers.detach || "Detach storage configuration"}
                 withArrow
               >
                 <Button
@@ -1852,13 +1839,7 @@ export function StorageDrawer({
                   variant="light"
                   color="red"
                   leftSection={<IconDelete size={14} />}
-                  disabled={
-                    ctx.busy ||
-                    ctx.unavailable ||
-                    store.tombstone ||
-                    defaultLocalStorage(store) ||
-                    Boolean(deleteWhy || lifecycleWhy)
-                  }
+                  disabled={Boolean(blockers.detach)}
                   onClick={() => onDeleteStorage(store)}
                 >
                   Detach
@@ -1905,7 +1886,7 @@ export function StorageDrawer({
                 {onImportVMs && (
                   <Tooltip
                     label={
-                      importVMsBlocker ||
+                      blockers.importVMs ||
                       `Map networks and import ${pendingVMs.length} awaiting VM${pendingVMs.length === 1 ? "" : "s"}`
                     }
                     withArrow
@@ -1913,7 +1894,7 @@ export function StorageDrawer({
                     <Button
                       size="compact-xs"
                       color="nexBlue"
-                      disabled={ctx.busy || ctx.unavailable || Boolean(importVMsBlocker)}
+                      disabled={Boolean(blockers.importVMs)}
                       onClick={() => onImportVMs(store)}
                     >
                       Import VMs
@@ -2041,9 +2022,7 @@ export function StorageDrawer({
                         variant="light"
                         color="nexBlue"
                         leftSection={<IconRefresh size={14} />}
-                        disabled={
-                          ctx.busy || ctx.unavailable || Boolean(manageWhy || lifecycleWhy)
-                        }
+                        disabled={Boolean(blockers.recheck)}
                         onClick={() => ctx.dialogs.recheckStorage(store.id)}
                       >
                         Recheck

@@ -7468,7 +7468,7 @@ func renderManagedDomainXML(compact bool, v protocol.VMCreateSpec, nets []protoc
 		// named baseline, so check=full refuses even models libvirt marks usable=yes.
 		d.CPU = managedCPU{Mode: "custom", Match: "exact", Check: "partial", Model: &cpuModelXML{Fallback: "forbid", VendorID: v.CPU.VendorID, Value: v.CPU.Model}, Topology: &managedTopology{sockets, cores, threads}}
 	}
-	d.CPU.Features = specCPUFeatures(v.CPU.Features)
+	d.CPU.Features = domainCPUFeatures(v.CPU)
 	scsi := 0
 	for i, disk := range v.Disks {
 		x := managedDisk{Type: "file", Device: "disk", Driver: driverXML{Name: "qemu", Type: "qcow2", Cache: disk.Cache}, Source: &sourceXML{File: disks[i]}, Target: targetXML{Dev: targets[i], Bus: disk.Bus}}
@@ -8066,7 +8066,7 @@ func managedCapacityAt(ctx context.Context, stateDir string, v *protocol.VMCreat
 		}
 	}
 	if len(v.CPU.Features) > 0 && (!restore || notes != nil) {
-		if err := NativeCPUCompare(ctx, v.CPU.Model, v.CPU.Features, managedMachine(*v)); err != nil {
+		if err := NativeVMCPUCompare(ctx, v.CPU, managedMachine(*v)); err != nil {
 			if !restore {
 				return err
 			}
@@ -10859,7 +10859,7 @@ func powerVMObserved(ctx context.Context, p protocol.VMPowerRequest, spec *proto
 			}
 		}
 		if len(spec.CPU.Features) > 0 {
-			if err := NativeCPUCompare(ctx, spec.CPU.Model, spec.CPU.Features, managedMachine(*spec)); err != nil {
+			if err := NativeVMCPUCompare(ctx, spec.CPU, managedMachine(*spec)); err != nil {
 				return err
 			}
 		}

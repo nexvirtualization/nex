@@ -2331,7 +2331,11 @@ func (c *Controller) updateVM(w http.ResponseWriter, r *http.Request, user, csrf
 	// Compare as Core will apply it, but forward the request as sent: Core compares a retried
 	// request with the one it already ran.
 	settled := spec
-	protocol.ApplyDiskCache(&cur, &settled)
+	protocol.KeepUnsentSettings(&cur, &settled)
+	if err := protocol.ValidateVMSpec(settled); err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
 	stops, err := protocol.NeedsStop(cur, settled)
 	if err != nil {
 		fail(w, 400, err.Error())

@@ -26,8 +26,10 @@ type baselineCPUXML struct {
 	Features []cpuFeatureXML `xml:"feature"`
 }
 
-func normalizeCPUFeatures(features []cpuFeatureXML) ([]cpuFeatureXML, error) {
-	if len(features) > 512 {
+const maxCPUFeatures = 512
+
+func normalizeCPUFeatures(features []cpuFeatureXML, limit int) ([]cpuFeatureXML, error) {
+	if len(features) > limit {
 		return nil, errors.New("CPU feature limit exceeded")
 	}
 	out := append([]cpuFeatureXML{}, features...)
@@ -48,15 +50,61 @@ func specCPUFeatures(features []protocol.CPUFeature) []cpuFeatureXML {
 	}
 	return out
 }
+
+// IsNestingCPUFeature reports whether name is a hardware virtualization feature
+// disabled on the guest domain when nested virtualization is off.
+func IsNestingCPUFeature(name string) bool {
+	switch name {
+	case "vmx", "svm",
+		"npt", "lbrv", "svm-lock", "nrip-save", "tsc-scale", "vmcb-clean", "flushbyasid",
+		"decodeassists", "pause-filter", "pfthreshold", "avic", "v-vmsave-vmload", "vgif",
+		"gmet", "x2avic", "vnmi", "v-tsc-aux", "svme-addr-chk", "bus-lock-threshold", "idle-hlt-intercept":
+		return true
+	}
+	return strings.HasPrefix(name, "vmx-")
+}
+
+// Only the domain hides nesting. Keep the saved baseline intact for CPU comparisons.
+func domainCPUFeatures(cpu protocol.VMCPU) []cpuFeatureXML {
+	out := specCPUFeatures(cpu.Features)
+	if cpu.Nested == nil || *cpu.Nested {
+		return out
+	}
+	// QEMU drops dependent features too. Match the policies libvirt reports on the running VM.
+	var vmx, svm bool
+	for i, f := range out {
+		if !IsNestingCPUFeature(f.Name) {
+			continue
+		}
+		if f.Name == "vmx" {
+			vmx = true
+		} else if f.Name == "svm" {
+			svm = true
+		}
+		out[i].Policy = "disable"
+	}
+	if !vmx {
+		out = append(out, cpuFeatureXML{Name: "vmx", Policy: "disable"})
+	}
+	if !svm {
+		out = append(out, cpuFeatureXML{Name: "svm", Policy: "disable"})
+	}
+	return out
+}
+
 func sameCPUFeatures(a, b []cpuFeatureXML) bool {
-	left, err := normalizeCPUFeatures(a)
+	// A domain may add vmx and svm to a full baseline.
+	left, err := normalizeCPUFeatures(a, maxCPUFeatures+2)
 	if err != nil {
 		return false
 	}
-	right, err := normalizeCPUFeatures(b)
+	right, err := normalizeCPUFeatures(b, maxCPUFeatures+2)
 	return err == nil && reflect.DeepEqual(left, right)
 }
 func parseBaselineCPU(b []byte) (baselineCPUXML, error) {
+	return parseBaselineCPUWithLimit(b, maxCPUFeatures)
+}
+func parseBaselineCPUWithLimit(b []byte, limit int) (baselineCPUXML, error) {
 	var cpu baselineCPUXML
 	if len(b) > 1<<20 || xml.Unmarshal(b, &cpu) != nil {
 		return cpu, errors.New("invalid native CPU XML")
@@ -70,7 +118,7 @@ func parseBaselineCPU(b []byte) (baselineCPUXML, error) {
 		return cpu, errors.New("invalid CPU vendor")
 	}
 	var err error
-	cpu.Features, err = normalizeCPUFeatures(cpu.Features)
+	cpu.Features, err = normalizeCPUFeatures(cpu.Features, limit)
 	return cpu, err
 }
 func cpuMachine(machine string) (string, error) {
@@ -306,7 +354,7 @@ func nativeExpandedGuestCPU(ctx context.Context, model string, baseline protocol
 	if baseline.Error != "" || !protocol.ValidCPUModel(baseline.Model) {
 		return out, errors.New("cannot confirm a CPU model every host supports")
 	}
-	features, err := normalizeCPUFeatures(specCPUFeatures(baseline.Features))
+	features, err := normalizeCPUFeatures(specCPUFeatures(baseline.Features), maxCPUFeatures)
 	if err != nil || len(features) == 0 {
 		return out, errors.New("invalid native CPU baseline features")
 	}
@@ -347,15 +395,31 @@ func NativeCPUCompare(ctx context.Context, model string, features []protocol.CPU
 	return nativeCPUCompare(ctx, model, features, machine, managedVirsh)
 }
 func nativeCPUCompare(ctx context.Context, model string, features []protocol.CPUFeature, machine string, query func(context.Context, ...string) ([]byte, error)) error {
+	return nativeCPUCompareFeatures(ctx, model, specCPUFeatures(features), maxCPUFeatures, machine, query)
+}
+
+// NativeVMCPUCompare checks the guest CPU definition a VM will actually run with
+// (including disabled nesting features when cpu.Nested is false) against this host's KVM runtime.
+func NativeVMCPUCompare(ctx context.Context, cpu protocol.VMCPU, machine string) error {
+	return nativeVMCPUCompare(ctx, cpu, machine, managedVirsh)
+}
+func nativeVMCPUCompare(ctx context.Context, cpu protocol.VMCPU, machine string, query func(context.Context, ...string) ([]byte, error)) error {
+	if len(cpu.Features) > maxCPUFeatures {
+		return errors.New("CPU feature limit exceeded")
+	}
+	return nativeCPUCompareFeatures(ctx, cpu.Model, domainCPUFeatures(cpu), maxCPUFeatures+2, machine, query)
+}
+
+func nativeCPUCompareFeatures(ctx context.Context, model string, features []cpuFeatureXML, limit int, machine string, query func(context.Context, ...string) ([]byte, error)) error {
 	machine, err := cpuMachine(machine)
 	if err != nil {
 		return err
 	}
-	raw, err := xml.Marshal(baselineCPUXML{Model: model, Features: specCPUFeatures(features)})
+	raw, err := xml.Marshal(baselineCPUXML{Model: model, Features: features})
 	if err != nil {
 		return err
 	}
-	cpu, err := parseBaselineCPU(raw)
+	cpu, err := parseBaselineCPUWithLimit(raw, limit)
 	if err != nil {
 		return err
 	}

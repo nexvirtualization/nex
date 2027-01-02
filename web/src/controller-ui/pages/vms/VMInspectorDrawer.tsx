@@ -145,11 +145,13 @@ import {
   fixedCPU,
   guestNames,
   mediaUsable,
+  nestedHelp,
   networkUsable,
   readyHost,
   recommendedCPU,
   secureBootText,
   selectCPU,
+  selectNested,
   topologyIssue,
   tpmText,
   vmNameIssue,
@@ -1888,6 +1890,7 @@ function HardwareEditorBody({
     (diskMigrating(vm, data.hosts.find(h => h.id === vm.host_id), data.operations)
       ? "Wait for disk migration to finish before editing hardware." : "");
   const readOnly = Boolean(blocker);
+  const cpuLocked = readOnly || vm.state !== "shut off" || working;
   const checksumLocked =
     readOnly ||
     working ||
@@ -2242,7 +2245,7 @@ function HardwareEditorBody({
               <Select
                 size="xs"
                 label="CPU model"
-                disabled={readOnly || vm.state !== "shut off" || working}
+                disabled={cpuLocked}
                 value={fixedCPU(draft.cpu) ? "__saved-baseline" : draft.cpu.model}
                 onChange={(val) => {
                   if (!val) return;
@@ -2310,12 +2313,47 @@ function HardwareEditorBody({
               </Text>
             )}
 
+            {spec.cpu.nested == null || draft.cpu.nested == null ? (
+              <Select
+                size="xs"
+                label="Nested virtualization"
+                description={
+                  draft.cpu.nested == null ? "Currently decided by the CPU model." : nestedHelp
+                }
+                disabled={cpuLocked}
+                value={draft.cpu.nested == null ? "model" : draft.cpu.nested ? "on" : "off"}
+                onChange={(val) => {
+                  if (!val) return;
+                  const next = val === "on" ? true : val === "off" ? false : undefined;
+                  setDraft((d) => ({ ...d, cpu: selectNested(d.cpu, next, host) }));
+                }}
+                data={[
+                  { value: "model", label: "Decided by CPU model" },
+                  { value: "off", label: "Off" },
+                  { value: "on", label: "On" },
+                ]}
+                allowDeselect={false}
+              />
+            ) : (
+              <Switch
+                size="xs"
+                label="Nested virtualization"
+                description={nestedHelp}
+                disabled={cpuLocked}
+                checked={Boolean(draft.cpu.nested)}
+                onChange={(e) => {
+                  const nested = e.currentTarget.checked;
+                  setDraft((d) => ({ ...d, cpu: selectNested(d.cpu, nested, host) }));
+                }}
+              />
+            )}
+
             {fixedCPU(draft.cpu) && (
               <Switch
                 size="xs"
                 label="Keep this CPU when hosts change"
                 description="Nex won't adjust it to suit every host, so this VM may not run on some of them."
-                disabled={readOnly || vm.state !== "shut off" || working}
+                disabled={cpuLocked}
                 checked={Boolean(draft.cpu.keep)}
                 onChange={(e) => {
                   const keep = e.currentTarget.checked || undefined;

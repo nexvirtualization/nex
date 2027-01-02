@@ -414,8 +414,9 @@ func clusterCPUUnfitted(specs []protocol.VMCreateSpec, vms []protocol.VM, baseli
 	}
 	var names []string
 	for _, v := range specs {
+		nestedOff := v.CPU.Nested != nil && !*v.CPU.Nested
 		if fitted, changed := clusterFitCPU(v.CPU, baseline); running[v.ID] && changed && slices.ContainsFunc(v.CPU.Features, func(f protocol.CPUFeature) bool {
-			return f.Policy == "require" && !slices.Contains(fitted.Features, f)
+			return f.Policy == "require" && !(nestedOff && vmhost.IsNestingCPUFeature(f.Name)) && !slices.Contains(fitted.Features, f)
 		}) {
 			names = append(names, v.Name)
 		}

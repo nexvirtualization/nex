@@ -2093,10 +2093,6 @@ func executeBackupNow(ctx context.Context, store *Store, cmd protocol.Command, o
 	if err := saveBackupPublicationRun(store, cmd, run, observed, "pending", ""); err != nil {
 		return failBackupRun(store, cmd, observed, err.Error()), nil
 	}
-	if drive, ok := backend.(gdriveBackupStorage); ok {
-		drive.stagingRoot = stagingRoot
-		backend = drive
-	}
 	_, err = backend.Publish(transfer, run.PointPath, manifest, files, streams...)
 	unregister()
 	if err != nil {

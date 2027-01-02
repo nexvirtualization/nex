@@ -26,11 +26,10 @@ import (
 // of one name, so a point is decided by its state file (gdriveBackupStorage.decide), not by a name. A new file can
 // take driveListingDelay to be listed, and Publish and Abort wait that long before they rely on a listing.
 type gdriveBackupStorage struct {
-	s           *Store
-	repo        protocol.BackupRepository
-	client      *driveClient
-	tree        *driveTree // on a session: the one listing its reads and its sweep use
-	stagingRoot string     // the capture's private work directory, for VM disk streams
+	s      *Store
+	repo   protocol.BackupRepository
+	client *driveClient
+	tree   *driveTree // on a session: the one listing its reads and its sweep use
 }
 
 func gdriveIdentity(accountID, folderID string) protocol.BackupRemoteIdentity {
@@ -460,6 +459,11 @@ func (b gdriveBackupStorage) Publish(ctx context.Context, pointPath string, mani
 	if !protocol.ValidBackupStoragePath(pointPath, manifest.RecoveryPointID) || vmhost.ValidateBackupStreams(manifest, streams) != nil {
 		return "", ErrBackupInvalid
 	}
+	for _, stream := range streams {
+		if stream.Open == nil || stream.MaxBytes <= 0 {
+			return "", ErrBackupInvalid
+		}
+	}
 	if err := requireOwnBackupPath(b.s, b.repo, pointPath); err != nil {
 		return "", err
 	}
@@ -493,13 +497,6 @@ func (b gdriveBackupStorage) Publish(ctx context.Context, pointPath string, mani
 	}
 	if err != nil || done {
 		return digest, err
-	}
-	if len(streams) > 0 {
-		release, err := b.claimDiskSpace(streams)
-		if err != nil {
-			return "", err
-		}
-		defer release()
 	}
 	// A conflict ends the VM run without a path-wide abort. Fence just this
 	// upload's folder before clearing any disks it already holds.
@@ -747,55 +744,23 @@ func (b gdriveBackupStorage) itemFiles(folder driveFile, item driveUploadItem) [
 	return files
 }
 
-func (b gdriveBackupStorage) claimDiskSpace(streams []vmhost.BackupStream) (func(), error) {
-	if !filepath.IsAbs(b.stagingRoot) {
-		return nil, ErrBackupInvalid
-	}
-	var largest int64
-	for _, stream := range streams {
-		if stream.MaxBytes <= 0 {
-			return nil, ErrBackupInvalid
-		}
-		largest = max(largest, stream.MaxBytes)
-	}
-	needs := []backupSpaceNeed{{root: b.stagingRoot, bytes: uint64(largest)}}
-	release, ok := claimSpareBackupSpace(backupOperationKey{b.s.dir, b.stagingRoot}, needs)
-	if !ok {
-		return nil, errBackupSpace
-	}
-	if err := checkBackupSpace(needs); err != nil {
-		release()
-		return nil, err
-	}
-	return release, nil
-}
-
-// Drive accepts only consecutive bytes, but the qcow2 header arrives last. Assemble and
-// verify each disk while uploading it. The unlinked file also lets a resumable upload retry any offset.
 func (b gdriveBackupStorage) uploadDisk(ctx context.Context, parent driveFile, name string, stream vmhost.BackupStream) (driveFile, error) {
-	if err := checkBackupSpace([]backupSpaceNeed{{root: b.stagingRoot, bytes: uint64(stream.MaxBytes)}}); err != nil {
-		return driveFile{}, err
-	}
-	disk, err := os.CreateTemp(b.stagingRoot, "drive-*")
+	img, err := stream.Open(ctx)
 	if err != nil {
 		return driveFile{}, err
 	}
-	defer disk.Close()
-	if err := os.Remove(disk.Name()); err != nil {
+	defer img.Close()
+	size := img.Size()
+	if size <= 0 || size > stream.MaxBytes {
+		return driveFile{}, ErrBackupInvalid
+	}
+	progress := vmhost.TransferProgressFrom(ctx)
+	progress.Begin(protocol.BackupProgressUpload, 0, size)
+	stored, err := b.sendFile(ctx, parent, name, size, img, progress)
+	if err != nil {
 		return driveFile{}, err
 	}
-	var stored driveFile
-	upload := func(ctx context.Context, size int64) error {
-		var err error
-		stored, err = b.sendFile(ctx, parent, name, size, disk, vmhost.TransferProgressFrom(ctx))
-		return err
-	}
-	size, digest, err := stream.Send(ctx, func(_ int32, offset int64, data []byte) error {
-		_, err := disk.WriteAt(data, offset)
-		return err
-	}, func(size int64) (io.ReadCloser, error) {
-		return io.NopCloser(io.NewSectionReader(disk, 0, size)), nil
-	}, vmhost.BackupStreamOptions{Concurrency: 2, Upload: upload})
+	digest, err := img.Digest(ctx)
 	if err != nil {
 		return driveFile{}, err
 	}
