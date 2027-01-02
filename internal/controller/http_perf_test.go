@@ -755,14 +755,19 @@ func TestScopedPaginationPastForeignActivityAndTiedTimestamps(t *testing.T) {
 	}
 
 	// Chronological ordering and timezone-offset since filtering across variable-width RFC 3339 timestamps.
+	// Anchor strictly after base+11m so the fractional rows always sort newest regardless of wall-clock date.
+	fracBase := base.Add(48 * time.Hour).UTC().Truncate(24 * time.Hour)
+	fracDay := fracBase.Format("2006-01-02")
+	sinceUTC := fracBase.Add(-time.Hour).Format("2006-01-02T15:04:05.000000000Z")
+	sinceOffsetParam := fracDay + "T10:00:00%2B11:00"
 	tsOrder := []struct {
 		id string
 		ts string
 	}{
-		{"frac-0", "2027-01-02T00:05:00Z"},
-		{"frac-1", "2027-01-02T00:05:00.05Z"},
-		{"frac-2", "2027-01-02T00:05:00.1Z"},
-		{"frac-3", "2027-01-02T00:05:00.123456789Z"},
+		{"frac-0", fracDay + "T00:05:00Z"},
+		{"frac-1", fracDay + "T00:05:00.05Z"},
+		{"frac-2", fracDay + "T00:05:00.1Z"},
+		{"frac-3", fracDay + "T00:05:00.123456789Z"},
 	}
 	for _, row := range tsOrder {
 		execSQL(t, l.a, `INSERT INTO operations(id,request_id,host_id,kind,status,actor,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`,
@@ -770,14 +775,14 @@ func TestScopedPaginationPastForeignActivityAndTiedTimestamps(t *testing.T) {
 		execSQL(t, l.a, `INSERT INTO managed_resources(id,kind,cluster_id,host_id,name,request_id,payload,command,operation_id) VALUES(?,?,?,?,?,?,?,?,?)`,
 			"res-"+row.id, "vm-power", l.cluster, l.host.HostID, "vm-"+row.id, "req-"+row.id, `{}`, `{}`, row.id)
 	}
-	// 2027-01-02T10:00:00+11:00 == 2027-01-01T23:00:00Z, which is strictly BEFORE 2027-01-02T00:05:00Z.
-	wOff := l.a.call("GET", "/api/v1/operations?limit=2&since=2027-01-02T10:00:00%2B11:00", nil, nil, http.StatusOK)
+	// <fracDay>T10:00:00+11:00 == <fracDay-1>T23:00:00Z, which is strictly BEFORE <fracDay>T00:05:00Z.
+	wOff := l.a.call("GET", "/api/v1/operations?limit=2&since="+sinceOffsetParam, nil, nil, http.StatusOK)
 	var fPage1 []protocol.Operation
 	read(t, wOff, &fPage1)
 	if len(fPage1) != 2 || fPage1[0].ID != "frac-3" || fPage1[1].ID != "frac-2" {
 		t.Fatalf("fractional page1 order wrong: %+v", fPage1)
 	}
-	wOff2 := l.a.call("GET", "/api/v1/operations?limit=2&since=2027-01-02T10:00:00%2B11:00&before="+wOff.Header().Get("X-Next-Cursor"), nil, nil, http.StatusOK)
+	wOff2 := l.a.call("GET", "/api/v1/operations?limit=2&since="+sinceOffsetParam+"&before="+wOff.Header().Get("X-Next-Cursor"), nil, nil, http.StatusOK)
 	var fPage2 []protocol.Operation
 	read(t, wOff2, &fPage2)
 	if len(fPage2) != 2 || fPage2[0].ID != "frac-1" || fPage2[1].ID != "frac-0" {
@@ -808,15 +813,15 @@ func TestScopedPaginationPastForeignActivityAndTiedTimestamps(t *testing.T) {
 	if !strings.Contains(planPage, "idx_operations_created_at_norm") || strings.Contains(planPage, "TEMP B-TREE") {
 		t.Fatalf("expected indexed order without temp sort for operations page, got plan: %s", planPage)
 	}
-	planBefore := explainPlan("SELECT o.id FROM operations o LEFT JOIN managed_resources r ON r.operation_id=o.id WHERE ("+normCreated+" < ? OR ("+normCreated+" = ? AND o.id < ?)) ORDER BY "+normCreated+" DESC, o.id DESC LIMIT ?", "2027-01-02T00:05:00.100000000Z", "2027-01-02T00:05:00.100000000Z", "frac-2", 11)
+	planBefore := explainPlan("SELECT o.id FROM operations o LEFT JOIN managed_resources r ON r.operation_id=o.id WHERE ("+normCreated+" < ? OR ("+normCreated+" = ? AND o.id < ?)) ORDER BY "+normCreated+" DESC, o.id DESC LIMIT ?", fracDay+"T00:05:00.100000000Z", fracDay+"T00:05:00.100000000Z", "frac-2", 11)
 	if !strings.Contains(planBefore, "idx_operations_created_at_norm") || strings.Contains(planBefore, "TEMP B-TREE") {
 		t.Fatalf("expected indexed order without temp sort for cursor page, got plan: %s", planBefore)
 	}
-	planSinceSearch := explainPlan("SELECT o.id FROM operations o WHERE "+normUpdated+" > ?", "2027-01-01T23:00:00.000000000Z")
+	planSinceSearch := explainPlan("SELECT o.id FROM operations o WHERE "+normUpdated+" > ?", sinceUTC)
 	if !strings.Contains(planSinceSearch, "idx_operations_updated_at_norm") {
 		t.Fatalf("expected idx_operations_updated_at_norm for since predicate, got plan: %s", planSinceSearch)
 	}
-	planSincePaged := explainPlan("SELECT o.id FROM operations o LEFT JOIN managed_resources r ON r.operation_id=o.id WHERE "+normUpdated+" > ? ORDER BY "+normCreated+" DESC, o.id DESC LIMIT ?", "2027-01-01T23:00:00.000000000Z", 11)
+	planSincePaged := explainPlan("SELECT o.id FROM operations o LEFT JOIN managed_resources r ON r.operation_id=o.id WHERE "+normUpdated+" > ? ORDER BY "+normCreated+" DESC, o.id DESC LIMIT ?", sinceUTC, 11)
 	if !strings.Contains(planSincePaged, "idx_operations_created_at_norm") && !strings.Contains(planSincePaged, "idx_operations_updated_at_norm") {
 		t.Fatalf("expected normalized index for since+limit query, got plan: %s", planSincePaged)
 	}
