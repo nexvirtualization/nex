@@ -3074,7 +3074,10 @@ async function runPolicyEditor(cdp, baseURL) {
 
   // Adding from the middle of the list by keyboard keeps the place and the focus.
   await cdp.eval(`${modal}.querySelector(".bp-list").scrollTop = 6000`);
-  await new Promise(r => setTimeout(r, 60));
+  await cdp.waitFor(
+    `(() => { const list = ${modal}?.querySelector(".bp-list"); if (!list) return false; const top = list.getBoundingClientRect().top; return Boolean([...list.querySelectorAll(".bp-add")].find(b => b.getBoundingClientRect().top > top + 80)); })()`,
+    "policy editor renders scrolled rows"
+  );
   await cdp.eval(`(() => { const list = ${modal}.querySelector(".bp-list"), top = list.getBoundingClientRect().top; [...list.querySelectorAll(".bp-add")].find(b => b.getBoundingClientRect().top > top + 80).focus(); })()`);
   now = await read();
   const { scroll, focus } = now;

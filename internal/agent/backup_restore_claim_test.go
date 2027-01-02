@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1215,10 +1216,17 @@ func mustJSON(t *testing.T, v any) json.RawMessage {
 // and the reset reads as a master that is down at once, not one that does not answer.
 func silentMasterURL(t *testing.T) string {
 	t.Helper()
+	u, _ := silentMaster(t)
+	return u
+}
+
+func silentMaster(t *testing.T) (string, *atomic.Int32) {
+	t.Helper()
 	silent, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
+	var accepted atomic.Int32
 	var held []net.Conn
 	accepting := make(chan struct{})
 	go func() {
@@ -1228,6 +1236,7 @@ func silentMasterURL(t *testing.T) string {
 			if err != nil {
 				return
 			}
+			accepted.Add(1)
 			held = append(held, conn)
 		}
 	}()
@@ -1238,7 +1247,7 @@ func silentMasterURL(t *testing.T) string {
 			conn.Close()
 		}
 	})
-	return "https://" + silent.Addr().String()
+	return "https://" + silent.Addr().String(), &accepted
 }
 
 // A VM on local storage is deleted by its own host without the master. The host sends its

@@ -562,6 +562,7 @@ func TestClusterJoinBrokerDeadlineAndResultValidation(t *testing.T) {
 		}
 	}
 	// A master that reports an honest failure is reported as a conflict, not a timeout.
+	clusterJoinWait = previous
 	w := l.addMember(l.joinRequest("core-refusal"), func(request protocol.ClusterRequest) protocol.ClusterResult {
 		return protocol.ClusterResult{RequestID: request.RequestID, ClusterID: request.ClusterID, HostID: request.HostID, Status: "failed", Error: "host is already a cluster member", ObservedAt: time.Now().UTC()}
 	})
@@ -987,9 +988,6 @@ func TestClusterMembersReportsNoFailuresWhenMasterIsNotFresh(t *testing.T) {
 // TestClusterJoinTerseCoreRefusalIsReadable: a failed ClusterResult with no error text must not
 // become 409 {"error":""}.
 func TestClusterJoinTerseCoreRefusalIsReadable(t *testing.T) {
-	previous := clusterJoinWait
-	clusterJoinWait = 2 * time.Second
-	t.Cleanup(func() { clusterJoinWait = previous })
 	l := newJoinLab(t)
 	w := l.addMember(l.joinRequest("terse-refusal"), func(request protocol.ClusterRequest) protocol.ClusterResult {
 		return protocol.ClusterResult{RequestID: request.RequestID, ClusterID: request.ClusterID, HostID: request.HostID, Status: "failed", ObservedAt: time.Now().UTC()}

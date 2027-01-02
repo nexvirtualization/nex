@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -999,7 +1000,7 @@ func TestCloneWithTheMasterUnreachableSucceeds(t *testing.T) {
 	for _, hung := range []bool{false, true} {
 		t.Run(map[bool]string{false: "switched off", true: "hung"}[hung], func(t *testing.T) {
 			h := newCloneHosts(t)
-			silent := silentMasterURL(t)
+			silent, silentConns := silentMaster(t)
 			for _, id := range []string{"member-1", "member-2"} {
 				s := h.lab.host(id)
 				clusterPeerMu.Lock()
@@ -1021,8 +1022,26 @@ func TestCloneWithTheMasterUnreachableSucceeds(t *testing.T) {
 			} else {
 				h.lab.powerOff("master-1")
 			}
+			// Bound each claim check against clusterPeerClientTimeout directly and count
+			// connections to the silent master so slow disk syncs during the transfer do not
+			// trip a whole-clone wall-clock ceiling.
+			var masterAsks atomic.Int32
+			baseAsk := askRestoreClaim
+			t.Cleanup(func() { askRestoreClaim = baseAsk })
+			askRestoreClaim = func(ctx context.Context, s *Store, member protocol.ClusterMember, claim protocol.RestoreClaim) (protocol.RestoreClaimReply, error) {
+				callStart := time.Now()
+				reply, err := baseAsk(ctx, s, member, claim)
+				if member.HostID == "master-1" {
+					masterAsks.Add(1)
+					if hung {
+						if took := time.Since(callStart); took > 5*time.Second {
+							t.Errorf("claim check to hung master-1 took %v (timeout %v)", took, clusterPeerClientTimeout)
+						}
+					}
+				}
+				return reply, err
+			}
 			owner := h.lab.host("member-1")
-			started := time.Now()
 			for _, cmd := range []protocol.Command{
 				h.command("clone_here", cloneNewVM, "copy here", ""),
 				h.command("clone_there", "33333333-3333-4333-8333-333333333333", "copy there", "member-2"),
@@ -1032,8 +1051,15 @@ func TestCloneWithTheMasterUnreachableSucceeds(t *testing.T) {
 				}
 				h.leftNoCopy(t, cmd.OperationID)
 			}
-			if took := time.Since(started); took > 10*time.Second {
-				t.Fatalf("the clones took %v: something waited on the master", took)
+			if hung {
+				if got := masterAsks.Load(); got != 3 {
+					t.Fatalf("expected 3 claim checks to hung master-1, got %d", got)
+				}
+				if got := silentConns.Load(); got > masterAsks.Load() {
+					t.Fatalf("something besides the %d claim checks contacted the hung master (%d connections)", masterAsks.Load(), got)
+				}
+			} else if got := silentConns.Load(); got != 0 {
+				t.Fatalf("something contacted MasterURL while master-1 was switched off (%d connections)", got)
 			}
 			if _, _, ok := h.steps.registered("clone_here"); !ok {
 				t.Fatal("the clone on the source's host was not registered there")

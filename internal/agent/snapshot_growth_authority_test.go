@@ -513,12 +513,14 @@ func TestSnapshotGrowthPendingReceiptHasWorkBudgetAfterSlowDiscovery(t *testing.
 	}
 
 	bin := t.TempDir()
-	if err := os.WriteFile(filepath.Join(bin, "virsh"), []byte("#!/bin/sh\n[ \"$3\" = list ] && exec /bin/sleep 5\nexit 1\n"), 0700); err != nil {
+	if err := os.WriteFile(filepath.Join(bin, "virsh"), []byte("#!/bin/sh\n[ \"$3\" = list ] && exec /bin/sleep 10\nexit 1\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 	discovered := make(chan struct{})
-	const discoveryBudget, workBudget, peerDelay = 220 * time.Millisecond, 450 * time.Millisecond, 270 * time.Millisecond
+	// Keep discoveryBudget + peerDelay > workBudget so spending workBudget during discovery
+	// still fails, while leaving enough headroom for the mTLS peer call under -race.
+	const discoveryBudget, workBudget, peerDelay = 1500 * time.Millisecond, 3000 * time.Millisecond, 1600 * time.Millisecond
 	lab.intercept.Store(func(host string, req *http.Request) {
 		if host != master.State.HostID || req.URL.Path != snapshotGrowthExecutionPath {
 			return
